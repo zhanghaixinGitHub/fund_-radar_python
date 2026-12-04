@@ -30,7 +30,7 @@ def review_calendar(data: dict, code: str, at: datetime):
 
     仅为完整披露股票均属境内、且有本基金估值条款的已核实政策增加衔接。
     再核对原文、全部证券、基准行情及项目日历摘要，不接受包内单个就绪标志。
-    港股通及无明确逐工作日估值条款的人民币股票QDII只延续中外日历一致区间。
+    港股通基金另核本份额已确认的具体错休日；其余只延续中外日历一致区间。
     已核清逐境内工作日估值义务的QDII，可按其自身条款跨过境外休市日；
     这不代表能够交易，也不代表境外休市时净值不变。
     已逐项核实的多市场上市原油产品另查自身开放日条款；仍只延续日历一致区间。
@@ -138,17 +138,14 @@ def review_calendar(data: dict, code: str, at: datetime):
 
 
 def _matched_future_sessions(data, documents, sessions, coverage_end, calendar_hash):
-    """仅延续官方日历一致的有限区间；基准日净值和本期休市参考已在上游复核。
-
-    未来中外交易日不同不等于基金必然不估值，本函数对此没有作出判断，直接
-    截断可用区间。因此不能将日历交集当作基金的永久估值政策，也不能跨年猜测。
-    """
+    """只延续官方日历一致或本份额有证据支持估值的有限区间。"""
     import json
     import re
     from urllib.parse import urlparse
 
     from app.services.fund_listed_product_contract import POLICY as multi_listed_policy
     from app.services.fund_listed_product_contract import european_calendar
+    from app.services.fund_daily_profiles import confirmed_us_exception, profiles
     from app.services.fund_valuation_sessions import hk_closed_dates
     from app.services.vietnam_valuation_contract import POLICY as vn_policy
     from app.services.prediction_window_v2 import is_midnight
@@ -210,6 +207,7 @@ def _matched_future_sessions(data, documents, sessions, coverage_end, calendar_h
     if not markets or not markets <= ({"HK", "US", "JP", "UK", "CH"} if listed else {"HK", "US", "JP"}):
         raise PredictionFailure("CALENDAR_POLICY_MISSING", "CALENDAR", "未来交易市场日历范围仍待核验")
     calendars, hashes = [], [calendar_hash, own["body_hash"]]
+    domestic = set(sessions)
     end = min(coverage_end, date(target.year, 12, 31))
     covered_from = date(target.year, 1, 1)
     for market in sorted(markets):
@@ -225,10 +223,36 @@ def _matched_future_sessions(data, documents, sessions, coverage_end, calendar_h
             end = min(end, stop)
             covered_from = max(covered_from, start)
         elif market == "HK":
-            # 完整港交所通告同时列出半日市，本接口保守视为未支持的日期。
+            # 半日市仍须单独核实本份额的估值条款和南向交易安排。
             closed = hk_closed_dates(source, target.year)
             if not closed:
                 raise PredictionFailure("CALENDAR_POLICY_MISSING", "CALENDAR", "香港年度日历尚未核验")
+            if early and evidence["policy"] == "CN_NAV_HK_CONNECT_WINDOW_V1":
+                profile = profiles().get(data["fund_code"], {})
+                proof = profile.get("verified_hk_half_day")
+                if proof and (
+                    source["url"] == proof["cash_url"]
+                    and source["body_hash"] == digest(source["body"]) == proof["cash_body_hash"]
+                    and proof["valuation_day_clause"] in body
+                    and proof["closing_price_clause"] in body
+                ):
+                    half_day = date.fromisoformat(proof["date"])
+                    if target < half_day <= end and half_day in closed:
+                        closed.remove(half_day)
+                        hashes.append(digest(proof))
+                # 这里保留沪深估值日。港股交易和港股通仍按交易所休市表执行。
+                proof = profile.get("verified_hk_closed_valuation_day")
+                if proof and (
+                    not joint
+                    and source["url"] == proof["cash_url"]
+                    and source["body_hash"] == digest(source["body"]) == proof["cash_body_hash"]
+                    and own["body_hash"] == digest(own["body"]) == proof["prospectus_body_hash"]
+                    and all(clause in body for clause in proof["prospectus_clauses"])
+                ):
+                    valuation_day = date.fromisoformat(proof["date"])
+                    if target < valuation_day <= end and valuation_day in domestic and valuation_day in closed:
+                        closed.remove(valuation_day)
+                        hashes.append(digest(proof))
         else:
             parsed = json.loads(source["body"])
             if (
@@ -251,9 +275,6 @@ def _matched_future_sessions(data, documents, sessions, coverage_end, calendar_h
             closed = {date.fromisoformat(d) for d in parsed["closed_dates"] + special}
         calendars.append(closed)
         hashes.append(source["body_hash"])
-    domestic = set(sessions)
-    from app.services.fund_daily_profiles import confirmed_us_exception
-
     if joint:
         actual = tuple(d for d in sessions if covered_from <= d <= end and all(d not in closed for closed in calendars))
         return actual, end, digest(hashes)

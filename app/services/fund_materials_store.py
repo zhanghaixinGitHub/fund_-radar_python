@@ -5,6 +5,8 @@ from pathlib import Path
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import PROJECT, ROOT, read, save
 from app.services.material_content import location_exists, source_glob
+from app.services.material_file_access import file_write_lock
+from app.services.shared_material_packages import enabled, shared_writes
 
 LIVE = ROOT / "materials-live"
 
@@ -21,8 +23,17 @@ def source_files(root: Path, relative: str) -> list[Path]:
     return list(files.values())
 
 
-def versioned_save(path: Path, value: dict) -> str:
+def versioned_save(path: Path, value: dict, *, share_materials=None) -> str:
     """当前索引可替换；替换前后完整值均按哈希留档，撤回也不删除原事实。"""
+    share = enabled(path) if share_materials is None else share_materials
+    if not share:
+        return _save_versions(path, value, False)
+    with file_write_lock(path.with_name("." + path.name + ".lock"), timeout_error="SHARED_FUND_MATERIALS_BUSY"):
+        with shared_writes():
+            return _save_versions(path, value, True)
+
+
+def _save_versions(path, value, share):
     for item in ([read(path)] if location_exists(path) else []) + [value]:
         # 请求缓存名本身已是 64 位哈希，不能再用它作目录叠加第二个哈希（Windows 超长路径）。
         evidence = {"source_file": path.name, "value": item}
@@ -34,8 +45,8 @@ def versioned_save(path: Path, value: dict) -> str:
             evidence["source_path"] = str(path.resolve())
             archive = PROJECT / ".local-runs" / "material-version-archives" / (digest(evidence) + ".json")
         if not location_exists(archive):
-            save(archive, evidence)
-    return save(path, value, replace=True)
+            save(archive, evidence, share_materials=share)
+    return save(path, value, replace=True, share_materials=share)
 
 
 def merge_catalog(previous: list[dict], incoming: list[dict], key: str, date_key: str, windows: list) -> list:

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from app.services import fund_exposure_common
 from app.services.fund_002112_zero_fit_review import file_hash, read_json, save_once
 from scripts import fund_002112_gap_evidence as task
 
@@ -19,6 +20,7 @@ ENTRY = {
 
 @pytest.fixture
 def output(tmp_path, monkeypatch):
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path / "shared")
     monkeypatch.setattr(task, "OUTPUT", tmp_path)
     save_once(
         tmp_path / "protocol.json",

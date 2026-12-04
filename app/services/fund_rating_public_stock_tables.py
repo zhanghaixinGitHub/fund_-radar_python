@@ -10,6 +10,7 @@ from itertools import combinations
 
 from app.services.fund_rating_disclosures import compact
 from app.services.fund_report_sections import numbered_pages
+from app.services.shared_extraction import shared_parser
 
 _ROW = re.compile(r"^\s*(\d{1,4})\s+(\d{5,6})(?=\s|[\u4e00-\u9fff])\s*(.*)$")
 _INTEGER = r"(?:\d+|\d{1,3}(?:,\d{3})+)"
@@ -92,6 +93,7 @@ def cells(lines: list[str], *, verified_name: str | None = None) -> tuple[str, l
     return verified_name or "".join(words), choices[0]
 
 
+@shared_parser("FUND_STOCK_TABLE_V1")
 def parse(
     pages: list[str],
     stock_amount: str,
@@ -207,6 +209,7 @@ def parse(
     }
 
 
+@shared_parser("FUND_DISCLOSED_STOCK_TABLE_V1")
 def parse_disclosed(
     pages: list[str], stock_amount: str, net_assets: str, *, verified_securities: dict | None = None
 ) -> dict:

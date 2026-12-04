@@ -372,6 +372,10 @@ def validate_sources(bundle: dict, frozen: datetime, *, root: Path | None = None
 @verification_memo
 def calculate(bundle: dict, *, root: Path | None = None) -> dict:
     """从封存的逐维研究观测复算原权重合成；不把0..100域当已评分区间。"""
+    from app.services import fund_rating_chip_composite as chip
+
+    if bundle["reviewed_document"].get("revision") == chip.REVISION:
+        return chip.calculate(bundle)
     with localcontext() as context:
         context.prec = 80
         doc = bundle["reviewed_document"]
@@ -923,6 +927,10 @@ def _display(value) -> str:
 
 def public_evidence(bundle: dict, calculated: dict) -> dict:
     """只传基金业务结果；文件路径、方法号、审批与调度细节不进入页面。"""
+    from app.services import fund_rating_chip_composite as chip
+
+    if bundle["reviewed_document"].get("revision") == chip.REVISION:
+        return chip.public_evidence(bundle, calculated)
     coverage = {
         "pointWeight": calculated["point_weight"],
         "intervalWeight": calculated["interval_weight"],
@@ -1015,11 +1023,17 @@ def verify_result(result: RatingResult, batch: RatingBatch, *, replay: bool = Tr
         raise ValueError("RATING_SNAPSHOT_REVIEW_SCOPE")
     if digest(bundle) != member["evidence_hash"]:
         raise ValueError("RATING_SNAPSHOT_BUNDLE_HASH")
+    from app.services import fund_rating_chip_composite as chip
+
+    is_chip = config.get("revision") == chip.REVISION
+    if is_chip != (bundle["reviewed_document"].get("revision") == chip.REVISION):
+        raise ValueError("RATING_SNAPSHOT_METHOD_MISMATCH")
+    keys = {KEYS[key] for key in chip.NAMES} if is_chip else set(KEYS.values())
     if not replay:
         if (
             result.grade is not None
             or not result.dimension_values
-            or set(result.dimension_values) != set(KEYS.values())
+            or set(result.dimension_values) != keys
         ):
             raise ValueError("RATING_SNAPSHOT_RESULT_MISMATCH")
         return
@@ -1057,6 +1071,12 @@ def publish_reviewed(session: Session, dossier: dict, reason: str, *, root: Path
         if selection.get("sha256") == "1f8728dadf879cc5900bee7c7dd1e3053a9b75de727c1bd1946ddd5b0abb65c0":
             raise ValueError("RATING_PUBLICATION_COHORT_TRUNCATED_REBUILD_REQUIRED")
     revision = "reviewed-partial-20261023"
+    from app.services import fund_rating_chip_composite as chip
+
+    if dossier.get("revision") == chip.REVISION:
+        if codes != [chip.CODE]:
+            raise ValueError("CHIP_RATING_PUBLICATION_SCOPE")
+        revision = chip.REVISION
     v1_entries = [entry for entry in dossier["entries"] if entry.get("evidence_v1_calculation")]
     if v1_entries:
         from app.services.fund_market_review import rating_review_required
@@ -1111,6 +1131,8 @@ def publish_reviewed(session: Session, dossier: dict, reason: str, *, root: Path
         bundle["basis"] = BASIS
         doc = _read(entry["research_archive"], root)
         bundle["reviewed_document"] = _case(doc, code, entry["research_format"])
+        if (bundle["reviewed_document"].get("revision") == chip.REVISION) != (revision == chip.REVISION):
+            raise ValueError("CHIP_RATING_PUBLICATION_METHOD")
         if entry.get("money_input_archive"):
             bundle["money_inputs"] = _read(entry["money_input_archive"], root)
         validate_sources(bundle, now, root=root)

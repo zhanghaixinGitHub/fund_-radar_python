@@ -270,7 +270,7 @@ def typed_facts(bundle, dimensions, *, root, facts):
         cash_upper = number(raw.get("execution", {}).get("qualified_cash_upper_nav_ratio"))
         if cash_upper is not None:
             _add(facts, "efficiency", "合同认可现金占净资产（最高估计）", cash_upper * 100, "%", bundle["holding_date"])
-        if profile == "MIXED":
+        if profile == "MIXED" and ("execution" in raw or result["dimensions"].get("efficiency") is not None):
             rule = bundle["typed_disclosure_calculation"]["inputs"]["allocation_contract"]
             facts["dimension_assessments"]["efficiency"] = _mixed_execution_assessment(raw["execution"], rule)
         if result["dimensions"].get("management") is not None:

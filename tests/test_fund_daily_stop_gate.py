@@ -1,9 +1,9 @@
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from app.services.fund_daily_commander import identity
-from app.services.fund_daily_stop_gate import armed_ticket, evaluate_stop
+from app.services.fund_daily_stop_gate import allow_current_window_rerun, armed_ticket, evaluate_stop
 
 AT = datetime.fromisoformat("2026-11-24T10:00:00+08:00")
 THREAD = "daily-commander"
@@ -14,8 +14,6 @@ def inputs(tmp_path):
              "checked_at": AT.isoformat(), "window": {"target_nav_date": "2026-11-24",
              "base_nav_date": "2026-11-23", "deadline_at": "2026-11-24T15:00:00+08:00"}}
     ticket = armed_ticket(tmp_path / "daily-prediction-20261124", state, THREAD, AT)
-    # 这些用例固定验证历史四小时场景，不跟随用户后续修改的生产上限。
-    ticket["limits"] = {"max_runtime_minutes": 240, "max_rounds": 5}
     event = {"hook_event_name": "Stop", "session_id": THREAD, "turn_id": "original-turn",
              "stop_hook_active": False, "last_assistant_message": "所有任务已经完成"}
     snapshot = {"status": "CONTINUE", "can_finish": False, "live_verified": False,
@@ -80,44 +78,51 @@ def test_expired_real_window_pauses_without_claiming_acceptance(tmp_path):
     assert record["status"] == "PAUSED_DATE_CHANGED" and not record["accepted"]
 
 
-@pytest.mark.parametrize("elapsed,rounds,expected", [(240, 0, "PAUSED_TIME_LIMIT"), (20, 5, "PAUSED_ROUND_LIMIT")])
-def test_limits_pause_without_claiming_success_even_if_assistant_says_done(tmp_path, elapsed, rounds, expected):
-    from datetime import timedelta
+def test_current_window_rerun_preserves_expired_binding_and_still_blocks_stop(tmp_path):
+    state, previous, event, snapshot, control = inputs(tmp_path)
+    at = AT.replace(hour=16)
+    rerun = {**state, "supplement_run_id": "another-period",
+             "checked_at": at.isoformat(),
+             "window": {"target_nav_date": "2026-11-25", "base_nav_date": "2026-11-24",
+                        "deadline_at": "2026-11-25T00:00:00+08:00"}}
+    current = armed_ticket(tmp_path / "daily-prediction-20261124-target-20261125", rerun, THREAD, at, rerun=True)
+    with pytest.raises(ValueError, match="STOP_GATE_RERUN_REQUIRES_EXPIRED_ORIGINAL"):
+        allow_current_window_rerun(previous, current, AT)
+    allow_current_window_rerun(previous, current, at)
+    assert previous["identity"] == identity(state) and current["identity"] == identity(rerun)
+    assert evaluate_stop(event, current, at, snapshot=snapshot, state=rerun, control=control)[0]["decision"] == "block"
 
+
+@pytest.mark.parametrize("offset, status", [
+    (timedelta(microseconds=-1), "BLOCKED_INCOMPLETE"),
+    (timedelta(), "PAUSED_TIME_LIMIT"),
+    (timedelta(hours=8), "PAUSED_TIME_LIMIT"),
+])
+def test_stop_pauses_at_five_hours_even_with_old_limits(tmp_path, offset, status):
     state, ticket, event, snapshot, control = inputs(tmp_path)
-    ticket["completed_rounds"] = rounds
-    decision, record = evaluate_stop(event, ticket, AT + timedelta(minutes=elapsed), state=state)
-    assert decision["continue"] is False and record["status"] == expected
-    assert not record["accepted"] and record["budget"]["limit_reached"]
+    started = AT.replace(hour=3)
+    ticket.update(armed_at=started.isoformat(), completed_rounds=6,
+                  limits={"max_runtime_minutes": 540, "max_rounds": 5})
+    event["stop_hook_active"] = True
+    at = started + timedelta(hours=5) + offset
+    decision, record = evaluate_stop(event, ticket, at, snapshot=snapshot, state=state, control=control)
+    assert record["status"] == status and not record["accepted"]
+    if status == "PAUSED_TIME_LIMIT":
+        assert decision["continue"] is False and record["budget"]["max_runtime_minutes"] == 300
+    else:
+        assert decision["decision"] == "block"
 
 
-def test_fifth_round_can_finish_if_formal_acceptance_has_passed(tmp_path):
+@pytest.mark.parametrize("finish_offset, accepted", [(timedelta(seconds=-1), True), (timedelta(), False)])
+def test_stop_at_limit_checks_when_formal_finish_happened(tmp_path, finish_offset, accepted):
     state, ticket, event, snapshot, control = inputs(tmp_path)
-    ticket["completed_rounds"] = 5
+    cutoff = AT.replace(hour=14)
+    ticket["armed_at"] = (cutoff - timedelta(hours=5)).isoformat()
     snapshot.update(status="SUCCEEDED", can_finish=True, live_verified=True)
-    control["status"] = "SUCCEEDED"
-    assert evaluate_stop(event, ticket, AT, snapshot=snapshot, state=state, control=control)[1]["accepted"]
-
-
-def test_late_stop_uses_actual_finish_time_instead_of_claimed_success(tmp_path):
-    from datetime import timedelta
-
-    state, ticket, event, snapshot, control = inputs(tmp_path)
-    snapshot.update(status="SUCCEEDED", can_finish=True, live_verified=True)
-    control.update(status="SUCCEEDED", events=[{"action": "FINISH", "at": (AT + timedelta(minutes=239)).isoformat()}])
-    later = AT + timedelta(minutes=240)
-    assert evaluate_stop(event, ticket, later, snapshot=snapshot, state=state, control=control)[1]["accepted"]
-    control["events"][0]["at"] = (later + timedelta(minutes=1)).isoformat()
-    record = evaluate_stop(event, ticket, later, snapshot=snapshot, state=state, control=control)[1]
-    assert not record["accepted"] and record["status"] == "PAUSED_TIME_LIMIT"
-
-
-@pytest.mark.parametrize("armed_hour, expected", [(10, "PAUSED_TIME_LIMIT"), (14, "PAUSED_WINDOW_EXPIRED")])
-def test_late_callback_preserves_the_earlier_time_boundary(tmp_path, armed_hour, expected):
-    state, ticket, event, _, _ = inputs(tmp_path)
-    ticket["armed_at"] = AT.replace(hour=armed_hour).isoformat()
-    decision, record = evaluate_stop(event, ticket, AT.replace(hour=19), state=state)
-    assert decision["continue"] is False and record["status"] == expected and not record["accepted"]
+    control.update(status="SUCCEEDED", events=[{"action": "FINISH", "at": (cutoff + finish_offset).isoformat()}])
+    decision, record = evaluate_stop(event, ticket, cutoff, snapshot=snapshot, state=state, control=control)
+    assert record["accepted"] is accepted
+    assert decision == {} if accepted else decision["continue"] is False
 
 
 def hook_command(tmp_path, monkeypatch, *, session=THREAD):
@@ -139,19 +144,25 @@ def hook_command(tmp_path, monkeypatch, *, session=THREAD):
     return command
 
 
-def test_real_entry_records_safe_identity_and_disables_budget_paused_ticket(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("elapsed, pause", [(timedelta(hours=4), False), (timedelta(hours=5), True)])
+def test_real_entry_records_safe_identity_and_reports_time_limit(tmp_path, monkeypatch, capsys, elapsed, pause):
     import json
 
     from app.services.fund_exposure_common import read
 
     command = hook_command(tmp_path, monkeypatch)
+    monkeypatch.setattr(command, "now", lambda: AT + elapsed)
     command.main()
-    assert json.loads(capsys.readouterr().out)["continue"] is False
+    decision = json.loads(capsys.readouterr().out)
     entry = read(tmp_path / "last-hook-invocation.json")
     assert entry["applicable"] and entry["session_id"] == THREAD and entry["turn_id"] == "original-turn"
     assert "不应保存的对话正文" not in json.dumps(entry, ensure_ascii=False)
     ticket = read(tmp_path / "armed.json")
-    assert not ticket["enabled"] and ticket["pause_status"] == "PAUSED_TIME_LIMIT"
+    assert ticket["enabled"] is not pause
+    if pause:
+        assert decision["continue"] is False and ticket["pause_status"] == "PAUSED_TIME_LIMIT"
+    else:
+        assert decision["decision"] == "block" and "pause_status" not in ticket
     assert not read(tmp_path / "last-stop-check.json")["accepted"]
 
 

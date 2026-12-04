@@ -90,10 +90,24 @@ def test_registered_path_keeps_original_gap_and_cannot_approve_without_evidence(
     assert read(root / "materials" / (CODE + ".json")) == collected
 
 
-def test_explicit_path_is_rechecked_and_approved_without_rewriting_collector_gaps(material):
+@pytest.mark.parametrize("shared_storage", [False, True])
+def test_explicit_path_is_rechecked_and_approved_without_rewriting_collector_gaps(
+    material, monkeypatch, shared_storage,
+):
     from app.services.fund_market_review import approve_comprehensive
 
     root, path, collected, _ = material
+    if shared_storage:
+        from app.core.config import get_settings
+        from app.services import daily_shared_inputs as shared
+
+        insights = root / "insights"
+        monkeypatch.setattr(get_settings(), "fund_insight_directory", str(insights))
+        monkeypatch.setattr(shared, "STORE_ROOT", root / "objects")
+        root = insights / "market-workflow"
+        collected = {**collected, "companies": [{"code": "600000", "holdings": []}]}
+        save(root / "materials" / (CODE + ".json"), collected)
+        save(path, read(path), replace=True, share_materials=True)
     result = approve_comprehensive(
         CODE,
         "完成本基金资料与补充来源的逐项核验，保留评级原始缺口。" * 6,
@@ -104,6 +118,10 @@ def test_explicit_path_is_rechecked_and_approved_without_rewriting_collector_gap
     assert result["reviewed"]
     receipt = registered_materials(CODE, root=root, at=NOW)
     assert receipt["reviewed"] and not receipt["gaps"]
+    if shared_storage:
+        from app.services.shared_material_packages import FORMAT
+
+        assert read(Path(receipt["materials_path"]), resolve_shared=False)["storage_format"] == FORMAT
     assert read(Path(receipt["materials_path"]))["workflow_source_hash"] == collected["source_hash"]
     assert "workflow_source_hash" not in read(path)
     assert read(root / "materials" / (CODE + ".json")) == collected

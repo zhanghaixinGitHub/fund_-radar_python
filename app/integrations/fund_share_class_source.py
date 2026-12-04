@@ -9,7 +9,6 @@ from bs4 import BeautifulSoup
 
 from app.integrations.dbfund_reports import bounded_get
 from app.integrations.market_fund_reports import MarketReportClient, read_source
-from app.integrations.public_fund_reports import BODY_URL
 
 
 def compact(value: str) -> str:
@@ -81,18 +80,21 @@ class ShareClassSource(MarketReportClient):
 
     def report(self, code: str, entry: dict) -> tuple[str, dict]:
         # 公告目录已精确绑定当前份额；转载证券列表可能只列主代码，最终仍须身份表含当前份额。
-        params = {"client_source": "web_fund", "show_all": 1, "art_code": entry["id"]}
-        raw = self._get(BODY_URL, params)
-        value = json.loads(raw)
-        data = value.get("data") or {}
-        if value.get("success") != 1 or data.get("art_code") != entry["id"]:
-            raise ValueError("SHARE_REPORT_IDENTITY_MISMATCH")
-        if compact(data.get("notice_title", "")) != compact(entry["title"]):
-            raise ValueError("SHARE_REPORT_TITLE_MISMATCH")
-        body = data.get("notice_content", "")
-        if not isinstance(body, str) or len(body) < 1500:
-            raise ValueError("SHARE_REPORT_BODY_UNAVAILABLE")
-        ref = self._archive(raw, ".json", BODY_URL, params)
+        body = ""
+
+        def validate(raw):
+            nonlocal body
+            value = json.loads(raw)
+            data = value.get("data") or {}
+            if value.get("success") != 1 or data.get("art_code") != entry["id"]:
+                raise ValueError("SHARE_REPORT_IDENTITY_MISMATCH")
+            if compact(data.get("notice_title", "")) != compact(entry["title"]):
+                raise ValueError("SHARE_REPORT_TITLE_MISMATCH")
+            body = data.get("notice_content", "")
+            if not isinstance(body, str) or len(body) < 1500:
+                raise ValueError("SHARE_REPORT_BODY_UNAVAILABLE")
+
+        _, ref = self.announcement(code, entry, validate=validate)
         return body, ref | {"publishedOn": entry["published"], "title": entry["title"]}
 
     def profile(self, code: str) -> tuple[dict, dict]:

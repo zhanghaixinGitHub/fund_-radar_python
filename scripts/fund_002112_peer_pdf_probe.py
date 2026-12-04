@@ -1,9 +1,8 @@
 """六份已定位的公开历史报告补查；只留存在本轮目录，不更新原资料或调用付费接口。"""
 
-import hashlib
 import io
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -67,34 +66,28 @@ def run():
     requests = 0
 
     def get(client, url):
-        nonlocal requests
+        from app.integrations.dbfund_reports import bounded_get
+        from app.services.fund_exposure_common import ROOT as shared_root
+        from app.services.original_downloads import fetch_original
+
         parsed_url = urlparse(url)
-        if parsed_url.scheme != "https" or parsed_url.hostname not in ALLOWED or requests >= 12:
+        if parsed_url.scheme != "https" or parsed_url.hostname not in ALLOWED:
             raise ValueError("PUBLIC_SOURCE_SCOPE_OR_REQUEST_LIMIT")
-        requests += 1
-        with client.stream("GET", url) as response:
-            response.raise_for_status()
-            # 不自动跟随登录、挑战页或跳转到未检查来源。
-            if response.status_code != 200:
-                raise ValueError("UNEXPECTED_SOURCE_STATUS")
-            data = bytearray()
-            for part in response.iter_bytes():
-                data.extend(part)
-                if len(data) > 15000000:
-                    raise ValueError("PUBLIC_DOCUMENT_TOO_LARGE")
-            raw = bytes(data)
-        sha = hashlib.sha256(raw).hexdigest()
-        path = output / (sha + (".pdf" if raw.startswith(b"%PDF") else ".html"))
-        if not path.exists():
-            with path.open("xb") as stream:
-                stream.write(raw)
-        elif file_hash(path) != sha:
-            raise ValueError("PUBLIC_RAW_COLLISION")
+
+        def download():
+            nonlocal requests
+            if requests >= 12:
+                raise ValueError("PUBLIC_SOURCE_SCOPE_OR_REQUEST_LIMIT")
+            requests += 1
+            return bounded_get(client, url, 15_000_000)
+
+        suffix = "pdf" if parsed_url.path.lower().endswith(".pdf") else "html"
+        raw, proof = fetch_original(url, suffix, 15_000_000, download)
         receipt = {
             "url": url,
-            "path": str(path),
-            "sha256": sha,
-            "received_at": datetime.now().astimezone().isoformat(),
+            "path": str(shared_root / proof["file"]),
+            "sha256": proof["sha256"],
+            "received_at": proof["received_at"],
             "historical_first_seen_verified": False,
         }
         receipts.append(receipt)

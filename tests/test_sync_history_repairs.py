@@ -72,12 +72,11 @@ def html_report():
 
 
 def test_recovery_checks_scope_dates_raw_hash_and_reuses_body(tmp_path, monkeypatch):
-    monkeypatch.setattr(recovery, "ROOT", tmp_path)
-    raw = html_report()
-    (tmp_path / "raw.html").write_bytes(raw)
-    import hashlib
+    from app.services import fund_exposure_common
 
-    monkeypatch.setattr(recovery, "blob", lambda *_: (hashlib.sha256(raw).hexdigest(), "raw.html"))
+    monkeypatch.setattr(recovery, "ROOT", tmp_path)
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path)
+    raw = html_report()
     calls = []
     monkeypatch.setattr(dbfund_reports, "bounded_get", lambda *_: calls.append(1) or raw)
     monkeypatch.setattr(
@@ -97,7 +96,7 @@ def test_recovery_checks_scope_dates_raw_hash_and_reuses_body(tmp_path, monkeypa
         assert parsed["raw"]["primary_failure"] == failure
         assert parsed["raw"]["format"] == "HTML" and parsed["raw"]["url"] == recovery.REPRINT
     assert len(calls) == 1
-    (tmp_path / "raw.html").write_bytes(b"changed")
+    (tmp_path / parsed["raw"]["file"]).write_bytes(b"changed")
     with pytest.raises(ValueError, match="RAW_CHANGED"):
         recovery.recover_report(None, entry, failure)
     with pytest.raises(ValueError, match="SCOPE"):
@@ -106,14 +105,16 @@ def test_recovery_checks_scope_dates_raw_hash_and_reuses_body(tmp_path, monkeypa
 
 @pytest.mark.parametrize("fault", ["wrapper_date", "title", "period", "code"])
 def test_recovery_rejects_other_report_or_changed_publication(tmp_path, monkeypatch, fault):
+    from app.services import fund_exposure_common
+
     monkeypatch.setattr(recovery, "ROOT", tmp_path)
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path)
     raw = html_report()
     if fault == "wrapper_date":
         raw = raw.replace(b"2020-04-21", b"2020-04-22")
     if fault == "title":
         raw = raw.replace("2020年第1".encode(), "2021年第1".encode())
     monkeypatch.setattr(dbfund_reports, "bounded_get", lambda *_: raw)
-    monkeypatch.setattr(recovery, "blob", lambda *_: ("sha", "raw.html"))
     parsed = {
         "fund_code": "002112",
         "report_end": "2020-03-31",
@@ -129,23 +130,14 @@ def test_recovery_rejects_other_report_or_changed_publication(tmp_path, monkeypa
         recovery.recover_report(None, {"url": recovery.PRIMARY, "title": recovery.TITLE}, {"http_status": 404})
 
 
-def test_changed_reprint_cannot_be_backdated_to_original_publication(tmp_path, monkeypatch):
-    """原文重取发生变化时，历史可得时间至少为实际取得新版的时间。"""
-    import hashlib
-
-    from app.services.fund_exposure_common import read
+def test_old_reprint_age_does_not_trigger_a_second_download(tmp_path, monkeypatch):
+    from app.services import fund_exposure_common
     from app.services.fund_materials_store import versioned_save
 
     monkeypatch.setattr(recovery, "ROOT", tmp_path)
-    payload = [html_report()]
-
-    def blob(raw, _extension):
-        key = hashlib.sha256(raw).hexdigest()
-        (tmp_path / (key + ".html")).write_bytes(raw)
-        return key, key + ".html"
-
-    monkeypatch.setattr(recovery, "blob", blob)
-    monkeypatch.setattr(dbfund_reports, "bounded_get", lambda *_: payload[0])
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path)
+    calls = []
+    monkeypatch.setattr(dbfund_reports, "bounded_get", lambda *_: calls.append(1) or html_report())
     monkeypatch.setattr(
         dbfund_reports,
         "parse_text",
@@ -158,12 +150,13 @@ def test_changed_reprint_cannot_be_backdated_to_original_publication(tmp_path, m
         },
     )
     entry, failure = {"url": recovery.PRIMARY, "title": recovery.TITLE}, {"url": recovery.PRIMARY, "http_status": 404}
-    recovery.recover_report(None, entry, failure)
+    first = recovery.recover_report(None, entry, failure)
     cache = next((tmp_path / "readiness-extended/report-recovery").glob("*.json"))
-    receipt = read(cache)
+    receipt = fund_exposure_common.read(cache)
     receipt["checked_at"] = "2020-04-21T08:00:00+08:00"
     versioned_save(cache, receipt)
-    payload[0] += b"\nchanged"
     result = recovery.recover_report(None, entry, failure)
-    assert result["raw"]["revised_after_receipt"] is True
-    assert result["available_at"] == result["raw"]["received_at"]
+    assert calls == [1]
+    assert result["raw"]["sha256"] == first["raw"]["sha256"]
+    assert result["raw"]["received_at"] == first["raw"]["received_at"]
+    assert result["available_at"] == first["available_at"]

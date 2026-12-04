@@ -32,6 +32,7 @@ from app.services.fund_rating_public_stock_tables import parse
 from app.services.fund_rating_r5 import number
 from app.services.material_content import content_digest, source_bytes, source_exists
 from app.services.material_content import document_reader as PdfReader
+from app.services.shared_extraction import pdf_pages
 
 VERSION = "R5_DIRECT_INDEX_ORIGINALS_20261028_1"
 FEEDER_VERSION = "R5_FEEDER_INDEX_ORIGINALS_20261028_1"
@@ -106,7 +107,7 @@ class Originals:
         if digest not in self.pages_cache:
             ref = self.sources[digest]
             if ref["file"].lower().endswith(".pdf"):
-                self.pages_cache[digest] = [p.extract_text() or "" for p in PdfReader(self.load(digest)).pages]
+                self.pages_cache[digest] = pdf_pages(self.load(digest), reader=PdfReader)
                 if ref.get("folio_prefix") == "PHYSICAL_PAGE_ONE_BASED":
                     self.pages_cache[digest] = physical_page_prefix(self.pages_cache[digest])
             else:

@@ -20,6 +20,14 @@ def test_contiguous_appointment_still_works():
     assert appointment_verified(['杨梦 任职2019-09-26'], '杨梦', date(2019, 9, 26))
 
 
+def test_contiguous_appointment_accepts_zero_padding_without_partial_dates():
+    pages = ['祁世超 本基金的基金经理 2025 年 01 月 22 日']
+    assert appointment_verified(pages, '祁世超', date(2025, 1, 22))
+    assert not appointment_verified(pages, '祁世超', date(2025, 1, 2))
+    assert not appointment_verified(['祁世超 任职2025年011月22日'], '祁世超', date(2025, 11, 22))
+    assert appointment_verified(['祁世超 任职2025年01月02日'], '祁世超', date(2025, 1, 2))
+
+
 def test_full_issuer_json_can_anchor_quarter_but_market_json_cannot(monkeypatch):
     from app.services.fund_rating_management_anchor import verify_management_anchor
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from app.services.daily_shared_inputs import shared_reads
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import now, read, save
 from app.services.material_file_access import physical_path
@@ -96,6 +97,7 @@ def load_source(path, kind):
     raise ValueError("V2_SOURCE_KIND_INVALID")
 
 
+@shared_reads()
 def prepare_trial(directory, selection, *, holdings=None, clock=None):
     """记下本次持仓范围及使用的资料，复用原件，不重新采集或生成方向。"""
     directory = local_path(directory)
@@ -214,6 +216,7 @@ def prepare_trial(directory, selection, *, holdings=None, clock=None):
     return manifest
 
 
+@shared_reads()
 def checked_input(directory, entry):
     packet = read(directory / "inputs" / (entry["fund_code"] + ".json"))
     if digest(packet) != entry["packet_hash"]:
@@ -279,6 +282,7 @@ def evaluate_trial(directory, reviews_file, *, holdings_provider=current_holding
                 "summary": r.summary,
                 "evaluated_at": at.isoformat(),
                 "source_cutoff": packet["source_cutoff"],
+                **({"information_cutoff": data["information_cutoff"]} if data.get("information_cutoff") else {}),
                 "input_mode": packet["input_mode"],
                 "period": packet["periods"][r.horizon],
                 "packet_hash": digest(packet),

@@ -1,7 +1,7 @@
 """逐基金补数清单的固定项目、取数来源和当天勾选状态。
 
 每只当前持仓基金长期使用同一份清单。固定项目和来源由基金档案维护，
-发现漏项或来源变更时更新档案。清单只显示当天的勾选状态，不追加往日流水。
+发现漏项或来源变更时更新档案。清单显示当天的勾选状态和本基金分析规则，不追加往日流水。
 任务核实所需日期的数据后才打勾；仍缺数据、来源或日期未核实的项目留空。
 """
 
@@ -12,17 +12,30 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.services.direction_1d_protocol import ZONE
+from app.services.fund_daily_checklist_dates import (
+    MARKET_TIMINGS,
+    REVIEW_TIMINGS,
+    checklist_clock,
+    optional_review_fields,
+    public_by_cutoff,
+    quote_requirement,
+    requirement_timing,
+)
+from app.services.fund_daily_checklist_view import operation_item, round_appendix
+from app.services.fund_daily_supplement_history import save_listing
 from app.services.fund_exposure_common import _publish, now, read
 from app.services.fund_materials_store import versioned_save
 from app.services.fund_supplement_requirements import (
     FX_SOURCE,
     SECTIONS,
     checklist_requirements,
+    complete_analysis_rules,
     disclosure_directory,
     nav_sources,
     section_for,
 )
 from app.services.material_content import source_exists
+from app.services.prediction_daily_guidance import CROSS_YEAR_DATE_RULE
 from app.services.prediction_window_v2 import is_midnight
 
 TEMPLATES = {
@@ -38,6 +51,31 @@ TEMPLATES = {
     },
 }
 HORIZONS = ["T1", "T5_V1", "T20_V1", "M6_V1"]
+HORIZON_LABELS = {"T1": "一日", "T5_V1": "五日", "T20_V1": "二十日", "M6_V1": "半年"}
+CHECKLIST_RULE_HEADING = "## 本基金评分、预测与建议规则"
+ANALYSIS_RULE_GUIDANCE = (
+    "- 评分先锁定本份额、最近完整评分月和当期正式评分方法。按上方八项清单分别留日期、原件、"
+    "计算或核验结果。部分分列明实得分项、原权重覆盖及缺项，取数和方法缺口分别记录。",
+    "- 每日预测使用北京时间 00:30 前已公开的信息。每个周期分别写主因、最强反证、对实际持仓的净影响、"
+    "持续时间、方向、把握和改判条件。已公开的未来安排按情景评估。"
+    "补查后仍缺可能翻转方向的已发生核心事实，保留正式方向缺项，并记录两边条件和实查结果。",
+    "- 建议用正式服务核对本人持有偏好。短线优先看五日，均衡看五日和二十日，长线看二十日和半年。"
+    "所需方向都偏下时进入减仓判断，否则在资金条件支持时评估持有或暂缓加仓。已确认的风险线、用款、"
+    "账本和交易条件优先，条件不足时写清可交付的判断与复查要求。",
+)
+GENERAL_RATING_RULES = (
+    "先用合同、产品资料概要和最新报告核对份额类别、合同基准、真实投向和当前费率，再按该基金类型的正式方法评分。",
+    "逐项记录所需日期、来源、计算口径和缺项。已具备正式依据的分项可交部分分，并注明覆盖权重。",
+)
+GENERAL_PREDICTION_RULES = {
+    "T1": "按实际投向查截点前最近已结束且已公开的市场时段。核对主要资产的价格、当天已公开事件以及对净值的影响。",
+    "T5_V1": "对比最近几个适用估值日与市场时段，核对价格、资金及本窗口已公开的事件能否持续影响主要持仓。",
+    "T20_V1": "按该基金实际投向核对未来约一个月的主要风险和收益来源。已经发生的事实和已公告计划按各自阶段取用。",
+    "M6_V1": "按该基金实际资产和合同口径列主要、有利、不利三种情形，写清半年方向、把握及改变判断的条件。",
+}
+GENERAL_ADVICE_RULES = (
+    "按本人确认证据核对持有偏好、账户、用款和风险条件，匹配适用预测周期；可卖份额、费用和到账时间按本份额与实际交易渠道复核。",
+)
 SOURCE_RESULTS = {
     "ADDRESS_CHANGED": "原地址已确认变更",
     "NOT_PUBLISHED": "所需日期尚未披露",
@@ -58,6 +96,11 @@ def profiles():
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def holding_checklist_profile(profile):
+    """当前持仓统一使用开工清单，档案内容继续来自本份额。"""
+    return {**profile, "detailed_checklist": True, "cutoff_checklist": True}
+
+
 def confirmed_us_exception(code, day, contract):
     """只接受登记过的基金、具体日期及本份额现用条款。"""
     proof = profiles().get(code, {}).get("verified_valuation_dates", {})
@@ -70,6 +113,37 @@ def confirmed_us_exception(code, day, contract):
     return None
 
 
+def _analysis_rule_lines(rules):
+    rules = rules or {}
+    predictions = rules.get("prediction") or {}
+    pending_note = [] if complete_analysis_rules(rules) else [
+        "", "本份额专属规则待补齐。未登记的部分先按下列通用规则及本份额已核实的资料执行。",
+    ]
+    return [
+        *pending_note,
+        "", "### 评分规则", "", *(f"- {rule}" for rule in (rules.get("rating") or GENERAL_RATING_RULES)),
+        "", "### 四周期预测规则", "",
+        f"- **跨年预计目标日**　{CROSS_YEAR_DATE_RULE}",
+        *(f"- {rule}" for rule in rules.get("prediction_basis", ())),
+        *(f"- **{label}**　{predictions.get(horizon) or GENERAL_PREDICTION_RULES[horizon]}"
+          for horizon, label in HORIZON_LABELS.items()),
+        "", "### 建议规则", "", *(f"- {rule}" for rule in (rules.get("advice") or GENERAL_ADVICE_RULES)),
+    ]
+
+
+def checklist_rule_block(rules):
+    from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+    guidance = ANALYSIS_RULE_GUIDANCE
+    if (rules or {}).get("rating_method") == CHIP_REVISION:
+        guidance = (
+            "- 评分先锁定本 C 份额和最近完整评分月，分别记录五项输入、来源日期与取值状态。"
+            "经理、稳定性和流动性资料继续用于核对产品事项和持有诊断。",
+            *guidance[1:],
+        )
+    return "\n".join(["", CHECKLIST_RULE_HEADING, "", *guidance, *_analysis_rule_lines(rules), ""])
+
+
 def save_profiles(directory, rows):
     from app.services.nav_repair import domestic_calendar_supported
 
@@ -79,26 +153,32 @@ def save_profiles(directory, rows):
     for row in sorted(rows, key=lambda row: row["fund_code"]):
         code = row["fund_code"]
         saved = configured.get(code, {})
-        entry = {
-            **TEMPLATES.get(saved.get("template"), {}),
+        domestic = domestic_calendar_supported(row)
+        template = saved.get("template") or ("domestic" if domestic else None)
+        entry = holding_checklist_profile({
+            **TEMPLATES.get(template, {}),
             **saved,
+            "template": template,
             "name": row["fund_name"],
             **{key: row.get(key) for key in ("fund_type", "source_fund_type", "invest_type")},
             "benchmark": row.get("benchmark"),
             "share_currency": saved.get("share_currency"),
             "retry_time": "按各来源披露时间核定",
-        }
-        if not entry.get("valuation_policy") and domestic_calendar_supported(row):
+        })
+        if not entry.get("valuation_policy") and domestic:
             entry["valuation_policy"] = "现有沪深官方日历规则"
         records[code] = entry
         quote_sources = [
             f"{key} {value or '待核'}" for key, value in entry.get("market_references", {}).items()
         ]
+        focus = entry.get("supplement_focus", {})
+        note = focus.get("scope_note") if entry.get("analysis_rules") else None
+        benchmark = focus.get("benchmark_timing") or entry["benchmark"] or "待核"
         lines.extend([
             "", f"## {code} {entry['name']}", "",
             f"- 份额币种 {entry['share_currency'] or '待核'}",
             f"- 底层基金 {', '.join(entry.get('target_funds', [])) or '见业绩基准及原报告'}",
-            f"- 业绩基准 {entry['benchmark'] or '待核'}",
+            f"- 业绩基准 {benchmark}",
             f"- 行情来源 {', '.join(quote_sources) or '待核'}",
             f"- 净值来源 {entry.get('nav_source', '待核')}",
             f"- 净值备用条件 {entry.get('nav_fallback', '待核')}",
@@ -108,13 +188,24 @@ def save_profiles(directory, rows):
         ])
         if evidence := entry.get("verified_valuation_dates"):
             lines.append(f"- 已核实估值日 {', '.join(evidence['market_dates'])}")
+        if note:
+            lines.append(f"- 基准适用说明 {note}")
+        if source := focus.get("benchmark_source"):
+            lines.append(f"- 基准核对来源 {source}")
+        if source := focus.get("market_source"):
+            lines.append(f"- 行情与公告核对来源 {source}")
+        lines.extend(_analysis_rule_lines(entry.get("analysis_rules")))
+    if records:
+        lines[1:1] = ["", *ANALYSIS_RULE_GUIDANCE]
     versioned_save(directory / "fund-profiles.json", records)
     (directory / "fund-profiles.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return records
 
 
-def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), sources=None, *, verified=None):
-    """只替换当天清单。每个勾都必须有本次核对结果。"""
+def save_fund_checklist(
+    folder, code, profile, window, day, tasks=(), ready=(), sources=None, *, verified=None, run_directory=None,
+):
+    """替换当天清单，返回日常待办条数。"""
     if not re.fullmatch(r"\d{6}", code):
         raise ValueError("INVALID_DAILY_FUND_CODE")
     folder.mkdir(parents=True, exist_ok=True)
@@ -123,16 +214,51 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
     pending = {}
     for task in tasks:
         pending.setdefault(task["field"], []).append(task)
+    detailed = profile.get("detailed_checklist", False)
+    preparation_only = profile.get("cutoff_checklist", False)
+    requirements = checklist_requirements(code, profile)
+    special_fields = (optional_review_fields(profile)
+                      | {row["id"] for row in requirements if row.get("id", "").startswith("CLOSE:")})
+    active_requirements = [row for row in requirements if row.get("timing") not in REVIEW_TIMINGS
+                           and (not preparation_only or section_for(row["use"]) != "预测结果核验")]
+    cutoff, market_day = checklist_clock(
+        window, now(), active_requirements, include_domestic=preparation_only,
+    ) if detailed else (None, None)
+    item_count = 0
+    pending_index = {}
+    section = "共同资料"
     lines = [
-        f"# {code} {profile['name']}补数清单",
-        "",
-        f"检查日期 {day} · 基准净值日 {window['base_nav_date']} · 目标净值日 {window['target_nav_date']}",
-        "",
-        "勾选表示本轮已核对资料及其时点、口径。已有合用资料可复用，只补新增、变化或缺失部分。",
+        f"# {code} {profile['name']}{' 取数与分析操作清单' if detailed else '补数清单'}",
         "",
     ]
+    if not detailed:
+        lines.extend([
+            f"检查日期 {day} · 基准净值日 {window['base_nav_date']} · 目标净值日 {window['target_nav_date']}", "",
+            "勾选表示本轮已核对资料及其时点、口径。已有合用资料可复用，只补新增、变化或缺失部分。", "",
+        ])
 
     def item(key, label, source, requirement=None):
+        nonlocal item_count
+        if detailed:
+            item_count += 1
+            item_tasks = pending.get(key, ())
+            receipt = verified.get(key)
+            timing = requirement_timing(requirement or {}, window, cutoff, market_day)
+            if timing.get("timing") in MARKET_TIMINGS and not timing.get("observation_start"):
+                required = timing["required_date"]
+                older_rows = bool(item_tasks or receipt)
+                item_tasks = tuple(t for t in item_tasks if t.get("required_date") == required)
+                if receipt and receipt.get("required_date") != required:
+                    receipt = None
+                if older_rows and not item_tasks and not receipt:
+                    item_tasks = ({"next_source": source, "required_date": required},)
+            anchor = operation_item(
+                lines, item_count, label, source, requirement,
+                folder=folder, key=key, tasks=item_tasks, receipt=receipt, timing=timing,
+            )
+            if item_tasks:
+                pending_index.setdefault(section, []).append((label, anchor, item_tasks, timing))
+            return
         mark = "✓ 已核实" if key in ready and key not in pending else "□ 待核实"
         lines.append(f"- **{mark}**　{label}。来源 {source or '待核'}。")
         if requirement and requirement.get("verification"):
@@ -151,11 +277,29 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
     benchmark = profile.get("supplement_focus", {}).get("benchmark_timing") or profile.get("benchmark")
     if benchmark:
         lines.extend([f"合同基准 {benchmark}。", ""])
+    elif detailed:
+        lines.extend(["合同基准待从本份额生效合同核实。", ""])
     if note := profile.get("supplement_focus", {}).get("scope_note"):
         lines.extend([note, ""])
-    lines.extend(["## 共同资料", ""])
+    section_level = "###" if detailed else "##"
+    if detailed:
+        cutoff_note = "预测只用北京时间 00:30 前已公开的资料。" if is_midnight(window) else ""
+        lines.extend([
+            "## 开工步骤", "",
+            f"1. 确认本轮持仓名单、基金代码、份额类别和原估值窗口。{cutoff_note}按每项的实际日期和公开时间取数。",
+            "2. 按下面的完整清单逐项检查已有资料。日期、版本和口径都对得上的可以复用，只补新增、变更和缺失项。",
+            "3. 逐项记录实际查了什么、查到什么、证据在哪。尚未公布、缺少权限和已查到部分分别留在本轮待办。",
+            "4. 按本文的评分、四周期预测和建议规则生成结果，记录来源、缺项及改判条件。",
+            "5. 当天续办从文末本轮记录回到对应取数条目，接着补齐预测所需资料。", "",
+            "## 完整取数清单", "",
+            "以下是生成本轮评分、预测和建议时要逐项检查的资料。", "",
+            f"勾选对应 {day} 这轮。待核对表示本轮尚无逐项核实回执，待补齐表示已查过且仍有缺口。"
+            "「已核实」用于资料，「结果已核对」用于读回评分、预测或建议。", "",
+        ])
+    lines.extend([f"{section_level} {section}", ""])
     if is_midnight(window):
-        lines.append(f"- 基准日正式净值供到期核对。方向审阅可先进行。查询来源 {nav_sources(code)}。")
+        if not preparation_only:
+            lines.append(f"- 基准日正式净值供到期核对。方向审阅可先进行。查询来源 {nav_sources(code)}。")
     else:
         item("NAV", f"本份额正式净值（`{code}.OF`）", nav_sources(code))
         if profile.get("nav_fallback"):
@@ -171,7 +315,8 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
     if profile.get("template") != "domestic" or "FX" in pending or "FX:VND/USD" in pending:
         fx = profile.get("fx_clause") or profile.get("fx_source")
         key = "FX:VND/USD" if "FX:VND/USD" in pending or "FX:VND/USD" in verified else "FX"
-        item(key, "估值使用的汇率", f"{FX_SOURCE}；" + (" ".join(fx.split()) if fx else "核本份额合同指定渠道"))
+        label = "本份额合同汇率口径及截点前可用汇率" if preparation_only else "估值使用的汇率"
+        item(key, label, f"{FX_SOURCE}；" + (" ".join(fx.split()) if fx else "核本份额合同指定渠道"))
     for target in profile.get("target_funds", []):
         item("TARGET:" + target, f"底层基金 `{target}` 最新报告及持仓",
              disclosure_directory(target))
@@ -180,6 +325,8 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
     tracked_symbols = {key.split(":", 1)[1] for key in pending.keys() | verified.keys() if key.startswith("CLOSE:")}
     symbols = set(registered) | set(retired) | set(sources) | tracked_symbols
     def quote_item(symbol):
+        if "CLOSE:" + symbol in special_fields:
+            return
         retirement = retired.get(symbol)
         if retirement and retirement["effective_date"] <= window["base_nav_date"]:
             description = retirement.get("description", "已终止交易，核对摘牌及换股")
@@ -192,13 +339,17 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
             if {"from", "to"} <= {key for key, _ in params}:
                 query = urlencode([(key, value) for key, value in params if key not in {"from", "to"}])
                 source = urlunsplit(url._replace(query=query)) + "（from、to 按所需行情日填写）"
-        item("CLOSE:" + symbol, f"`{symbol}` 基准日行情", source)
+        if preparation_only and cutoff:
+            item("CLOSE:" + symbol, f"`{symbol}` 截点前最近已公开的收盘行情", source, quote_requirement(symbol))
+        else:
+            item("CLOSE:" + symbol, f"`{symbol}` 基准日行情", source)
     for symbol in sorted(set(registered) | set(retired)):
         quote_item(symbol)
-    requirements = checklist_requirements(code, profile)
     for section in SECTIONS:
-        lines.extend(["", f"## {section}", ""])
-        for requirement in requirements:
+        if preparation_only and section == "预测结果核验":
+            continue
+        lines.extend(["", f"{section_level} {section}", ""])
+        for requirement in active_requirements:
             use = requirement["use"]
             if section_for(use) == section:
                 label = requirement["item"]
@@ -206,18 +357,38 @@ def save_fund_checklist(folder, code, profile, window, day, tasks=(), ready=(), 
                     label = use.split(" · ", 1)[1] + " · " + label
                 item(requirement.get("id", requirement["item"]), label, requirement["source"], requirement)
     if securities := sorted(symbols - set(registered) - set(retired)):
+        section = "逐证券行情"
         lines.extend([
-            "", "## 逐证券行情", "",
-            "这是资料包的行情取数范围。对勾核的是行情日期和来源。实际持仓及权重以对应日期的基金披露核对。", "",
+            "", f"{section_level} {section}", "",
+            ("这是资料包的行情取数范围。应核对行情日期和来源。实际持仓及权重以对应日期的基金披露核对。"
+             if detailed else
+             "这是资料包的行情取数范围。对勾核的是行情日期和来源。实际持仓及权重以对应日期的基金披露核对。"), "",
         ])
         for symbol in securities:
             quote_item(symbol)
-    _publish(folder / f"{code}.md", ("\n".join(lines) + "\n").encode("utf-8"), replace=True)
+    document = "\n".join(lines) + "\n"
+    # 旧批次的基金档案快照没有规则时，仍可用本基金已登记的规则更新清单。
+    rules = profile.get("analysis_rules") or profiles().get(code, {}).get("analysis_rules")
+    if detailed or rules:
+        document += checklist_rule_block(rules)
+    if detailed and (appendix := round_appendix(folder, run_directory, code, day, window, pending_index)):
+        document += "\n".join(appendix)
+    _publish(folder / f"{code}.md", document.encode("utf-8"), replace=True)
+    if detailed:
+        return sum(len(item_tasks) for rows in pending_index.values() for _, _, item_tasks, _ in rows)
+    return sum(len(item_tasks) for item_tasks in pending.values())
+
+
+def fund_checklist_directory(directory):
+    from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+    root = directory if (directory / INDEPENDENT_RERUN_TICKET).is_file() else directory.parent
+    return root / "fund-supplements"
 
 
 def reset_fund_checklists(directory, records, window, day):
     """新的一天沿用固定清单，只清空勾选；同一天续办使用原有核对状态。"""
-    folder = directory.parent / "fund-supplements"
+    folder = fund_checklist_directory(directory)
     for code, profile in sorted(records.items()):
         save_fund_checklist(folder, code, profile, window, day)
 
@@ -250,7 +421,7 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
     window = state["window"]
     current_profiles = read(directory / "fund-profiles.json") if records is None else records
     tasks = []
-    folder = directory.parent / "fund-supplements"
+    folder = fund_checklist_directory(directory)
     day = instant.date().isoformat()
     source_reviews = read_source_reviews(directory, day, window)
     month_end = (instant.date().replace(day=1) - timedelta(days=1)).isoformat()
@@ -279,7 +450,7 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                 task["retry_at"] = followup["retry_at"]
         tasks.append(task)
 
-    def save_current_checklist(code, profile, first, ready, observed_sources=None):
+    def save_current_checklist(code, profile, first, ready, cutoff, market_day, observed_sources=None):
         if inventory:
             # 清单已打勾的项目也要进入同一轮核对，程序的就绪标志只用来定位证据。
             existing = {task["field"] for task in tasks[first:]}
@@ -297,7 +468,12 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             }
             for field in sorted(ready - existing):
                 if field in sources:
-                    add(code, field, None, sources[field] or fallback)
+                    timing = {}
+                    if profile.get("cutoff_checklist") and field.startswith("CLOSE:"):
+                        symbol = field.split(":", 1)[1]
+                        if symbol not in profile.get("retired_market_references", {}):
+                            timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day)
+                    add(code, field, None, sources[field] or fallback, **timing)
             return
         verified, pending = {}, []
         for task in tasks[first:]:
@@ -310,31 +486,39 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                 pending.append(task)
         tasks[first:] = pending
         save_fund_checklist(folder, code, profile, window, day, pending,
-                            ready | verified.keys(), observed_sources, verified=verified)
+                            ready | verified.keys(), observed_sources, verified=verified, run_directory=directory)
 
-    def add_requirements(code, requirements, ready):
+    def add_requirements(code, requirements, ready, cutoff, market_day):
         for requirement in requirements:
             key = requirement.get("id", requirement["item"])
-            if key in ready and not inventory:
+            if requirement.get("timing") in REVIEW_TIMINGS or (key in ready and not inventory):
                 continue
             use = requirement["use"]
             section = section_for(use)
             date_key = requirement.get("evidence_date", "base_nav_date")
-            dates = {"评分": month_end, "买卖建议": day, "预测结果核验": None}
-            required_day = requirement.get("required_date", dates.get(section, window[date_key]))
+            outcome_day = window[date_key] if "evidence_date" in requirement else None
+            dates = {"评分": month_end, "买卖建议": day, "预测结果核验": outcome_day}
+            default_day = day if key == "fund_profile" and cutoff else dates.get(section, window[date_key])
+            required_day = requirement.get("required_date", default_day)
+            timing = requirement_timing(requirement, window, cutoff, market_day)
             add(code, key, None, requirement["source"], item=requirement["item"], use=use,
-                required_date=required_day, data_window=requirement.get("data_window") or requirement["item"],
+                data_window=requirement.get("data_window") or requirement["item"],
                 verification=requirement.get("verification") or "核对基金或证券身份、所需时点、数据口径及原件",
                 collection=requirement.get("collection", "按已登记取数入口或人工取证"),
                 reference_index=requirement.get("reference_index"),
                 check_key=requirement.get("check_key"), target_fund=requirement.get("target_fund"),
-                affects=requirement.get("horizons", HORIZONS if section == "四周期预测" else []))
+                **({"affects": requirement.get("horizons", HORIZONS if section == "四周期预测" else []),
+                    "required_date": required_day} | timing))
 
     for code in [fund_code] if fund_code else state["scope"]:
         saved = state["funds"].get(code, {})
         item = saved if saved.get("materials_checklist_day") == day else {}
         profile = current_profiles.get(code, {})
+        preparation_only = profile.get("cutoff_checklist", False)
         requirements = checklist_requirements(code, profile)
+        special_fields = (optional_review_fields(profile)
+                          | {row["id"] for row in requirements if row.get("id", "").startswith("CLOSE:")})
+        cutoff, market_day = checklist_clock(window, instant, requirements, include_domestic=preparation_only)
         ready, observed_sources = set(), {}
         notices = disclosure_directory(code)
         report_source = "；".join(filter(None, (profile.get("report_source"), notices)))
@@ -377,22 +561,32 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             for target in profile.get("target_funds", []):
                 add(code, "TARGET:" + target, None, disclosure_directory(target))
             for symbol, source in profile.get("market_references", {}).items():
-                add(code, "CLOSE:" + symbol, None, source)
-            add_requirements(code, requirements, ready)
-            save_current_checklist(code, profile, first, ready)
+                if "CLOSE:" + symbol not in special_fields:
+                    timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day) if preparation_only else {}
+                    add(code, "CLOSE:" + symbol, None, source, **timing)
+            add_requirements(code, requirements, ready, cutoff, market_day)
+            save_current_checklist(code, profile, first, ready, cutoff, market_day)
             continue
         if material["fund_code"] != code:
             raise ValueError("DAILY_CHECKLIST_MATERIAL_FUND_MISMATCH")
         docs = {doc["id"]: doc for doc in material["documents"]}
         for requirement in requirements:
             prefix = requirement.get("base_fact_prefix")
+            timing = requirement_timing(requirement, window, cutoff, market_day)
+            if timing.get("timing") in REVIEW_TIMINGS:
+                continue
             required_day = window[requirement.get("evidence_date", "base_nav_date")]
+            if timing:
+                required_day = timing["required_date"]
+                if required_day is None:
+                    continue
             oldest = (date.fromisoformat(required_day)
                       - timedelta(days=requirement.get("max_source_age_days", 0))).isoformat()
             if prefix and any(
                 key.startswith(prefix) and any(
                     ref in docs and docs[ref].get("raw_sha256")
                     and oldest <= (docs[ref].get("published_date") or "") <= required_day
+                    and (not timing or public_by_cutoff(docs[ref], cutoff))
                     for ref in fact.get("source_refs", [])
                 )
                 for key, fact in material.get("facts", {}).items()
@@ -432,17 +626,20 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                    if retirement["effective_date"] <= window["base_nav_date"]}
         ready.update("CLOSE:" + symbol for symbol in retired)
         for symbol, quote in quotes.items():
-            if symbol in retired:
+            if symbol in retired or "CLOSE:" + symbol in special_fields:
                 continue
             source = docs.get(quote.get("source_ref"), {})
             if source.get("url"):
                 observed_sources[symbol] = source["url"]
-            if quote.get("date") != window["base_nav_date"] or quote.get("change_pct") is None:
+            timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day) if preparation_only else {}
+            required = timing.get("required_date", window["base_nav_date"])
+            if (not required or quote.get("date") != required or quote.get("change_pct") is None
+                    or (timing and not public_by_cutoff(source, cutoff))):
                 add(code, "CLOSE:" + symbol, {"last_source": source.get("url"),
                                         "last_obtained_at": source.get("available_at"),
                                         "last_date": quote.get("date"),
                                         "latest_attempt": attempts.get(symbol)},
-                    profile.get("market_references", {}).get(symbol) or source.get("url"))
+                    profile.get("market_references", {}).get(symbol) or source.get("url"), **timing)
             elif source.get("url"):
                 ready.add("CLOSE:" + symbol)
         fx = next((row for row in item.get("overseas_attempts", [])
@@ -468,10 +665,10 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             add(code, "FX", None, FX_SOURCE + "；" + (profile.get("fx_clause") or "核对本份额合同指定汇率"))
         if "VALUATION_CALENDAR" not in ready and profile.get("valuation_policy") != "QDII_CNY_VN_CONTRACT_SESSION_V1":
             add(code, "VALUATION_CALENDAR", None, profile.get("contract_source") or disclosure_directory(code))
-        add_requirements(code, requirements, ready)
-        save_current_checklist(code, profile, first, ready, observed_sources)
+        add_requirements(code, requirements, ready, cutoff, market_day)
+        save_current_checklist(code, profile, first, ready, cutoff, market_day, observed_sources)
     if aggregate and not inventory:
-        versioned_save(
+        save_listing(
             directory / "supplement-tasks.json",
             {"window": window, "checked_at": instant.isoformat(), "tasks": tasks},
         )

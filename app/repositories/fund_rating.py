@@ -289,6 +289,11 @@ def publish(session: Session, batch: RatingBatch, *, rollback_reason: str | None
         if old.as_of_date > batch.as_of_date and not rollback_reason:
             raise RatingConflict("RATING_OLDER_BATCH")
         if not rollback_reason:
+            from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+            if ((old.input_snapshot.get("method") or {}).get("revision") == CHIP_REVISION
+                    and (batch.input_snapshot.get("method") or {}).get("revision") != CHIP_REVISION):
+                raise RatingConflict("CHIP_RATING_METHOD_DOWNGRADE")
             previous_v1 = any(m.get("bundle", {}).get("evidence_v1_calculation") for m in old.input_snapshot["members"])
             next_v1 = any(m.get("bundle", {}).get("evidence_v1_calculation") for m in batch.input_snapshot["members"])
             if previous_v1 and not next_v1:
@@ -428,4 +433,9 @@ def summary(result: RatingResult, batch: RatingBatch, *, invalid: bool, now: dat
     elif scored:
         # 完整新分也透传封存的100%覆盖，使市场摘要与同批次详情一致。
         output["scoreCoverage"] = result.public_evidence.get("scoreCoverage")
+        from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+        if ((batch.input_snapshot.get("method") or {}).get("revision") == CHIP_REVISION
+                and int((output["scoreCoverage"] or {}).get("missingWeight", "0")) > 0):
+            output["message"] = "估算分"
     return output

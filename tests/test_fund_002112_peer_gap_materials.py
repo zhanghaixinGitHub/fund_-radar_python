@@ -4,6 +4,7 @@ import hashlib
 
 import httpx
 import pytest
+from app.services import fund_exposure_common
 from app.services.fund_002112_zero_fit_review import read_json, save_once
 from scripts import fund_002112_peer_gap_materials as task
 
@@ -12,6 +13,7 @@ URL = "https://static.cninfo.com.cn/finalpage/2021-04-21/1209736995.PDF"
 
 @pytest.fixture
 def output(tmp_path, monkeypatch):
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path / "shared")
     monkeypatch.setattr(task, "OUTPUT", tmp_path)
     save_once(tmp_path / "protocol.json", {"maximum_download_requests": 40, "report_targets": []})
     return tmp_path

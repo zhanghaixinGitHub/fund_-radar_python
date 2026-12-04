@@ -154,7 +154,9 @@ class BoundedPublicReader:
     def close(self):
         self.client.close()
 
-    def fetch(self, url, *, params=None, group="company", maximum_bytes=4_000_000):
+    def fetch(self, url, *, params=None, group="company", maximum_bytes=4_000_000, original_version=None):
+        from app.services.original_downloads import fetch_original
+
         parsed = urlparse(url)
         if (
             parsed.scheme != "https"
@@ -168,7 +170,10 @@ class BoundedPublicReader:
             "https://www.nhsa.gov.cn/module/web/jpage/dataproxy.jsp",
         }:
             raise ValueError("POST_NOT_PUBLIC_QUERY")
-        key = digest({"url": url, "params": params})
+        identity = {"url": url, "params": params}
+        if original_version is not None:
+            identity["original_version"] = original_version
+        key = digest(identity)
         target = self.directory / "requests" / (key + ".json")
         receipt = self.directory / "receipts" / (key + ".json")
         if _sources.location_exists(receipt):
@@ -180,11 +185,11 @@ class BoundedPublicReader:
             return _sources.source_bytes(Path(saved["path"])), saved
         if _sources.location_exists(target):
             raise ValueError("INTERRUPTED_PUBLIC_REQUEST_NO_AUTORETRY")
-        consumed = sum(read(p)["group"] == group for p in (self.directory / "requests").glob("*.json"))
-        if consumed >= self.limits[group]:
-            raise ValueError("PUBLIC_REQUEST_LIMIT:" + group)
-        save(target, {"url": url, "params": params, "group": group, "at": datetime.now(ZONE).isoformat()})
-        try:
+        def download():
+            consumed = sum(read(p)["group"] == group for p in (self.directory / "requests").glob("*.json"))
+            if consumed >= self.limits[group]:
+                raise ValueError("PUBLIC_REQUEST_LIMIT:" + group)
+            save(target, {"url": url, "params": params, "group": group, "at": datetime.now(ZONE).isoformat()})
             time.sleep(max(0, 0.65 - (time.monotonic() - self.last)))
             self.last = time.monotonic()
             with self.client.stream(
@@ -199,19 +204,39 @@ class BoundedPublicReader:
                     raw.extend(part)
                     if len(raw) > maximum_bytes:
                         raise ValueError("PUBLIC_RESPONSE_SIZE_LIMIT")
-            blob = self.directory / "raw" / key
-            blob.parent.mkdir(parents=True, exist_ok=True)
-            _sources.write_source(blob, raw)
+            return bytes(raw)
+
+        try:
+            is_pdf = params is None and parsed.path.lower().endswith(".pdf")
+            is_article = params is None and (
+                group == "body" or re.fullmatch(r"/art/\d{4}/\d{1,2}/\d{1,2}/art_\d+_\d+\.html", parsed.path)
+            )
+            if is_pdf or is_article:
+                from app.services.fund_exposure_common import ROOT as shared_root
+
+                raw, proof = fetch_original(
+                    url, "pdf" if is_pdf else "html", maximum_bytes, download, version=original_version,
+                )
+                blob = shared_root / proof["file"]
+                identity, received = proof["sha256"], proof["received_at"]
+            else:
+                raw = download()
+                blob = self.directory / "raw" / key
+                blob.parent.mkdir(parents=True, exist_ok=True)
+                _sources.write_source(blob, raw)
+                identity, received = sha(blob), datetime.now(ZONE).isoformat()
             result = {
                 "ok": True,
                 "url": url,
                 "params": params,
                 "path": str(blob),
-                "sha256": sha(blob),
-                "received_at": datetime.now(ZONE).isoformat(),
+                "sha256": identity,
+                "received_at": received,
                 "group": group,
             }
         except (httpx.HTTPError, ValueError) as exc:
+            if not _sources.location_exists(target):
+                raise
             result = {
                 "ok": False,
                 "reason": str(exc) if isinstance(exc, ValueError) else type(exc).__name__,

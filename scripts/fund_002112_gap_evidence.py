@@ -75,6 +75,9 @@ def freeze():
 
 
 def fetch(label, url, *, form=None):
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     """按登记 URL 下载一次；失败也占预算，不跟随跳转、不绕过登录或拒绝访问。
 
     原文按 SHA-256 命名，开始及结束回执分开保存。中断和失败都不自动重试；
@@ -97,7 +100,7 @@ def fetch(label, url, *, form=None):
     folder = OUTPUT / "downloads"
     folder.mkdir(exist_ok=True)
     reserve, finish = folder / (label + ".json"), OUTPUT / (label + "-receipt.json")
-    if reserve.exists():
+    if finish.exists() or reserve.exists():
         result = read_json(finish if finish.exists() else reserve)
         if result["url"] != url or result.get("form") != form:
             raise ValueError("URL_CHANGED")
@@ -114,8 +117,12 @@ def fetch(label, url, *, form=None):
     }
     if form is not None:
         result["form"] = form
-    save_once(reserve, result)
-    try:
+
+    received_body = b""
+
+    def download():
+        nonlocal received_body
+        save_once(reserve, result)
         with httpx.Client(timeout=httpx.Timeout(25, connect=5), follow_redirects=False) as client:
             with client.stream("POST" if form is not None else "GET", url, data=form) as response:
                 result["http_status"] = response.status_code
@@ -130,24 +137,40 @@ def fetch(label, url, *, form=None):
                     raw.extend(part)
                     if len(raw) > 15_000_000:
                         raise ValueError("PUBLIC_SOURCE_TOO_LARGE")
-        raw = bytes(raw)
+        received_body = bytes(raw)
+        return received_body
+
+    def save_response(raw):
         sha = hashlib.sha256(raw).hexdigest()
-        target = folder / (sha + (".pdf" if raw.startswith(b"%PDF") else ".html"))
+        target = folder / (sha + ".html")
         if target.exists():
             if file_hash(target) != sha:
                 raise ValueError("RAW_HASH_CONFLICT")
         else:
             with target.open("xb") as stream:
                 stream.write(raw)
-        result.update(
-            status="RECEIVED",
-            path=str(target),
-            sha256=sha,
-            byte_count=len(raw),
-            received_at=datetime.now().astimezone().isoformat(),
-        )
+        return target, sha, datetime.now().astimezone().isoformat()
+
+    def mark_received(raw, target, sha, at):
+        result.update(status="RECEIVED", path=str(target), sha256=sha, byte_count=len(raw), received_at=at)
+
+    try:
+        if form is None:
+            suffix = "pdf" if parsed.path.lower().endswith(".pdf") else "html"
+            raw, proof = fetch_original(url, suffix, 15_000_000, download)
+            target = shared_root / proof["file"]
+            sha, at = proof["sha256"], proof["received_at"]
+            result.setdefault("http_status", 200)
+        else:
+            raw = download()
+            target, sha, at = save_response(raw)
+        mark_received(raw, target, sha, at)
     except (httpx.HTTPError, ValueError) as exc:
-        result.update(status="UNRESOLVED", reason=type(exc).__name__ if isinstance(exc, httpx.HTTPError) else str(exc))
+        if isinstance(exc, ValueError) and str(exc) == "REPORT_RESPONSE_NOT_PDF" and received_body:
+            # 保留服务器实际返回用于取证；后续原件检查仍会拒绝这段正文。
+            mark_received(received_body, *save_response(received_body))
+        else:
+            result.update(status="UNRESOLVED", reason=type(exc).__name__ if isinstance(exc, httpx.HTTPError) else str(exc))
     save_once(finish, result)
     return result
 

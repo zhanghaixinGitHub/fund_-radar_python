@@ -29,6 +29,11 @@ def section_for(use):
     return use
 
 
+def complete_analysis_rules(rules):
+    return bool(rules and rules.get("rating") and rules.get("advice")
+                and all((rules.get("prediction") or {}).get(horizon) for horizon in CYCLES))
+
+
 def checklist_requirements(code, profile):
     """共用项目复用同一规则；资产、合同基准和周期资料取自该基金档案。"""
     focus = profile.get("supplement_focus", {})
@@ -43,8 +48,14 @@ def checklist_requirements(code, profile):
     market = focus.get("market_source") or "该基金持仓所在交易所、发行人和行情数据源"
 
     def row(key, use, label, source, period, verify, *, route="人工取证", horizons=(), dimension=None):
-        return dict(id=key, check_key=key, use=use, item=label, source=source, data_window=period,
-                    verification=verify, collection=route, horizons=list(horizons), rating_dimension=dimension)
+        entry = dict(id=key, check_key=key, use=use, item=label, source=source, data_window=period,
+                     verification=verify, collection=route, horizons=list(horizons), rating_dimension=dimension)
+        if profile.get("cutoff_checklist") and use == "四周期预测":
+            entry["timing"] = "known_at_cutoff"
+            if route == "目标基金指定日行情" and profile.get("template") == "domestic":
+                entry["timing"] = "market_at_cutoff"
+                entry["data_window"] = "截点前最近已结束的境内交易日，底层净值与收盘价按实际同日公开记录对齐"
+        return entry
 
     rows = [
         row("rating_return", "评分", "收益能力 · 本份额真实费后回报、同期合同基准和适用比较组净值",
@@ -80,16 +91,37 @@ def checklist_requirements(code, profile):
             "核对份额类别、费率分档、持有期和生效日，按现行评分口径计算",
             dimension="cost"),
     ]
-    if not focus:
-        rows.append(row("fund_profile", "评分", "核对本份额个别档案的合同基准、真实投向和四周期来源",
+    from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+    chip_rating = (profile.get("analysis_rules") or {}).get("rating_method") == CHIP_REVISION
+    if chip_rating:
+        rows = [
+            row("rating_execution", "评分", "跟踪质量 · 一年日均绝对偏离与年化跟踪误差",
+                f"{own_nav}；{benchmark_source}；华夏基金逐日业绩基准 https://www.chinaamc.com/fund/008888/yjzoust_all.js",
+                RATING_WINDOW, "对齐日收益和合同基准，记录实测截止日及沿用或默认状态", dimension="efficiency"),
+            row("rating_return", "评分", "同类收益排名 · 一年总收益及三年年化收益",
+                f"{own_nav}；按基金报告核同指数联接 C 类及主题比较组，再查正式净值与分红",
+                RATING_WINDOW, "同日起止，保存比较名单、实际收益、名次和样本数", dimension="return"),
+            row("rating_risk", "评分", "下跌风险 · 各合同基准和本基金三年最大跌幅",
+                f"{own_nav}；{benchmark_source}；中证指数 https://www.csindex.com.cn/",
+                RATING_WINDOW, "相同合同基准去重，核对各最大跌幅起止日", dimension="risk"),
+            row("rating_holdings", "评分", "持仓集中度 · 实际最大单只和前十大合计占比",
+                f"{report}；目标基金及主题同类的同期季报", "评分截止前可见的同期两层报告",
+                "按净资产分母合并直接与间接个股占比，保留可比样本", dimension="holdings"),
+            row("rating_cost", "评分", "买卖费用 · 持有一年适用的标准申购费和赎回费",
+                f"{directory}；华夏基金费率 https://www.chinaamc.com/fund/008888/jijinfeilv.shtml",
+                "评分截止日有效费率", "核对 C 类费率，运作费用随分披露", dimension="cost"),
+        ]
+    if not focus or (profile.get("detailed_checklist") and not complete_analysis_rules(profile.get("analysis_rules"))):
+        rows.append(row("fund_profile", "评分", "补齐本份额档案、专属分析规则和取数来源",
                         f"{notices}；{report}", "该持仓进入每日任务时",
-                        "将已核对的基准、相关市场、估值、汇率及各周期资料写入本基金档案"))
+                        "用本份额合同和最近披露核对实际投向、合同基准、估值日和适用汇率，登记已核实的评分、预测和建议规则"))
     if detail := focus.get("rating_data"):
         rows.append(row("rating_product_detail", "评分", detail, f"{benchmark_source}；{report}", RATING_WINDOW,
                         f"先核对本份额合同口径（{benchmark}）、基准身份和日期，再核原始观测覆盖及分档依据"))
 
     cycle_defaults = (
-        "基准日同口径行情及下一实际估值日开盘前后能进入判断的事件",
+        "截点前最近已结束的同口径行情及截点前已公开、可能影响下一估值日的事件",
         "基准日前近几日的价格与成交，以及后续五个实际估值日催化和反证",
         "后续二十个实际估值日内的政策、公告、经营及资金验证日期",
         "实际基准日起至半年目标的政策、行业和盈利路径，含基准、有利、不利情景",
@@ -127,7 +159,7 @@ def checklist_requirements(code, profile):
             horizons=CYCLES,
         ))
     rows.extend([
-        row("advice_rating", "买卖建议", "当期八项正式评分与持有诊断",
+        row("advice_rating", "买卖建议", "当期五项正式评分与持有诊断" if chip_rating else "当期八项正式评分与持有诊断",
             "基金雷达正式评分及持有诊断，包括经理、规模、同类排名、基准、回撤、费用和分红",
             "本次建议时点及最近应评月份", "核对当前有效评分来源和适用限制，读回同一基金完整诊断",
             route="系统读回"),

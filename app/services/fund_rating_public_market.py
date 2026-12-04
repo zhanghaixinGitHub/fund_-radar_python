@@ -109,7 +109,9 @@ def attachment_identity(refs: dict, root: Path, label: str, code: str, required_
 @lru_cache(maxsize=24)
 def _pdf_pages(raw: bytes) -> tuple[str, ...]:
     """同一批原件按字节复用文本；不同字节不会命中旧缓存。"""
-    return tuple(p.extract_text() or "" for p in PdfReader(raw).pages)
+    from app.services.shared_extraction import pdf_pages
+
+    return tuple(pdf_pages(raw, reader=PdfReader))
 
 
 def public_document(raw: bytes, ref: dict, code: str, required_title: str) -> tuple[list[str], dict | None]:

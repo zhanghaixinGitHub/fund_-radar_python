@@ -124,6 +124,24 @@ def collect(security: str, output: Path, *, documents=(), client=None, retry_loc
             value["source_attempts"].append(archived)
             # HTML定位需要原始链接表示；PDF则直接消费已经持久化的全文页。
             return (exact_source_text(stored).encode("utf-8") if label == "原件引用目录" else stored), archived
+        if label == "发行人原财报":
+            from app.integrations.dbfund_reports import bounded_get
+            from app.services.fund_exposure_common import ROOT
+            from app.services.original_downloads import fetch_original
+
+            def download_pdf():
+                return bounded_get(
+                    client, url, 15_000_000, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=False,
+                )
+
+            raw, proof = fetch_original(url, "pdf", 15_000_000, download_pdf)
+            source = {
+                "url": url, "final_url": url, "http_status": 200, "label": label,
+                "received_at": proof["received_at"], "sha256": proof["sha256"],
+                "raw_path": str(ROOT / proof["file"]),
+            }
+            value["source_attempts"].append(source)
+            return raw, source
         response = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
         raw = response.content
         if len(raw) > 15_000_000:

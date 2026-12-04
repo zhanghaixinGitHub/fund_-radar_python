@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from app.services import fund_daily_advice as advice
 
 
@@ -109,7 +110,8 @@ def test_one_fund_failure_does_not_prevent_other_funds_database_readback(monkeyp
 def test_qualified_direction_is_not_misreported_as_no_advice(monkeypatch):
     monkeypatch.setattr(advice, "owner_scope", lambda *args: ["013275"])
     value = {"fundCode": "013275", "strategyVersion": advice.VERSION, "reportId": "saved",
-             "adviceState": "QUALIFIED", "decision": "REDUCE"}
+             "adviceState": "QUALIFIED", "decision": "REDUCE", "missingOptionalFactors": [],
+             "executionConstraints": ["基准日正式净值用于到期核对预测。"]}
     class Saved(Connection):
         def execute(self, statement, parameters):
             return SimpleNamespace(scalar_one=lambda: value)
@@ -121,3 +123,41 @@ def test_qualified_direction_is_not_misreported_as_no_advice(monkeypatch):
             200, request=httpx.Request("POST", url), json=value)))
     result = advice.generate_advice(backend, ["013275"], {}, engine_factory=SavedEngine)
     assert result["counts"] == {"QUALIFIED": 1} and result["actionable_count"] == 1
+    assert result["items"][0]["execution_constraints"] == value["executionConstraints"]
+
+
+@pytest.mark.parametrize("decision,conditions", [
+    ("HOLD", ["五日和二十日均转跌后复核"]),
+    ("AVOID", ["资金和持仓缺项补齐后复核"]),
+    ("AVOID", []),
+])
+def test_daily_reference_keeps_rating_gaps_and_requires_reassessment(monkeypatch, decision, conditions):
+    monkeypatch.setattr(advice, "owner_scope", lambda *args: ["001632"])
+    value = {"fundCode": "001632", "strategyVersion": advice.VERSION, "reportId": "saved",
+             "adviceState": "QUALIFIED", "decision": decision, "dailyReferenceAdvice": True,
+             "missingOptionalFactors": ["缺目标执行评分"], "reassessmentConditions": conditions}
+
+    class SavedEngine(Engine):
+        def connect(self):
+            class Saved(Connection):
+                def execute(self, statement, parameters):
+                    return SimpleNamespace(scalar_one=lambda: value, scalar_one_or_none=lambda: value)
+            return Saved()
+
+    def post(url, **kwargs):
+        assert kwargs["params"] == {"dailyReference": "true"}
+        return httpx.Response(200, request=httpx.Request("POST", url), json=value)
+
+    backend = SimpleNamespace(settings=SimpleNamespace(core_service_base_url="http://local"), owner="owner",
+                              client=SimpleNamespace(post=post))
+    pending = [{"step": "COMPLETE_RATING", "status": "PARTIAL"}]
+    receipt = advice.generate_advice(backend, ["001632"], {"001632": pending}, engine_factory=SavedEngine)
+    row = receipt["items"][0]
+    assert row["pending_dependencies"] == pending and receipt["status"] == "ACTION_REQUIRED"
+    assert advice.reference_advice_delivered(row) is bool(conditions)
+    assert row["status"] == ("QUALIFIED" if conditions else "WAITING_INPUTS")
+    if conditions:
+        assert row["missing"] == ["缺目标执行评分"]
+        assert advice.read_saved_advice("owner", receipt, engine_factory=SavedEngine)[0]["read_back"]
+        value["reassessmentConditions"] = []
+        assert not advice.read_saved_advice("owner", receipt, engine_factory=SavedEngine)[0]["read_back"]

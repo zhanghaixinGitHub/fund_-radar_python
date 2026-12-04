@@ -267,9 +267,11 @@ def target_contract_index(record, owner, target):
 def csi_index_original(code):
     import httpx
 
-    from app.services.fund_exposure_common import ROOT, blob, now
+    from app.integrations.dbfund_reports import bounded_get
+    from app.services.fund_exposure_common import ROOT
     from app.services.fund_rating_market_review import normalized_text
     from app.services.material_content import document_reader
+    from app.services.original_downloads import fetch_original
 
     filename, terms = {
         "930653.CSI": ("930653hbook.pdf", ("指数名称:中证食品饮料指数", "指数简称:CS食品饮", "指数代码:930653")),
@@ -277,16 +279,23 @@ def csi_index_original(code):
     }[code]
     url = ("https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/"
            f"indices/detail/files/zh_CN/{filename}")
-    with httpx.Client(timeout=httpx.Timeout(12, connect=5), trust_env=False) as client:
-        response = client.get(url)
-    response.raise_for_status()
-    if not response.content.startswith(b"%PDF-") or len(response.content) > 2_000_000:
-        raise ValueError("DAILY_CSI_INDEX_ORIGINAL_NOT_PDF")
-    text = normalized_text("\n".join(page.extract_text() or "" for page in document_reader(response.content).pages))
-    if not all(term in text for term in terms):
-        raise ValueError("DAILY_CSI_INDEX_ORIGINAL_IDENTITY")
-    sha, path = blob(response.content, "pdf")
-    return text, {"url": url, "sha256": sha, "path": str(ROOT / path), "retrieved_at": now().isoformat()}
+
+    def download():
+        with httpx.Client(timeout=httpx.Timeout(12, connect=5), trust_env=False) as client:
+            return bounded_get(client, url, 2_000_000)
+
+    text = ""
+
+    def validate(raw):
+        nonlocal text
+        text = normalized_text("\n".join(page.extract_text() or "" for page in document_reader(raw).pages))
+        if not all(term in text for term in terms):
+            raise ValueError("DAILY_CSI_INDEX_ORIGINAL_IDENTITY")
+
+    # 此入口只用说明书核指数名称和代码，不把重复下载的时间当作新披露时点。
+    _, receipt = fetch_original(url, "pdf", 2_000_000, download, validate=validate)
+    return text, {"url": url, "sha256": receipt["sha256"], "path": str(ROOT / receipt["file"]),
+                  "retrieved_at": receipt["received_at"]}
 
 
 def portfolio_originals(record, code, day):

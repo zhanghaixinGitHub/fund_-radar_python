@@ -253,7 +253,11 @@ def update_new_rules(
                     candidate_dossier = _load(root, ref["dossier"])
                     if len(candidate_dossier["entries"]) != 1 or candidate_dossier["entries"][0]["fund_code"] != code:
                         raise ValueError("RATING_PIPELINE_DOSSIER_IDENTITY")
-                    if _period_covered(candidate_dossier["entries"][0], observed, as_of):
+                    from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+                    current_revision = ((previous or {}).get("input_snapshot", {}).get("method") or {}).get("revision")
+                    if ((current_revision != CHIP_REVISION or candidate_dossier.get("revision") == CHIP_REVISION)
+                            and _period_covered(candidate_dossier["entries"][0], observed, as_of)):
                         dossier = candidate_dossier
             if rating_review_required(code):
                 item.update(

@@ -16,7 +16,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.session import get_engine
 from app.integrations.market_fund_reports import MarketReportClient, read_source
-from app.integrations.public_fund_reports import BODY_URL, CATALOG_URL
+from app.integrations.public_fund_reports import CATALOG_URL, report_period
 from app.services.fund_exposure_common import now, read
 from app.services.fund_materials_store import versioned_save
 
@@ -81,6 +81,19 @@ class MarketNewsClient(MarketReportClient):
 
     def news_body(self, code: str, entry: dict, old: dict | None = None) -> dict:
         """已取得的同一公告版本复用原文；目录标题或日期变化时重新取得并保留旧版。"""
+        minimum = 1500 if report_period(entry["title"]) else 50
+
+        def extract(raw, *, minimum_length=50):
+            value = json.loads(raw)
+            data = value.get("data") or {}
+            body = data.get("notice_content", "")
+            if (
+                value.get("success") != 1 or data.get("art_code") != entry["id"]
+                or not isinstance(body, str) or len(body.strip()) < minimum_length
+            ):
+                raise ValueError("MARKET_NEWS_BODY_UNVERIFIED")
+            return data, body
+
         # 身份核验失败时正文回执仍已归档，不能因为尚未进入items就重复下载。
         # 只以原响应中的公告号、标题和公开日期重新绑定；身份仍由下方逐篇核验。
         receipt = self.root / "body-receipts" / code / (entry["id"] + ".json")
@@ -115,22 +128,13 @@ class MarketNewsClient(MarketReportClient):
             received = old["source"]["received_at"]
             source = old["source"]
         else:
-            params = {"client_source": "web_fund", "show_all": 1, "art_code": entry["id"]}
-            raw = self._get(BODY_URL, params)
-            source = self._archive(raw, ".json", BODY_URL, params)
+            raw, source = self.announcement(
+                code, entry, validate=lambda content: extract(content, minimum_length=minimum),
+            )
             received = source["received_at"]
         # 即便后续身份核验失败，也保存真实取得回执，避免只剩原始字节而丢失取得时间。
         versioned_save(self.root / "body-receipts" / code / (entry["id"] + ".json"), source)
-        value = json.loads(raw)
-        data = value.get("data") or {}
-        body = data.get("notice_content", "")
-        if (
-            value.get("success") != 1
-            or data.get("art_code") != entry["id"]
-            or not isinstance(body, str)
-            or len(body.strip()) < 50
-        ):
-            raise ValueError("MARKET_NEWS_BODY_UNVERIFIED")
+        data, body = extract(raw)
         identity = None
         if code not in {s.get("stock") for s in data.get("security", [])}:
             from app.services.fund_news_identity import checked_applicability

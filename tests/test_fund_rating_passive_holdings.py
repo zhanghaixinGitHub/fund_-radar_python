@@ -34,16 +34,20 @@ def test_etf_columns_interleave_name_but_identity_and_full_amount_are_required()
                              "fixture", target, "900")
 
 
-def test_nested_fund_investment_table_keeps_single_rank_and_full_amount_boundary():
+@pytest.mark.parametrize("amount_fragments", [("8,387,658,", "550.98"), ("8,387,658", ",550.98")])
+def test_nested_fund_investment_table_keeps_single_rank_and_full_amount_boundary(amount_fragments):
     legal = '隔离五百交易型开放式指数证券投资基金'
     own = ('2.1.1目标基金基本情况基金名称'+legal+'基金主代码5999992.2基金产品说明\n'
            '7.10 本报告期投资基金情况\n'
            '7.10.1 期末按公允价值占基金资产净值比例大小排序的前十名基金投资明细\n'
            '金额单位：人民币元\n序号 基金名称 公允价值\n'
-           +legal+'\n1 股票型 管理人 8,387,658,\n550.98 93.57\n7.11 本基金投资股指期货的投资政策')
+           +legal+'\n1 股票型 管理人 '+"\n公司 ".join(amount_fragments)+' 93.57\n7.11 本基金投资股指期货的投资政策')
     target = {'fund_code': '599999', 'legal_name': legal}
     result = module._fund_holding(Source(own), 'isolated', target, '8387658550.98')
     assert result['amount_cny'] == '8387658550.98' and result['table_rank_rows'] == ['1']
+    assert result['reported_amount_fragments'] == list(amount_fragments)
+    with pytest.raises(ValueError, match='AMOUNT_OR_NAME'):
+        module._fund_holding(Source(own), 'isolated', target, '8387658550.97')
     with pytest.raises(ValueError, match='COMPLETE_TARGET_FUND_TABLE'):
         module._fund_holding(Source(own.replace('7.11', '2 其他基金 100.00\n7.11')),
                              'isolated', target, '8387658550.98')

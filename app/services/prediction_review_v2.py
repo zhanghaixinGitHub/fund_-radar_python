@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from app.services.direction_1d_protocol import digest
+from app.services.direction_1d_protocol import ZONE, digest
 
 Explanation = Annotated[str, StringConstraints(strip_whitespace=True, min_length=12)]
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -239,6 +239,12 @@ def validate_review_v2(packet, data, value, *, at=None):
     captured = datetime.fromisoformat(packet["captured_at"])
     if source_cutoff.tzinfo is None or captured.tzinfo is None or source_cutoff > captured:
         raise ValueError("V2_CUTOFF_TIMEZONE_REQUIRED")
+    explicit_cutoff = data.get("information_cutoff")
+    information_cutoff = datetime.fromisoformat(explicit_cutoff) if explicit_cutoff else source_cutoff
+    if information_cutoff.tzinfo is None or information_cutoff > source_cutoff:
+        raise ValueError("V2_INFORMATION_CUTOFF_INVALID")
+    information_day = information_cutoff.astimezone(ZONE).date()
+    source_day = source_cutoff.astimezone(ZONE).date()
     documents = {doc["id"]: doc for doc in data.get("documents", [])}
     texts = catalog_v2(data)
     spans = {}
@@ -254,8 +260,21 @@ def validate_review_v2(packet, data, value, *, at=None):
                     stamp = datetime.fromisoformat(doc[name])
                     if stamp.tzinfo is None or stamp > source_cutoff:
                         raise ValueError("V2_SOURCE_AFTER_CUTOFF")
-            if doc.get("published_date") is not None and doc["published_date"] > packet["source_cutoff"][:10]:
+            published_date = doc.get("published_date")
+            if published_date is not None and date.fromisoformat(published_date) > source_day:
                 raise ValueError("V2_SOURCE_AFTER_CUTOFF")
+            if explicit_cutoff:
+                first_known = doc.get("published_at") or doc.get("available_at")
+                # 晚些取得的原件可凭早于截点的公开记录使用。同日仅有日期时，须有截点前的时间证明。
+                if not (
+                    (first_known and datetime.fromisoformat(first_known) <= information_cutoff)
+                    or (
+                        not doc.get("published_at")
+                        and published_date
+                        and date.fromisoformat(published_date) < information_day
+                    )
+                ):
+                    raise ValueError("V2_SOURCE_NOT_VISIBLE_AT_INFORMATION_CUTOFF")
 
     for row in r.reading:
         key = (row.kind, row.ref)
@@ -422,7 +441,9 @@ def validate_review_v2(packet, data, value, *, at=None):
             if not p["flat_bands"].get(r.classification.base_type, {}).get(r.horizon):
                 raise ValueError("V2_FLAT_BAND_UNREGISTERED")
         else:
-            if not any(c.kind == "EVIDENCE_GAP" for c in r.sensitivity_cases):
+            if not r.sensitivity_cases or (
+                not explicit_cutoff and not any(c.kind == "EVIDENCE_GAP" for c in r.sensitivity_cases)
+            ):
                 raise ValueError("V2_CONCRETE_SENSITIVITY_CASE_REQUIRED")
             expected_role = "SUPPORT_UP" if r.decision == "UP" else "SUPPORT_DOWN"
             main = [factors[key] for key in r.dominant_factors]
@@ -458,15 +479,19 @@ def validate_review_v2(packet, data, value, *, at=None):
                         )
                         # 日期必须出现在已读引句里，不能给同一条昨日行情随意标两个日期。
                         compact = re.sub(r"[-/\s]", "", q.text)
-                        if not is_market or day.strftime("%Y%m%d") not in compact or day > source_cutoff.date():
+                        if not is_market or day.strftime("%Y%m%d") not in compact or day > information_day:
                             raise ValueError("V2_PRICE_OBSERVATION_SOURCE_OR_DATE_INVALID")
                         days.add(day)
                     base = packet["periods"][r.horizon].get("base_date")
+                    base_day = date.fromisoformat(base) if base else None
+                    # 零点窗口的收益基准可能尚未闭市，使用截点前真实的多日行情。
+                    anchor = min(base_day, information_day) if early and base_day else base_day
                     if (
                         len(days) < 2
-                        or base is None
-                        or max(days) != date.fromisoformat(base)
-                        or min(days) < date.fromisoformat(base) - timedelta(days=period_rule["price_lookback_days"])
+                        or anchor is None
+                        or max(days) > anchor
+                        or (not early and max(days) != anchor)
+                        or min(days) < anchor - timedelta(days=period_rule["price_lookback_days"])
                     ):
                         raise ValueError("V2_MULTIDAY_PRICE_EVIDENCE_REQUIRED")
                 if factor.time_bucket == "ONGOING_EFFECT":

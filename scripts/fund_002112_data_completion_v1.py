@@ -6,14 +6,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
+import ssl
 import subprocess
 import sys
-import re
 import time
-import ssl
-from collections import defaultdict, Counter
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -150,7 +148,11 @@ def inventory():
 
 def fetch(url, group, maximum_bytes=128_000_000):
     """有界串行公开读取。失败记账不重试；HTTP 拒绝不更换身份绕过。"""
+    from urllib.parse import urlsplit
+
     import httpx
+    from app.services.fund_exposure_common import RAW_KINDS
+    from app.services.original_downloads import fetch_original
     key = hashlib.sha256(url.encode()).hexdigest()
     receipt_path = OUT / 'receipts' / f'{key}.json'
     if receipt_path.exists():
@@ -179,17 +181,25 @@ def fetch(url, group, maximum_bytes=128_000_000):
             raise ValueError('ARTICLE_IMAGE_OUTSIDE_EXACT_FROZEN_SCOPE')
         contract['incremental_limits']['article_images'] = len(image_urls)
     used = sum(read(p)['group'] == group for p in (OUT / 'requests').glob('*.json'))
-    if used >= contract['incremental_limits'][group]:
-        raise ValueError('INCREMENTAL_BUDGET_EXHAUSTED:' + group)
     total = sum(p.stat().st_size for p in (OUT / 'raw').glob('*'))
-    if total >= contract['max_total_new_bytes']:
-        raise ValueError('TOTAL_NEW_BYTES_EXHAUSTED')
-    save(request, {'url': url, 'group': group, 'at': now(), 'ordinal': used + 1})
+    for previous in (OUT / 'receipts').glob('*.json'):
+        proof = read(previous)
+        if proof.get('shared_download'):
+            total += proof['bytes']
     raw = OUT / 'raw' / key
-    raw.parent.mkdir(exist_ok=True)
     result = {'url': url, 'group': group, 'ok': False, 'at': now()}
-    time.sleep(contract['interval_seconds'])
-    try:
+    limit = min(maximum_bytes, contract['max_total_new_bytes'] - total)
+
+    def check_budget():
+        if used >= contract['incremental_limits'][group]:
+            raise ValueError('INCREMENTAL_BUDGET_EXHAUSTED:' + group)
+        if total >= contract['max_total_new_bytes']:
+            raise ValueError('TOTAL_NEW_BYTES_EXHAUSTED')
+
+    def download(staging):
+        check_budget()
+        save(request, {'url': url, 'group': group, 'at': now(), 'ordinal': used + 1})
+        time.sleep(contract['interval_seconds'])
         with httpx.Client(timeout=httpx.Timeout(90, connect=10), follow_redirects=False, trust_env=False,
                           verify=ssl.create_default_context()) as client:
             with client.stream('GET', url) as response:
@@ -197,14 +207,46 @@ def fetch(url, group, maximum_bytes=128_000_000):
                     ('content-type','content-length','last-modified','etag','location') if k in response.headers})
                 response.raise_for_status()
                 size = 0
-                with raw.open('xb') as f:
-                    for chunk in response.iter_bytes(131072):
-                        size += len(chunk)
-                        if size > min(maximum_bytes, contract['max_total_new_bytes']-total):
-                            raise ValueError('NEW_RESPONSE_SIZE_LIMIT')
-                        f.write(chunk)
-        result.update(ok=True, path=str(raw), sha256=sha(raw), bytes=size, received_at=now())
+                for chunk in response.iter_bytes(131072):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError('NEW_RESPONSE_SIZE_LIMIT')
+                    staging.write(chunk)
+        return size
+
+    try:
+        suffix = Path(urlsplit(url).path).suffix.lower().removeprefix('.')
+        if suffix not in RAW_KINDS and group in {'historical', 'association_original', 'public'}:
+            suffix = 'html'
+        raw.parent.mkdir(exist_ok=True)
+        if suffix in RAW_KINDS and group != 'industry':
+            import io
+
+            buffer = io.BytesIO()
+
+            def get_original():
+                try:
+                    download(buffer)
+                except (httpx.HTTPError, OSError, ValueError):
+                    if buffer.tell():
+                        with raw.open('xb') as stream:
+                            stream.write(buffer.getbuffer())
+                    raise
+                return buffer.getvalue()
+
+            content, proof = fetch_original(url, suffix, maximum_bytes, get_original)
+            from app.services.fund_exposure_common import ROOT as shared_root
+
+            result.update(ok=True, path=str(shared_root / proof['file']), sha256=proof['sha256'], bytes=len(content),
+                          received_at=proof['received_at'], shared_download=request.exists())
+        else:
+            check_budget()
+            with raw.open('xb') as stream:
+                size = download(stream)
+            result.update(ok=True, path=str(raw), sha256=sha(raw), bytes=size, received_at=now())
     except (httpx.HTTPError, OSError, ValueError) as e:
+        if not request.exists():
+            raise
         result.update(reason=type(e).__name__ + ':' + str(e)[:400], partial_path=str(raw) if raw.exists() else None)
     save(receipt_path, result)
     return result

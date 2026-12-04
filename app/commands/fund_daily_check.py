@@ -72,7 +72,11 @@ def assess(state, followthrough, scope, ratings_readback, checked_at, live_windo
         issues.append("OLD_PREDICTION_OUTCOMES_INCOMPLETE")
     daily = state.get("one_day_outcomes") or {}
     daily_summary = daily.get("summary") or {}
-    if not counts <= daily_summary.keys():
+    deferred = bool(state.get("scope_selection") and daily.get("status") == "DEFERRED_OWNER_WIDE"
+                    and set(daily.get("scope", [])) == set(scope))
+    if deferred:
+        issues.append("ONE_DAY_OUTCOMES_DEFERRED_OWNER_WIDE")
+    elif not counts <= daily_summary.keys():
         issues.append("ONE_DAY_OUTCOME_RECEIPT_MISSING")
     elif (
         daily.get("status") != "SUCCEEDED"
@@ -84,9 +88,9 @@ def assess(state, followthrough, scope, ratings_readback, checked_at, live_windo
         or daily_summary["total"] != daily_summary["completed"]
     ):
         issues.append("ONE_DAY_OUTCOMES_INCOMPLETE")
-    if one_day_readback is None:
+    if one_day_readback is None and not deferred:
         issues.append("ONE_DAY_OUTCOME_READBACK_MISSING")
-    elif (
+    elif one_day_readback is not None and (
         any(one_day_readback[k] for k in ("pending", "failed", "remaining"))
         or one_day_readback["total"] != one_day_readback["completed"]
         or one_day_readback["total"] != daily_summary.get("total")
@@ -123,7 +127,7 @@ def assess(state, followthrough, scope, ratings_readback, checked_at, live_windo
     return {
         "status": "SUCCEEDED" if not issues else "INCOMPLETE",
         "checked_at": checked_at,
-        "scope_kind": "SIMULATED_HOLDINGS",
+        "scope_kind": (state.get("scope_selection") or {}).get("policy", "SIMULATED_HOLDINGS"),
         "scope": scope,
         "fund_count": len(scope),
         "issues": issues,
@@ -170,7 +174,8 @@ def read_supplement_check(directory, state):
 
 def read_supplement_work(directory, state, at, code=None):
     """按原清单派发未通过验收的条目。只读本地记录，不生成上午检查回执。"""
-    from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
+    from app.services.fund_daily_checklist_dates import REVIEW_TIMINGS, optional_review_fields
+    from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS, profiles
     from app.services.fund_daily_supplements import task_key
 
     window = state["window"]
@@ -222,9 +227,14 @@ def read_supplement_work(directory, state, at, code=None):
                 and saved.get("job_id") == job and saved.get("window") == window):
             fund_rows.update({task_key(row): row for row in saved["items"] if row.get("fund_code") == fund})
 
+    current_profiles = profiles()
+    optional_fields = {fund: optional_review_fields(current_profiles.get(fund, {})) for fund in funds}
     for key, task in zip(keys, tasks, strict=True):
         fund, field, required_date = key
         if fund not in funds:
+            continue
+        if task.get("timing") in REVIEW_TIMINGS or field in optional_fields[fund]:
+            # 旧轮次回执继续按原目录核对完整性，按需复盘资料退出当前派工。
             continue
         row = source_rows.get(key, {})
         local = fund_rows.get(key, {})
@@ -260,6 +270,7 @@ def read_supplement_work(directory, state, at, code=None):
                 "field": field, "required_date": required_date, "outcome": outcome, "receipt_status": status,
                 "summary": row.get("summary"), "evidence_ref": row.get("evidence_ref"),
                 "next_source": row.get("next_source") or task.get("next_source"), "retry_at": retry,
+                **{name: task[name] for name in ("timing", "information_cutoff", "observation_start") if name in task},
             })
 
     audit = read_supplement_check(directory, state)

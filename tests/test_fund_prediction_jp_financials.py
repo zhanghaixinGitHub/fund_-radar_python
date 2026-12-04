@@ -54,6 +54,9 @@ def test_source_link_requires_exact_ticker_original_and_real_date(problem):
 
 def test_collection_creates_source_directory_and_reads_existing_native_pages(tmp_path, monkeypatch):
     """真实新目录写入和AES兼容页读取都走已有资料库接口，无加密依赖安装。"""
+    from app.services import fund_exposure_common
+
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path / "shared")
     monkeypatch.setattr(jp, "now", lambda: datetime.fromisoformat("2026-11-05T09:00:00+08:00"))
     monkeypatch.setattr(jp, "write_source", lambda path, raw: path.write_bytes(raw))
     monkeypatch.setattr(jp, "versioned_save", lambda path, value: None)

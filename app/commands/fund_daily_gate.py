@@ -3,12 +3,12 @@
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
+from app.services.fund_daily_budget import GATE_ROOT, complete_round, round_progress, runtime_deadline
 from app.services.fund_exposure_common import PROJECT, now, read
 from app.services.fund_materials_store import versioned_save
-
-GATE_ROOT = PROJECT / ".local-runs/daily-recovery"
 
 
 def main():
@@ -16,15 +16,17 @@ def main():
     parser.add_argument("--action", choices=("arm", "status", "round-complete", "hook"), required=True)
     parser.add_argument("--thread-id", required=True)
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--rerun-current-window", action="store_true")
     args = parser.parse_args()
-    from app.services.fund_daily_budget import budget_status, complete_round
-    from app.services.fund_daily_stop_gate import armed_ticket, block, evaluate_stop
+    if args.rerun_current_window and (args.action != "arm" or args.run_dir):
+        parser.error("当前窗口补跑只用于DailyArm，目录按真实窗口绑定")
+    from app.services.fund_daily_stop_gate import allow_current_window_rerun, armed_ticket, block, evaluate_stop
     from app.services.prediction_trial_v2 import storage_check
 
     at, ticket_path = now(), GATE_ROOT / "armed.json"
     ticket = read(ticket_path) if ticket_path.is_file() else {}
     if args.action == "status":
-        print(json.dumps({**ticket, "budget": budget_status(ticket, at)} if ticket else {"enabled": False},
+        print(json.dumps({**ticket, "round_progress": round_progress(ticket, at)} if ticket else {"enabled": False},
                          ensure_ascii=False))
         return
     if args.action == "round-complete":
@@ -41,28 +43,62 @@ def main():
             commander = Commander(directory, state, at)
             if ticket.get("identity") != commander.binding:
                 raise ValueError("DAILY_ROUND_ORIGINAL_IDENTITY_CHANGED")
-            ticket, result = complete_round(ticket, commander, at)
+            ticket, result = complete_round(ticket, commander, now())
             if result == "RECORDED":
                 versioned_save(ticket_path, ticket)
-        print(json.dumps({"status": result, "budget": budget_status(ticket, at)}, ensure_ascii=False))
+        print(json.dumps({"status": result, "round_progress": round_progress(ticket, at)}, ensure_ascii=False))
         return
     if args.action == "arm":
         storage_check(at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
-        directory = (args.run_dir or PROJECT / ".local-runs" / (
-            "daily-prediction-" + at.strftime("%Y%m%d"))).resolve()
-        if directory.parent != (PROJECT / ".local-runs").resolve():
+        root = (PROJECT / ".local-runs").resolve()
+        name = "daily-prediction-" + at.strftime("%Y%m%d")
+        same_day = ticket.get("day") == at.date().isoformat()
+        if args.rerun_current_window:
+            from app.services.fund_daily_runtime import LocalDailyBackend
+
+            backend = LocalDailyBackend(root / name)
+            try:
+                clock, owner, scope, window = backend.context()
+            finally:
+                backend.close()
+            directory = root / (name + "-target-" + window["target_nav_date"].replace("-", ""))
+            state = read(directory / "run.json")
+            at = datetime.fromisoformat(clock)
+            if (not scope or state["scope"] != scope or state["owner_user_id"] != owner
+                    or state["window"] != window or at >= datetime.fromisoformat(window["deadline_at"])):
+                raise ValueError("STOP_GATE_RERUN_LIVE_SCOPE_OR_WINDOW_CHANGED")
+        else:
+            active = ticket.get("run_dir") if same_day and ticket.get("current_window_rerun") else None
+            directory = Path(args.run_dir or active or root / name).resolve()
+            state = read(directory / "run.json") if (directory / "run.json").is_file() else {}
+        if directory.parent != root:
             parser.error("结束检查只绑定本项目原每日目录")
-        state = read(directory / "run.json") if (directory / "run.json").is_file() else {}
-        current = armed_ticket(directory, state, args.thread_id, at)
+        rerun = args.rerun_current_window or bool(same_day and ticket.get("current_window_rerun"))
+        current = armed_ticket(directory, state, args.thread_id, at, rerun=rerun)
+        if args.rerun_current_window and ticket.get("run_dir") != str(directory):
+            allow_current_window_rerun(ticket, current, at)
+            current["current_window_rerun"] = True
+            current["previous_run_dir"] = ticket["run_dir"]
+            versioned_save(ticket_path, current)
+            print(json.dumps(current, ensure_ascii=False))
+            return
         if ticket and ticket.get("day") == current["day"]:
             if any(ticket.get(key) != current.get(key) for key in ("thread_id", "run_dir")):
                 raise ValueError("STOP_GATE_ORIGINAL_TICKET_CHANGED")
             # 同日重入不清空原绑定；首次初始化前的空绑定可在初始化后补记。
             if ticket.get("identity") and ticket["identity"] != current["identity"]:
                 raise ValueError("STOP_GATE_ORIGINAL_IDENTITY_CHANGED")
-            # 同日重新开启、上下文压缩或进程重启都不能清零时间与轮数。
+            # 旧的时间或轮数暂停可在五小时及预测窗口内续办，保留原开始时间和轮数。
             current = {**current, **ticket, "identity": ticket.get("identity") or current["identity"],
-                       "limits": current["limits"], "mode": current["mode"]}
+                       "mode": current["mode"]}
+            current.pop("limits", None)
+            deadline = (state.get("window") or {}).get("deadline_at")
+            if (ticket.get("pause_status") in {"PAUSED_TIME_LIMIT", "PAUSED_ROUND_LIMIT"}
+                    and not ticket.get("accepted_at") and at < runtime_deadline(current)
+                    and (not deadline or at < datetime.fromisoformat(deadline))):
+                current["enabled"] = True
+                current["previous_pause"] = {"status": current.pop("pause_status"),
+                                             "at": current.pop("paused_at", None)}
         versioned_save(ticket_path, current)
         print(json.dumps(current, ensure_ascii=False))
         return
@@ -87,8 +123,7 @@ def main():
         versioned_save(GATE_ROOT / "last-stop-check.json", record)
         if record.get("accepted"):
             versioned_save(ticket_path, {**ticket, "enabled": False, "accepted_at": at.isoformat()})
-        elif record["status"] in {"PAUSED_TIME_LIMIT", "PAUSED_ROUND_LIMIT", "PAUSED_WINDOW_EXPIRED",
-                                 "PAUSED_DATE_CHANGED"}:
+        elif record["status"] in {"PAUSED_TIME_LIMIT", "PAUSED_WINDOW_EXPIRED", "PAUSED_DATE_CHANGED"}:
             versioned_save(ticket_path, {**ticket, "enabled": False, "paused_at": at.isoformat(),
                                         "pause_status": record["status"]})
     except OSError:

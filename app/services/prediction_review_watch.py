@@ -164,9 +164,12 @@ def stored_reviews(owner_hash, codes):
     """读取每只基金最新正式档案；本人校验在观察入口再次执行。"""
     if not codes:
         return []
+    from app.services.prediction_release_evidence import ReleaseEvidence
+
     result, archives = [], {}
     with get_engine().connect() as connection:
         connection.execute(text("SET TRANSACTION READ ONLY"))
+        evidence = ReleaseEvidence(connection)
         if connection.scalar(text("SELECT to_regclass('prediction_review_v2_release')")) is None:
             return []
         for code in sorted(set(codes)):
@@ -188,9 +191,12 @@ def stored_reviews(owner_hash, codes):
             if periods:
                 release = row["release_id"]
                 if release not in archives:
-                    archives[release] = connection.execute(
+                    archive = connection.execute(
                         text("SELECT archive FROM prediction_review_v2_release WHERE release_id=:id"), {"id": release}
                     ).scalar_one()
+                    archives[release] = archive if archive.get("publication_type") == "STRICT_V2_TRIAL" else (
+                        evidence.read_archive(archive)
+                    )
                 result.append((code, periods, archives[release]))
     return result
 

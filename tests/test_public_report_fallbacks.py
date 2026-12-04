@@ -24,6 +24,9 @@ def test_reprint_cannot_expand_scope_or_send_to_another_host(code, url):
 
 
 def test_body_outage_does_not_prevent_separate_catalog_endpoint(tmp_path, monkeypatch):
+    from app.services import fund_exposure_common
+
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path)
     monkeypatch.setattr(primary, "STORE", tmp_path)
     monkeypatch.setattr(primary, "blob", lambda raw, ext: ("sha", "raw.json"))
     monkeypatch.setattr(primary, "bounded_get", lambda *_a, **_k: json.dumps({"ErrCode": 0, "Data": [1]}).encode())

@@ -101,10 +101,13 @@ def catalog(client):
 
 def pdf(client, code, entry):
     """官网目录与原公告的报告期相同才读取 PDF，正文仍走共享身份和金额校验。"""
+    from app.integrations.public_fund_reports import announcement_body_version
+
     if code != "006038":
         raise ValueError("REPORT_PEER_SCOPE_INVALID")
     item = catalog(client).get((entry["report_end"], entry["report_type"]))
     if not item:
         raise ValueError("REPORT_ISSUER_PERIOD_NOT_FOUND")
-    raw, receipt = client.issuer_pdf(code, entry["ID"], url=item["url"])
+    version = announcement_body_version(item["title"], item["published_date"])
+    raw, receipt = client.issuer_pdf(code, entry["ID"], url=item["url"], version=version)
     return raw, {**receipt, "catalog_receipt": item["catalog_receipt"]}, item

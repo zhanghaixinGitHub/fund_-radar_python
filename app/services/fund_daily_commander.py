@@ -7,7 +7,9 @@ from hashlib import sha256
 from pathlib import Path
 
 from app.services.direction_1d_protocol import digest
+from app.services.fund_daily_originals import audit_supplement_originals
 from app.services.fund_daily_prediction import supplement_run_id
+from app.services.fund_daily_supplement_history import save_listing
 from app.services.fund_exposure_common import read
 from app.services.fund_materials_store import versioned_save
 from app.services.prediction_window_v2 import is_midnight
@@ -42,9 +44,9 @@ def publish_material_rows(directory, state, catalog, rows):
               "pending_funds": sorted({row["fund_code"] for row in pending}),
               "funds": {code: dict(Counter(row["status"] for row in rows if row["fund_code"] == code))
                         for code in state["scope"]}}
-    versioned_save(directory / "source-rechecks.json", {k: v for k, v in result.items() if k in {
+    save_listing(directory / "source-rechecks.json", {k: v for k, v in result.items() if k in {
         "day", "base_nav_date", "target_nav_date", "job_id"}} | {"items": rows})
-    versioned_save(directory / "supplement-tasks.json", {
+    save_listing(directory / "supplement-tasks.json", {
         "job_id": job, "window": window, "checked_at": state["checked_at"], "tasks": pending,
     })
     versioned_save(directory / "supplement-execution.json", result)
@@ -71,6 +73,7 @@ def initialize_material_ledger(directory, state, supplements):
 
 def merge_worker_receipt(directory, state, receipt, *, project):
     """正式合并明确执行，拒绝串期、漏条和缺少独立原件摘要的成功自述。"""
+    from app.services.fund_daily_checklist_dates import public_by_cutoff
     from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
     from app.services.fund_daily_supplements import task_key
     from app.services.material_file_access import original_bytes
@@ -82,9 +85,9 @@ def merge_worker_receipt(directory, state, receipt, *, project):
     catalog = read(directory / "supplement-catalog.json")
     if catalog.get("job_id") != supplement_run_id(state) or catalog.get("window") != state["window"]:
         raise ValueError("COMMANDER_CATALOG_CHANGED")
-    expected = {task_key(row) for row in catalog["tasks"] if row["fund_code"] == code}
+    expected = {task_key(row): row for row in catalog["tasks"] if row["fund_code"] == code}
     rows = receipt.get("items", [])
-    if len(rows) != len(expected) or {task_key(row) for row in rows} != expected:
+    if len(rows) != len(expected) or {task_key(row) for row in rows} != expected.keys():
         raise ValueError("COMMANDER_WORKER_RECEIPT_COVERAGE")
     allowed = set(VERIFIED_SOURCE_RESULTS) | {"NOT_ATTEMPTED", "REVIEW_REQUIRED", "NOT_PUBLISHED",
                                         "ACCESS_REQUIRED", "TEMPORARY_FAILURE", "MISMATCH", "ADDRESS_CHANGED"}
@@ -101,6 +104,13 @@ def merge_worker_receipt(directory, state, receipt, *, project):
             raise ValueError("COMMANDER_WORKER_ITEM_FIELDS")
         if row["status"] == "NOT_ATTEMPTED":
             continue
+        task = expected[task_key(row)]
+        if row["status"] in VERIFIED_SOURCE_RESULTS and (cutoff := task.get("information_cutoff")):
+            sources = row.get("public_sources")
+            instant = datetime.fromisoformat(cutoff)
+            if (not isinstance(sources, list) or not sources
+                    or not all(isinstance(source, dict) and public_by_cutoff(source, instant) for source in sources)):
+                raise ValueError("COMMANDER_WORKER_SOURCE_CUTOFF")
         at = datetime.fromisoformat(row.get("attempted_at", ""))
         if (at.tzinfo is None or at.date().isoformat() != state["checked_at"][:10]
                 or at > datetime.fromisoformat(state["checked_at"])):
@@ -174,7 +184,9 @@ def aggregate_business(directory, state, *, fund_code=None):
 
 
 def business_result(receipt, state, code):
-    """缺回执、旧窗口、只准备未审阅、部分评分均不算正式完整结果。"""
+    """核对本轮可交付结果，保留正式完整结果与参考结果的区别。"""
+    from app.services.fund_daily_advice import reference_advice_delivered
+
     bound = bool(receipt and receipt.get("identity") == identity(state) and receipt.get("fund_code") == code
                  and not receipt.get("inputs_changed"))
     periods = receipt.get("periods", []) if bound else []
@@ -182,20 +194,30 @@ def business_result(receipt, state, code):
     rating = receipt.get("ratings", {}) if bound else {}
     rows = rating.get("readback", [])
     checked = (rating.get("newRule") or {}).get("items", [])
-    scored = bool(
-        len(rows) == 1 and rows[0].get("fundCode") == code and rows[0].get("status") == "SCORED"
-        and rows[0].get("score") is not None and code in rating.get("checklist_month_covered", [])
-        and len(checked) == 1 and checked[0].get("fundCode") == code
-        and checked[0].get("status") in {"SCORED", "RATED"}
-    )
+    rating_bound = (len(rows) == 1 and rows[0].get("fundCode") == code
+                    and code in rating.get("checklist_month_covered", [])
+                    and len(checked) == 1 and checked[0].get("fundCode") == code)
+    scored = bool(rating_bound and rows[0].get("status") in {"SCORED", "RATED"}
+                  and rows[0].get("score") is not None and checked[0].get("status") in {"SCORED", "RATED"})
+    partial = bool(rating_bound and rows[0].get("status") == checked[0].get("status") == "PARTIAL"
+                   and rows[0].get("partialScore") is not None and rows[0].get("scoreCoverage"))
     advice = receipt.get("advice", {}) if bound else {}
     items = advice.get("items", [])
-    advice_complete = bool(
-        len(items) == 1 and items[0].get("fund_code") == code and items[0].get("read_back")
-        and items[0].get("status") == "READY"
-        and not items[0].get("pending_dependencies") and not items[0].get("missing")
-        and items[0].get("checklist_current_predictions") and items[0].get("inputs_current") is True
-    )
+    reference = len(items) == 1 and reference_advice_delivered(items[0])
+    verified_advice = (len(items) == 1 and items[0].get("fund_code") == code and items[0].get("read_back")
+                       and items[0].get("inputs_current") is True
+                       and (reference or items[0].get("decision") in {"BUY", "SELL", "HOLD", "REDUCE"}))
+    advice_complete = bool(verified_advice and items[0].get("status") == "READY"
+                           and not items[0].get("pending_dependencies") and not items[0].get("missing")
+                           and items[0].get("checklist_current_predictions"))
+    qualified = bool(verified_advice and items[0].get("advice_state") in {"READY", "QUALIFIED"}
+                     and (items[0].get("missing") or items[0].get("pending_dependencies")
+                          or (items[0].get("advice_state") == "QUALIFIED" and items[0].get("execution_constraints")))
+                     and items[0].get("status") in {"READY", "QUALIFIED"})
+    forecast_horizons = {row["horizon"] for row in periods if row.get("horizon") in HORIZONS
+                         and (row.get("counts_as_dated_forecast") or (
+                             row["horizon"] == "M6_V1" and row.get("status") == "CONDITIONAL_SAVED"
+                             and row.get("direction_available") and row.get("record_ids")))}
     reviewed_no_direction = bool(
         scored and four and all(row.get("review_complete") and row.get("status") == "REVIEWED_ABSTAIN"
                                  and row.get("source_reasons") and not row.get("data_blocked") for row in periods)
@@ -208,10 +230,11 @@ def business_result(receipt, state, code):
         "reviews_saved": four and all(row.get("review_complete") for row in periods),
         "predictions_complete": four and all(row.get("counts_as_dated_forecast") for row in periods),
         "advice_complete": advice_complete,
+        "rating_delivered": scored or partial,
+        "predictions_delivered": four and forecast_horizons == HORIZONS,
+        "advice_delivered": advice_complete or qualified,
         "reviewed_no_direction": reviewed_no_direction,
-        "missing_horizons": [h for h in sorted(HORIZONS) if not any(
-            row.get("horizon") == h and row.get("counts_as_dated_forecast") for row in periods
-        )],
+        "missing_horizons": sorted(HORIZONS - forecast_horizons),
     }
 
 
@@ -243,7 +266,7 @@ class Commander:
         return digest({"ledger": read(path) if path.is_file() else None,
                        "audit": self.audit.get("funds", {}).get(code), "business": self.business(code)})
 
-    def snapshot(self):
+    def snapshot(self, *, check_originals=False, original_storage=None):
         funds = []
         broken = self.audit.get("status") == "RECEIPTS_INCOMPLETE"
         expired = bool(self.state["window"].get("deadline_at") and self.at >= datetime.fromisoformat(
@@ -256,10 +279,13 @@ class Commander:
             assigned = self.control["assignments"].get(code)
             accepted = self.control["acceptances"].get(code, {})
             current_acceptance = accepted.get("fingerprint") == self.fingerprint(code)
-            if broken or not counts:
-                action = "REPAIR_RECEIPTS"
-            elif assigned:
+            delivered = all(business[k] for k in ("rating_delivered", "predictions_delivered", "advice_delivered"))
+            if assigned:
                 action = "COLLECT_WORKER"
+            elif delivered:
+                action = "COMPLETE" if current_acceptance else "VERIFY_RETURN"
+            elif broken or not counts:
+                action = "REPAIR_RECEIPTS"
             elif not current_acceptance:
                 action = "VERIFY_RETURN" if accepted else "DISPATCH"
             elif is_midnight(self.state["window"]) and not business["receipt_bound"]:
@@ -279,16 +305,13 @@ class Commander:
                 row.get("field") == "advice_predictions" for row in audit.get("remaining", [])
             ):
                 action = "REVIEWED_NO_DIRECTION"
-            elif counts.get("CONTINUE", 0):
-                action = "RETURN_BUSINESS_GAPS"
-            elif not all(business[k] for k in ("rating_complete", "predictions_complete", "advice_complete")):
-                action = "RETURN_BUSINESS_GAPS"
             else:
-                action = "COMPLETE"
+                action = "RETURN_BUSINESS_GAPS"
             funds.append({"fund_code": code, "action": action, "worker": assigned,
                           "counts": counts, "remaining": audit.get("remaining", []), **business})
-        pending = [row for row in funds if row["action"] not in {"COMPLETE", "WAITING", "REVIEWED_NO_DIRECTION"}]
-        status = "MISSED_DEADLINE" if expired else "CONTINUE" if pending else (
+        pending = [row for row in funds if row["action"] != "COMPLETE"]
+        actionable = any(row["action"] not in {"WAITING", "REVIEWED_NO_DIRECTION"} for row in pending)
+        status = "MISSED_DEADLINE" if expired else "CONTINUE" if actionable else (
             "WAITING" if any(row["action"] == "WAITING" for row in funds) else "DONE_WITH_GAPS"
             if any(row["action"] == "REVIEWED_NO_DIRECTION" for row in funds) else "SUCCEEDED"
         )
@@ -297,29 +320,28 @@ class Commander:
         verified = read(check_path) if check_path.is_file() else {}
         live_bound = (verified.get("commander_identity") == self.binding
                       and verified.get("commander_fingerprint") == fingerprint)
-        # 隔离队列通过不等于真实业务验收：正式完整还必须有本轮独立实时检查成功。
-        live_ok = live_bound and (verified.get("status") == "SUCCEEDED" if status == "SUCCEEDED" else
-                                 verified.get("status") == "INCOMPLETE" and not any(
-                                     "MISMATCH" in issue or "CHANGED" in issue or "MISSING" in issue
-                                     or "REVIEWS_INCOMPLETE" in issue or "CHECK_FAILED" in issue
-                                     or issue == "REASSESSMENT_REQUIRED" for issue in verified.get("issues", [])))
-        from app.services.fund_daily_budget import run_budget
-
-        budget = run_budget(self.directory, self.at)
+        live_ok = live_bound and verified.get("holdings_results_verified") is True
+        ready = not pending and not expired
+        if original_storage is None and (check_originals or ready):
+            original_storage = audit_supplement_originals(self.directory)
+        storage_ok = original_storage is None or original_storage["status"] == "PASSED"
+        if not storage_ok and not expired:
+            status = "ORIGINAL_STORAGE_INCOMPLETE"
         return {
             "identity": self.binding, "checked_at": self.at.isoformat(), "status": status,
-            "execution_budget": budget,
-            "ready_for_final_check": not pending and not expired,
-            "can_finish": not pending and not expired and live_ok, "fund_count": len(funds),
+            "ready_for_final_check": ready and storage_ok,
+            "can_finish": ready and storage_ok and live_ok, "fund_count": len(funds),
             "live_verified": bool(live_ok), "verification_fingerprint": fingerprint,
-            "next_action": "FINISH" if not pending and not expired and live_ok and (
-                not budget or budget["pause_reason"] != "TIME_LIMIT") else
-            "PAUSE_LIMIT" if budget and budget["limit_reached"] else
-            "VERIFY_FINAL" if not pending and not expired else "KEEP_ORIGINAL_PENDING" if expired else "CONTINUE",
+            "next_action": "KEEP_ORIGINAL_PENDING" if expired else "REVIEW_ORIGINAL_STORAGE" if not storage_ok else
+            "FINISH" if ready and live_ok else "VERIFY_FINAL" if ready else "CONTINUE",
+            "original_storage": original_storage,
             "counts": dict(Counter(row["action"] for row in funds)),
             "rating_complete": sum(row["rating_complete"] for row in funds),
             "predictions_complete": sum(row["predictions_complete"] for row in funds),
-            "advice_complete": sum(row["advice_complete"] for row in funds), "funds": funds,
+            "advice_complete": sum(row["advice_complete"] for row in funds),
+            "rating_delivered": sum(row["rating_delivered"] for row in funds),
+            "predictions_delivered": sum(row["predictions_delivered"] for row in funds),
+            "advice_delivered": sum(row["advice_delivered"] for row in funds), "funds": funds,
         }
 
     def change(self, action, *, code=None, worker=None, reason=None, limit=5):
@@ -327,7 +349,7 @@ class Commander:
             raise ValueError("COMMANDER_FUND_OUTSIDE_RUN_SCOPE")
         if action not in {"dispatch", "accept", "release", "checkpoint", "finish"}:
             raise ValueError("COMMANDER_ACTION_INVALID")
-        before = self.snapshot()
+        before = self.snapshot(check_originals=action == "finish")
         if action == "dispatch":
             if before["status"] == "MISSED_DEADLINE":
                 raise ValueError("COMMANDER_ORIGINAL_WINDOW_EXPIRED")
@@ -362,18 +384,19 @@ class Commander:
         elif not before["can_finish"]:
             # 不写完成标志，完整保留仍可行动的清单。
             self.control["events"].append({"action": "FINISH_REJECTED", "at": self.at.isoformat(),
-                                           "counts": before["counts"]})
+                                           "counts": before["counts"],
+                                           "original_storage_counts": before["original_storage"]["counts"]})
             versioned_save(self.path, self.control)
             versioned_save(self.directory / "commander-next.json", before)
             return before
         else:
             self.control["status"] = before["status"]
             self.state["commander_status"] = before["status"]
-            self.state["status"] = "CLOSED" if before["status"] == "SUCCEEDED" else "COMMANDER_" + before["status"]
+            self.state["status"] = "CLOSED"
             versioned_save(self.directory / "run.json", self.state)
         self.control["events"].append({"action": action.upper(), "fund_code": code, "worker": worker,
                                        "reason": reason, "at": self.at.isoformat()})
         versioned_save(self.path, self.control)
-        snapshot = self.snapshot()
+        snapshot = self.snapshot(original_storage=before["original_storage"] if action == "finish" else None)
         versioned_save(self.directory / "commander-next.json", snapshot)
         return snapshot

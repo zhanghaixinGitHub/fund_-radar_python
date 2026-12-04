@@ -15,6 +15,7 @@ from app.services.fund_exposure_common import ROOT, blob, initialize, now, read,
 from app.services.fund_materials_store import versioned_save
 from app.services.material_content import content_digest, location_exists, source_bytes
 from app.services.material_content import document_reader as PdfReader
+from app.services.shared_extraction import pdf_pages, shared_parser
 
 ORIGIN = "https://www.dbfund.com.cn"
 PRODUCT = ORIGIN + "/products/hunhe/002112/index.html"
@@ -119,6 +120,7 @@ def catalog(client: httpx.Client, *, extended_history=False) -> list[dict]:
     return value
 
 
+@shared_parser("FUND_REPORT_HOLDINGS_V2_EXTRACT_V1")
 def parse_text(
     pages: list[str],
     title: str,
@@ -350,6 +352,8 @@ def parse_text(
 
 def acquire(*, incremental=False, extended_history=False, progress=lambda *args: None) -> dict:
     """缓存原始 PDF；扩展研究只取 C 类成立后的历史，独立保存，不改变正式资料范围。"""
+    from app.services.original_downloads import fetch_original
+
     initialize()
     directory = ROOT / "readiness-extended" if extended_history else ROOT
     parser_version = EXTENDED_PARSER_VERSION if extended_history else PARSER_VERSION
@@ -369,25 +373,25 @@ def acquire(*, incremental=False, extended_history=False, progress=lambda *args:
             receipt_source = receipt
             if extended_history and not location_exists(receipt):
                 receipt_source = ROOT / "report-receipts" / f"{key}.json"
-            catalog_key = {k: v for k, v in entry.items() if k != "catalog_received_at"}
+            catalog_hash = digest({k: v for k, v in entry.items() if k != "catalog_received_at"})
             try:
                 if location_exists(receipt_source):
                     saved = read(receipt_source)
                     raw = source_bytes(ROOT / saved["file"])
                     if content_digest(raw) != saved["sha256"]:
                         raise ValueError("REPORT_CACHED_PDF_CHANGED")
-                    last_check = datetime.fromisoformat(saved.get("checked_at", saved["received_at"]))
-                    changed = saved.get("catalog_hash") and saved["catalog_hash"] != digest(catalog_key)
-                    if changed or (not incremental and now() - last_check >= timedelta(days=7)):
-                        # 官网可能在原链接替换修订版；每周重新核验，旧版本和原首次取得时间均保留。
-                        fresh = bounded_get(client, entry["url"], MAX_PDF_BYTES)
-                        if not fresh.startswith(b"%PDF-"):
-                            raise ValueError("REPORT_RESPONSE_NOT_PDF")
-                        sha, name = blob(fresh, "pdf")
+                    changed = saved.get("catalog_hash") and saved["catalog_hash"] != catalog_hash
+                    if changed:
+                        # 目录明确变更后才取新版；旧原件和原首次取得时间均保留。
+                        fresh, proof = fetch_original(
+                            entry["url"], "pdf", MAX_PDF_BYTES,
+                            lambda url=entry["url"]: bounded_get(client, url, MAX_PDF_BYTES), version=catalog_hash,
+                        )
+                        sha, name = proof["sha256"], proof["file"]
                         archive = directory / "report-receipt-versions" / (digest(saved) + ".json")
                         if not location_exists(archive):
                             save(archive, saved)
-                        received = saved["received_at"] if sha == saved["sha256"] else now().isoformat()
+                        received = saved["received_at"] if sha == saved["sha256"] else proof["received_at"]
                         revised = saved.get("revised_after_receipt", False) or sha != saved["sha256"]
                         saved = {
                             "url": entry["url"],
@@ -398,26 +402,39 @@ def acquire(*, incremental=False, extended_history=False, progress=lambda *args:
                         }
                         if extended_history:
                             saved["revised_after_receipt"] = revised
-                        save(receipt, saved, replace=True)
                         raw = fresh
-                    saved["catalog_hash"] = digest(catalog_key)
-                    save(receipt, saved, replace=True)
+                    if saved.get("catalog_hash") != catalog_hash or receipt_source != receipt:
+                        saved["catalog_hash"] = catalog_hash
+                        save(receipt, saved, replace=True)
                 else:
-                    raw = bounded_get(client, entry["url"], MAX_PDF_BYTES)
-                    if not raw.startswith(b"%PDF-"):
-                        raise ValueError("REPORT_RESPONSE_NOT_PDF")
-                    sha, name = blob(raw, "pdf")
-                    saved = {"url": entry["url"], "sha256": sha, "file": name, "received_at": now().isoformat()}
+                    existing = ROOT / "supplement" / "public-receipts" / (
+                        digest({"url": entry["url"], "params": None}) + ".json"
+                    )
+
+                    def prior(path=existing, url=entry["url"]):
+                        if not location_exists(path):
+                            return None
+                        candidate = read(path)
+                        if candidate.get("url") != url:
+                            raise ValueError("REPORT_CACHED_BODY_CHANGED")
+                        return ROOT / candidate["file"], candidate["sha256"], candidate["received_at"]
+
+                    raw, proof = fetch_original(
+                        entry["url"], "pdf", MAX_PDF_BYTES,
+                        lambda url=entry["url"]: bounded_get(client, url, MAX_PDF_BYTES),
+                        existing=prior,
+                    )
+                    saved = {
+                        "url": entry["url"], "catalog_hash": catalog_hash,
+                        **{k: proof[k] for k in ("sha256", "file", "received_at")},
+                    }
                     save(receipt, saved)
                     time.sleep(0.3)
-                pdf = PdfReader(raw)
                 path = directory / "reports" / f"{saved['sha256']}-{parser_version}.json"
                 if location_exists(path):
                     results.append(read(path))
                     continue
-                if len(pdf.pages) > 180:
-                    raise ValueError("REPORT_PAGE_LIMIT")
-                pages = [page.extract_text() for page in pdf.pages]
+                pages = pdf_pages(raw, reader=PdfReader, maximum=180, page_error="REPORT_PAGE_LIMIT")
                 parsed = (
                     parse_text(pages, entry["title"], derive_missing_weights=True)
                     if extended_history

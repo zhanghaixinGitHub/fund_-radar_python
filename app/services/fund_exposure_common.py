@@ -13,6 +13,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 ROOT = PROJECT / ".local-runs" / "fund-exposure-002112"
 FUND = "002112"
 MASTER = "001412"
+RAW_KINDS = {"pdf", "json", "html", "xml", "doc", "docx", "xls", "xlsx", "zip", "rar", "png", "jpg", "jpeg", "webp"}
 
 
 def now() -> datetime:
@@ -20,15 +21,21 @@ def now() -> datetime:
     return datetime.now(ZONE)
 
 
-def save(path: Path, value, *, replace: bool = False) -> str:
+def save(path: Path, value, *, replace: bool = False, share_materials=None) -> str:
     """JSON 同时保存内容哈希；默认只创建，运行状态才允许原子替换。"""
     # 新冻结输入恢复原有完整JSON文件；旧压缩包仍由read/unpack兼容，不补建或删除旧内容。
-    raw = canonical({"hash": digest(value), "payload": value}).encode("utf-8")
+    from app.services.shared_material_packages import enabled, pack_package
+
+    original_hash = digest(value)
+    share = enabled(path) if share_materials is None else share_materials
+    stored = pack_package(value) if share else value
+    stored_hash = original_hash if stored is value else digest(stored)
+    raw = canonical({"hash": stored_hash, "payload": stored}).encode("utf-8")
     from app.services.material_file_access import physical_path
 
     physical_path(path).parent.mkdir(parents=True, exist_ok=True)
     _publish(path, raw, replace=replace)
-    return digest(value)
+    return original_hash
 
 
 def _publish(path: Path, raw: bytes, *, replace=False):
@@ -63,19 +70,34 @@ def _publish(path: Path, raw: bytes, *, replace=False):
     persist_written(path, raw)
 
 
-def read(path: Path):
+def read(path: Path, *, resolve_shared=True, resolve_history=True):
     """读取前核对哈希，拒绝损坏或被静默改写的证据。"""
     value = json.loads(source_text(path, encoding="utf-8"))
     if set(value) != {"hash", "payload"} or digest(value["payload"]) != value["hash"]:
         raise ValueError("EXPOSURE_EVIDENCE_HASH_MISMATCH")
     from app.services.material_packet_storage import unpack
 
-    return unpack(value["payload"])
+    payload = unpack(value["payload"])
+    if resolve_history and isinstance(payload, dict) and str(payload.get("storage_format", "")).startswith(
+        "DAILY_SUPPLEMENT_HISTORY_"
+    ):
+        from app.services.fund_daily_supplement_history import unpack_history
+
+        return unpack_history(path, payload)
+    if resolve_shared:
+        if isinstance(payload, dict) and payload.get("storage_format") == "SHARED_FUND_MATERIALS_V1":
+            from app.services.shared_material_packages import unpack_package
+
+            return unpack_package(payload)
+        from app.services.daily_shared_inputs import unpack_packet
+
+        return unpack_packet(payload)
+    return payload
 
 
 def blob(raw: bytes, suffix: str) -> tuple[str, str]:
     """原始公开资料按内容寻址保存，名称不包含网页输入或凭据。"""
-    if suffix not in {"pdf", "json", "html"}:
+    if suffix not in RAW_KINDS:
         raise ValueError("EXPOSURE_SUFFIX_INVALID")
     key = content_digest(raw)
     path = ROOT / "raw" / f"{key}.{suffix}"

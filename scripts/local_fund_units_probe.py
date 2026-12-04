@@ -26,6 +26,9 @@ SOURCES = [
 
 
 def prepare(root: Path, parent: Path, repair: Path):
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     """先冻结本阶段代码和名单，再下载完整新 PDF；错误下载或读取不换题。"""
     verify_freeze(parent)
     if root.exists():
@@ -68,9 +71,8 @@ def prepare(root: Path, parent: Path, repair: Path):
         url = f"https://static.cninfo.com.cn/finalpage/{date}/{source_id}.PDF"
         if url in history_urls:
             raise ValueError("NEW_SOURCE_ALREADY_USED")
-        path = root / "pdfs" / f"{job}.pdf"
-        path.parent.mkdir(exist_ok=True)
         issues = []
+        original = {}
         document = {
             "id": "HOLDOUT_UNIT:" + source_id,
             "title": category + "独立公告",
@@ -82,12 +84,13 @@ def prepare(root: Path, parent: Path, repair: Path):
             "body": "",
         }
         try:
-            with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as response:
-                raw = response.read()
-            if not raw.startswith(b"%PDF"):
-                raise ValueError("NOT_PDF")
-            with path.open("xb") as target:
-                target.write(raw)
+            def download(endpoint=url):
+                with urlopen(Request(endpoint, headers={"User-Agent": "Mozilla/5.0"}), timeout=60) as response:
+                    return response.read(15_000_001)
+
+            _, proof = fetch_original(url, "pdf", 15_000_000, download)
+            path = shared_root / proof["file"]
+            original = {"pdf_path": str(path), "pdf_sha256": proof["sha256"]}
             packet = extract_pdf(path)
             document["body"] = "\n".join(page["raw_text"] for page in packet["pages"])
             grid = checked_grid(packet)
@@ -100,7 +103,7 @@ def prepare(root: Path, parent: Path, repair: Path):
             issues.append(f"FIRST_SOURCE_FAILED_NO_REPLACEMENT:{type(error).__name__}:{error}")
         save(root / "documents" / f"{job}.json", document)
         jobs.append(
-            {"id": job, "issues": issues, "ready": job in requests, "pdf_sha256": sha(path) if path.exists() else None}
+            {"id": job, "issues": issues, "ready": job in requests, "pdf_sha256": None, **original}
         )
     save(root / "jobs.json", jobs)
     save(root / "requests.json", requests)

@@ -706,6 +706,14 @@ def _validate(root, code, entry, source, value):
                 r"暂停.{0,15}(?:基金|申购|赎回)|基金经理|基金合同|估值方法|调整.{0,8}费率", _compact(body)
             )
         )
+        compact_body = _compact(body)
+        network_maintenance = (
+            value["scope"] == "MANAGER_SERVICE"
+            and title == manager + "关于网络升级维护的通知"
+            and "进行网络升级维护" in compact_body
+            and "暂停网上交易系统(公司官网、APP、微信)对外服务" in compact_body
+            and not re.search(r"暂停.{0,15}(?:申购|赎回|转换)|基金经理|基金合同|估值方法|调整.{0,8}费率", compact_body)
+        )
         if (
             re.search(r"旗下部分基金|关联交易|估值方法|基金经理|获配|承销证券", title)
             or not re.search(terms, title + _compact(body[:400]))
@@ -716,6 +724,7 @@ def _validate(root, code, entry, source, value):
             and not manager_risk_classification_guide
             and not manager_suitability_explanation
             and not server_channel_service
+            and not network_maintenance
         ):
             raise ValueError("MARKET_NEWS_MANAGER_SCOPE_UNPROVEN")
     return value

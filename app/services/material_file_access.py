@@ -1,11 +1,14 @@
 """资料混合读取：复用同版本解析结果，按需读D盘原件，可变业务文件保持文件语义。"""
 
+import errno
 import hashlib
 import logging
 import os
 import re
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic, sleep
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -25,6 +28,49 @@ def physical_path(path):
     if os.name == "nt" and not str(path).startswith("\\\\?\\"):
         return Path("\\\\?\\" + str(path))
     return path
+
+
+@contextmanager
+def file_write_lock(path, *, timeout_error):
+    """同一文件的写入按进程串行。操作系统会在进程退出时释放锁。"""
+    path = physical_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        # Windows 可锁定文件末尾之后的字节，锁文件保持空白。
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release():
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+        deadline = monotonic() + 75
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as error:
+                if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                if monotonic() >= deadline:
+                    raise TimeoutError(timeout_error) from None
+                sleep(0.08)
+        try:
+            yield
+        finally:
+            release()
 
 
 def archived_bytes(metadata, route):

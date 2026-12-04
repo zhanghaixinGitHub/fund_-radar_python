@@ -10,13 +10,13 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from app.core.pdf import PDF_LOCK
 from app.integrations.dbfund_reports import CATALOG, ORIGIN, PRODUCT, bounded_get
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import ROOT, blob, now, read, save
 from app.services.fund_exposure_supplement import SUPPLEMENT, verified_bytes
 from app.services.fund_materials_store import LIVE, source_path, versioned_save
 from app.services.material_content import document_pdfium, location_exists
+from app.services.shared_extraction import native_pdf_pages
 
 NAV_URL = ORIGIN + "/common-web/chart/fundnettable/getFundNetTableJson"
 NEWS_URL = ORIGIN + "/news/media/index.html"
@@ -32,30 +32,54 @@ def client():
     )
 
 
-def fetch(c, url, suffix="json", params=None, *, reuse=True):
+def fetch(c, url, suffix="json", params=None, *, reuse=True, original_version=None):
     """按实际访问地址保存证据；不跟随跳转到未知域名，不保存登录态或凭据。"""
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.netloc != "www.dbfund.com.cn":
         raise ValueError("EXPOSURE_PUBLIC_HOST_NOT_ALLOWED")
     request = {"url": url, "params": params}
+    if original_version is not None:
+        request["original_version"] = original_version
     path = SUPPLEMENT / "public-receipts" / (digest(request) + ".json")
-    if reuse and location_exists(path):
+    original = suffix == "pdf" or original_version is not None
+    if (reuse or original) and location_exists(path):
         receipt = read(path)
         return verified_bytes(receipt), receipt
-    for attempt in range(2):
-        try:
-            raw = bounded_get(c, url, 20_000_000 if suffix == "pdf" else 4_000_000, params=params)
-            break
-        except (httpx.HTTPError, ValueError):
-            if attempt:
-                raise
-            time.sleep(1)
-    sha, filename = blob(raw, suffix)
+    limit = 20_000_000 if suffix == "pdf" else 4_000_000
+
+    def download():
+        for attempt in range(2):
+            try:
+                return bounded_get(c, url, limit, params=params)
+            except (httpx.HTTPError, ValueError):
+                if attempt:
+                    raise
+                time.sleep(1)
+
+    if original:
+        from app.services.original_downloads import fetch_original
+
+        def existing():
+            if suffix != "pdf" or params is not None or original_version is not None:
+                return None
+            report = ROOT / "report-receipts" / (digest(url) + ".json")
+            if not location_exists(report):
+                return None
+            receipt = read(report)
+            if receipt.get("url") != url:
+                raise ValueError("REPORT_CACHED_BODY_CHANGED")
+            return ROOT / receipt["file"], receipt["sha256"], receipt["received_at"]
+
+        raw, proof = fetch_original(
+            url, suffix, limit, download, version=original_version, params=params, existing=existing,
+        )
+    else:
+        raw = download()
+        sha, filename = blob(raw, suffix)
+        proof = {"sha256": sha, "file": filename, "received_at": now().isoformat()}
     receipt = {
         **request,
-        "sha256": sha,
-        "file": filename,
-        "received_at": now().isoformat(),
+        **{key: proof[key] for key in ("sha256", "file", "received_at")},
         "source_code": "DBFUND_OFFICIAL_PUBLIC",
         "historical_first_seen_verified": False,
     }
@@ -209,20 +233,8 @@ def article_text(raw, pdf):
     if pdf:
         if not raw.startswith(b"%PDF"):
             raise ValueError("EXPOSURE_PUBLIC_NOT_PDF")
-        # PDFium 不支持并发调用。网络可多线程，文档解析用同一个锁，并显式释放页面资源。
-        with PDF_LOCK, document_pdfium(raw) as reader:
-            if len(reader) > 2000:
-                raise ValueError("EXPOSURE_PUBLIC_PDF_PAGE_LIMIT")
-            pages = []
-            for page in reader:
-                textpage = page.get_textpage()
-                try:
-                    # 同版本D盘历史提取页保留完整文本范围，兼容原生PDFium的整页接口。
-                    extract = getattr(textpage, "get_text_bounded", None) or textpage.get_text_range
-                    pages.append(extract())
-                finally:
-                    textpage.close()
-                    page.close()
+        pages = native_pdf_pages(raw, maximum=2000, bounded=True, reader=document_pdfium,
+                                 page_error="EXPOSURE_PUBLIC_PDF_PAGE_LIMIT")
         return pages, "TEXT_EXTRACTED" if all(len(p.strip()) > 10 for p in pages) else "PARTIAL_TEXT_CHECK_IMAGES"
     soup = BeautifulSoup(raw, "html.parser")
     body = soup.select_one(".ueditor_content_parse") or soup.select_one(".new-div-cont-news-detail")
@@ -231,9 +243,13 @@ def article_text(raw, pdf):
     return [body.get_text("\n", strip=True)], "TEXT_EXTRACTED"
 
 
-def same_document_catalog(old, new):
+def document_catalog_identity(item):
     """官网 indexTime 是搜索索引刷新时间，每天变化，不是文件修订依据。"""
-    return all(old.get(key) == new.get(key) for key in ("contentId", "title", "url", "activationDate", "publishDate"))
+    return {key: item.get(key) for key in ("contentId", "title", "url", "activationDate", "publishDate")}
+
+
+def same_document_catalog(old, new):
+    return document_catalog_identity(old) == document_catalog_identity(new)
 
 
 def acquire_documents(*, live=False, progress=None):
@@ -306,7 +322,10 @@ def acquire_documents(*, live=False, progress=None):
                         verified_bytes(document["receipt"])
                 else:
                     pdf = urlparse(url).path.lower().endswith(".pdf")
-                    raw, receipt = fetch(c, url, "pdf" if pdf else "html", reuse=not (live and old))
+                    # 公告正文（含 HTML）与会刷新的目录分开；明确的目录变化绑定新版本。
+                    same_url = old and old.get("url") == url
+                    version = digest(document_catalog_identity(item)) if same_url or not pdf else None
+                    raw, receipt = fetch(c, url, "pdf" if pdf else "html", original_version=version)
                     pages, extraction = article_text(raw, pdf)
                     content = item["title"] + "\n" + "\n".join(pages)
                     related = any(word in content for word in ("002112", "德邦鑫星价值"))
@@ -377,6 +396,8 @@ def acquire_documents(*, live=False, progress=None):
 
 def recover_public_documents():
     """修复三条失效官网链接；采用实际查到的销售机构转载，保留原链接与替代来源区别。"""
+    from app.services.original_downloads import fetch_original
+
     mirrors = {
         "07c17ded1edb4ab5e065000000000001": "https://www.cgbchina.com.cn/noticeNewDetail.gsp?id=2638171",
         "07c17ded1ed54ab5e065000000000001": "https://www.cgbchina.com.cn/noticeNewDetail.gsp?id=2465965",
@@ -384,24 +405,35 @@ def recover_public_documents():
     }
     items = read(SUPPLEMENT / "public-catalog.json")["items"]
     result = {"at": now().isoformat(), "recovered": [], "external": [], "errors": []}
+
+    def mirror_content(raw, title):
+        soup = BeautifulSoup(raw, "html.parser")
+        body = soup.select_one("#textContent")
+        if body is None:
+            raise ValueError("EXPOSURE_MIRROR_BODY_MISSING")
+        content = body.get_text("\n", strip=True)
+        if re.sub(r"\s+", "", title) not in re.sub(r"\s+", "", content):
+            raise ValueError("EXPOSURE_MIRROR_TITLE_MISMATCH")
+        return content
+
     with httpx.Client(timeout=httpx.Timeout(30, connect=5), headers={"User-Agent": "Mozilla/5.0"}) as c:
         for key, url in mirrors.items():
             try:
-                raw = bounded_get(c, url, 4_000_000)
-                soup = BeautifulSoup(raw, "html.parser")
-                body = soup.select_one("#textContent")
-                if body is None:
-                    raise ValueError("EXPOSURE_MIRROR_BODY_MISSING")
-                content = body.get_text("\n", strip=True)
+                path = SUPPLEMENT / "documents" / (digest(key) + ".json")
+                old = read(path) if location_exists(path) else None
+                if old and old.get("url") == url:
+                    verified_bytes(old["receipt"])
+                    result["recovered"].append({"content_id": key, "url": url, "receipt": old["receipt"]})
+                    continue
                 title = items[key]["catalog"]["title"]
-                if re.sub(r"\s+", "", title) not in re.sub(r"\s+", "", content):
-                    raise ValueError("EXPOSURE_MIRROR_TITLE_MISMATCH")
-                sha, filename = blob(raw, "html")
+                raw, proof = fetch_original(
+                    url, "html", 4_000_000, lambda url=url: bounded_get(c, url, 4_000_000),
+                    validate=lambda raw, title=title: mirror_content(raw, title),
+                )
+                content = mirror_content(raw, title)
                 receipt = {
                     "url": url,
-                    "file": filename,
-                    "sha256": sha,
-                    "received_at": now().isoformat(),
+                    **{field: proof[field] for field in ("sha256", "file", "received_at")},
                     "source_code": "CGB_FUND_DISCLOSURE_REPUBLICATION",
                 }
                 value = {
@@ -417,7 +449,6 @@ def recover_public_documents():
                     "historical_first_seen_verified": False,
                     "training_eligible": False,
                 }
-                path = SUPPLEMENT / "documents" / (digest(key) + ".json")
                 if not location_exists(path):
                     save(path, value)
                 result["recovered"].append({"content_id": key, "url": url, "receipt": receipt})
@@ -429,22 +460,25 @@ def recover_public_documents():
                 result["external"].append({**entry, "status": "UNSUPPORTED_EXTERNAL_HOST"})
                 continue
             try:
-                # 不跟随可能要求验证的跳转；仍保存实际返回，不能把微信限制当作正文。
-                r = c.get(url)
-                if len(r.content) > 4_000_000:
-                    raise ValueError("EXPOSURE_EXTERNAL_RESPONSE_TOO_LARGE")
-                sha, filename = blob(r.content, "html")
-                body = BeautifulSoup(r.content, "html.parser").select_one("#js_content")
+                def public_body(raw):
+                    body = BeautifulSoup(raw, "html.parser").select_one("#js_content")
+                    if not body or not body.get_text(strip=True):
+                        raise ValueError("EXPOSURE_EXTERNAL_BODY_UNAVAILABLE")
+                    return body.get_text("\n", strip=True)
+
+                raw, proof = fetch_original(
+                    url, "html", 4_000_000, lambda url=url: bounded_get(c, url, 4_000_000), validate=public_body,
+                )
                 result["external"].append(
                     {
                         **entry,
-                        "http_status": r.status_code,
-                        "status": "TEXT_AVAILABLE" if r.status_code == 200 and body else "PUBLIC_TEXT_UNAVAILABLE",
-                        "pages": [body.get_text("\n", strip=True)] if r.status_code == 200 and body else [],
-                        "receipt": {"sha256": sha, "file": filename, "url": url, "received_at": now().isoformat()},
+                        "http_status": 200,
+                        "status": "TEXT_AVAILABLE",
+                        "pages": [public_body(raw)],
+                        "receipt": {"url": url, **{k: proof[k] for k in ("sha256", "file", "received_at")}},
                     }
                 )
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ValueError) as exc:
                 result["external"].append({**entry, "status": "PUBLIC_TEXT_UNAVAILABLE", "reason": type(exc).__name__})
             time.sleep(0.3)
     save(SUPPLEMENT / "public-recovery.json", result, replace=True)

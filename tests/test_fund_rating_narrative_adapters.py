@@ -150,6 +150,23 @@ def test_special_type_replay_cannot_supply_metrics_from_mismatched_score(monkeyp
         typed_facts(raw, {"risk": "77"}, root=None, facts=base_facts(raw))
 
 
+def test_partial_mixed_rating_keeps_other_facts_when_execution_evidence_is_missing(monkeypatch):
+    from app.services import fund_rating_typed_disclosure as typed
+    from app.services.fund_rating_narrative_adapters import typed_facts
+
+    raw = bundle("MIXED")
+    raw["typed_disclosure_calculation"] = {"profile": "MIXED"}
+    monkeypatch.setattr(typed, "calculate", lambda *a, **kw: {
+        "dimensions": {"risk": "90", "efficiency": None},
+        "blocked": False,
+        "facts": {"maximum_drawdown": ".10"},
+    })
+    expected = base_facts(raw)["dimension_assessments"]["efficiency"]
+    facts = typed_facts(raw, {"risk": "90", "efficiency": None}, root=None, facts=base_facts(raw))
+    assert facts["performance"]["drawdown"] == ".10"
+    assert facts["dimension_assessments"]["efficiency"] == expected
+
+
 @pytest.mark.parametrize(
     ("cash_state", "upper", "score", "expected"),
     [

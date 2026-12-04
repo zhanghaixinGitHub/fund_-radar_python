@@ -81,17 +81,47 @@ class PublicClient:
         """完成一轮后释放连接池；后台服务不留下闲置公开网站连接。"""
         self.client.close()
 
-    def fetch(self, url, params=None, *, reuse=True):
+    def fetch(self, url, params=None, *, reuse=True, original_version=None):
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.netloc not in {"www.cninfo.com.cn", "static.cninfo.com.cn"}:
             raise ValueError("EXPOSURE_CNINFO_HOST_NOT_ALLOWED")
+        pdf = parsed.path.lower().endswith(".pdf")
         request = {"url": url, "params": params}
-        if self.cache_period and not parsed.path.lower().endswith(".pdf"):
+        if self.cache_period and not pdf:
             request["checked_period"] = self.cache_period
+        if pdf and original_version is not None:
+            request["original_version"] = original_version
         path = SUPPLEMENT / "cninfo-receipts" / (digest(request) + ".json")
-        if reuse and path.exists():
+        if (reuse or pdf) and path.exists():
             receipt = read(path)
             return verified_bytes(receipt), receipt
+        if pdf:
+            from app.services.original_downloads import fetch_original
+
+            raw, proof = fetch_original(url, "pdf", 100_000_000, lambda: self._download(url, params, 100_000_000),
+                                        version=original_version, params=params)
+        else:
+            raw = self._download(url, params, 4_000_000)
+            sha, filename = blob(raw, "json")
+            proof = {"sha256": sha, "file": filename, "received_at": now().isoformat()}
+        receipt = {
+            **request,
+            **{key: proof[key] for key in ("sha256", "file", "received_at")},
+            "source": "CNINFO_PUBLIC_DISCLOSURE",
+            "training_eligible": False,
+        }
+        if pdf:
+            try:
+                save(path, receipt)
+            except FileExistsError:
+                if read(path) != receipt:
+                    raise
+        else:
+            versioned_save(path, receipt)
+        return raw, receipt
+
+    def _download(self, url, params, limit):
+        parsed = urlparse(url)
         for attempt in range(2):
             try:
                 with self.lock:
@@ -107,20 +137,9 @@ class PublicClient:
                     raw = bytearray()
                     for part in response.iter_bytes():
                         raw.extend(part)
-                        if len(raw) > (100_000_000 if parsed.path.lower().endswith(".pdf") else 4_000_000):
+                        if len(raw) > limit:
                             raise ValueError("EXPOSURE_CNINFO_RESPONSE_TOO_LARGE")
-                suffix = "pdf" if parsed.path.lower().endswith(".pdf") else "json"
-                sha, filename = blob(bytes(raw), suffix)
-                receipt = {
-                    **request,
-                    "sha256": sha,
-                    "file": filename,
-                    "received_at": now().isoformat(),
-                    "source": "CNINFO_PUBLIC_DISCLOSURE",
-                    "training_eligible": False,
-                }
-                versioned_save(path, receipt)
-                return bytes(raw), receipt
+                return bytes(raw)
             except httpx.HTTPError:
                 if attempt:
                     raise
@@ -288,8 +307,8 @@ def acquire_attachments(*, live=False, progress=None, announcement_ids=None, req
         metadata_hash = digest(
             {k: item.get(k) for k in ("adjunctUrl", "adjunctSize", "announcementTitle", "announcementTime")}
         )
-        if previous.exists():
-            value = read(previous)
+        value = read(previous) if previous.exists() else None
+        if value:
             unchanged = value.get("catalog_hash") == metadata_hash or (
                 not value.get("catalog_hash") and not item.get("source_changed")
             )
@@ -302,7 +321,10 @@ def acquire_attachments(*, live=False, progress=None, announcement_ids=None, req
                 return value["text_status"], "skipped"
         if not urlparse(url).path.lower().endswith(".pdf"):
             raise ValueError("EXPOSURE_CNINFO_ATTACHMENT_NOT_PDF")
-        raw, receipt = client.fetch(url, reuse=not previous.exists())
+        original_version = (
+            {"original_version": metadata_hash} if value and value["receipt"]["url"] == url else {}
+        )
+        raw, receipt = client.fetch(url, **original_version)
         pages, status = article_text(raw, True)
         versioned_save(
             output,
@@ -318,7 +340,7 @@ def acquire_attachments(*, live=False, progress=None, announcement_ids=None, req
                 "catalog_hash": metadata_hash,
             },
         )
-        return status, "updated" if previous.exists() else "created"
+        return status, "updated" if value else "created"
 
     result = {
         "started_at": now().isoformat(),

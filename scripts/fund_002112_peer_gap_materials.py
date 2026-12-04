@@ -39,6 +39,9 @@ HOSTS = {
 
 
 def fetch(label, url, *, form=None):
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     """获取单份已登记资料。缓存命中先核摘要；失败回执不自动重试或更换网址。"""
     if not label or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in label):
         raise ValueError("INVALID_RECEIPT_LABEL")
@@ -56,8 +59,8 @@ def fetch(label, url, *, form=None):
     folder = OUTPUT / "downloads"
     folder.mkdir(exist_ok=True)
     record = folder / (label + ".json")
-    if record.exists():
-        finished = OUTPUT / (label + "-receipt.json")
+    finished = OUTPUT / (label + "-receipt.json")
+    if finished.exists() or record.exists():
         result = read_json(finished if finished.exists() else record)
         if result["url"] != url or result.get("form") != form:
             raise ValueError("RECEIPT_URL_CHANGED")
@@ -74,9 +77,9 @@ def fetch(label, url, *, form=None):
     }
     if form is not None:
         result["form"] = form
-    # 开始网络前落一条回执；中断也占用次数，避免重启后隐瞒请求。
-    save_once(record, result)
-    try:
+    def download():
+        # 开始网络前落一条回执；中断也占用次数，避免重启后隐瞒请求。
+        save_once(record, result)
         with httpx.Client(timeout=httpx.Timeout(30, connect=5), follow_redirects=False) as client:
             with client.stream("POST" if form is not None else "GET", url, data=form) as response:
                 result["http_status"] = response.status_code
@@ -87,20 +90,31 @@ def fetch(label, url, *, form=None):
                     raw.extend(part)
                     if len(raw) > 15000000:
                         raise ValueError("PUBLIC_SOURCE_TOO_LARGE")
-        raw = bytes(raw)
-        sha = hashlib.sha256(raw).hexdigest()
-        path = folder / (sha + (".pdf" if raw.startswith(b"%PDF") else ".html"))
-        if path.exists():
-            if file_hash(path) != sha:
-                raise ValueError("RAW_HASH_COLLISION")
+        return bytes(raw)
+
+    try:
+        if form is None:
+            suffix = "pdf" if parsed.path.lower().endswith(".pdf") else "html"
+            raw, proof = fetch_original(url, suffix, 15_000_000, download)
+            path = shared_root / proof["file"]
+            sha, received = proof["sha256"], proof["received_at"]
+            result.setdefault("http_status", 200)
         else:
-            with path.open("xb") as stream:
-                stream.write(raw)
+            raw = download()
+            sha = hashlib.sha256(raw).hexdigest()
+            path = folder / (sha + ".html")
+            if path.exists():
+                if file_hash(path) != sha:
+                    raise ValueError("RAW_HASH_COLLISION")
+            else:
+                with path.open("xb") as stream:
+                    stream.write(raw)
+            received = datetime.now().astimezone().isoformat()
         result.update(
             status="RECEIVED",
             path=str(path),
             sha256=sha,
-            received_at=datetime.now().astimezone().isoformat(),
+            received_at=received,
             byte_count=len(raw),
         )
     except (httpx.HTTPError, ValueError) as exc:

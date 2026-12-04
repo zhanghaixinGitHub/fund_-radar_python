@@ -606,6 +606,44 @@ def test_short_period_allows_explained_multiday_market_driver(horizon):
     assert validate_review_v2(packet, data, r).decision == "UP"
 
 
+@pytest.mark.parametrize("horizon", ["T1", "T5_V1"])
+def test_midnight_market_direction_uses_completed_sessions_before_outcome_base(horizon):
+    from app.services.prediction_window_v2 import POLICY
+
+    packet, data, r = price_sample(horizon)
+    packet["periods"][horizon]["base_date"] = "2026-11-12"
+    data.update(window={"generation_policy": POLICY, "base_nav_date": "2026-11-12"},
+                forecast_calendar_verified=True, information_cutoff="2026-11-12T00:30:00+08:00")
+    r["packet_hash"] = digest(packet)
+    assert validate_review_v2(packet, data, r).decision == "UP"
+
+
+@pytest.mark.parametrize(
+    ("published", "available", "valid"),
+    [
+        ("2026-11-11", "2026-11-12T00:45:00+08:00", True),
+        ("2026-11-12", "2026-11-12T00:10:00+08:00", True),
+        ("2026-11-12", "2026-11-12T00:45:00+08:00", False),
+    ],
+)
+def test_reassessment_checks_what_was_visible_at_earlier_cutoff(published, available, valid):
+    packet, data, review = sample()
+    data["information_cutoff"] = "2026-11-12T00:30:00+08:00"
+    data["documents"][0].update(published_date=published, available_at=available)
+    if valid:
+        assert validate_review_v2(packet, data, review).decision == "UP"
+    else:
+        with pytest.raises(ValueError, match="V2_SOURCE_NOT_VISIBLE_AT_INFORMATION_CUTOFF"):
+            validate_review_v2(packet, data, review)
+
+
+def test_known_information_review_does_not_require_inventing_a_current_gap():
+    packet, data, review = sample()
+    data["information_cutoff"] = "2026-11-12T00:30:00+08:00"
+    review["sensitivity_cases"][0].update(kind="FUTURE_RISK", direction_effect="REVERSES")
+    assert validate_review_v2(packet, data, review).decision == "UP"
+
+
 @pytest.mark.parametrize("problem", ["one_day", "fake_date", "financial_as_price", "no_base", "duplicate_day"])
 def test_price_continuation_still_requires_real_multiday_evidence(problem):
     packet, data, r = price_sample()

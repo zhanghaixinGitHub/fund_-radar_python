@@ -111,6 +111,9 @@ def test_quote_reuse_validates_hash_and_excludes_unverified_market(tmp_path, mon
 
 
 def test_empty_body_can_be_retried_without_redownloading_successful_body(tmp_path, monkeypatch):
+    from app.services import fund_exposure_common
+
+    monkeypatch.setattr(fund_exposure_common, "ROOT", tmp_path)
     monkeypatch.setattr(reports, "ROOT", tmp_path)
     monkeypatch.setattr(reports, "STORE", tmp_path / "peers")
     params = {"client_source": "web_fund", "show_all": 1, "art_code": "AN202403301629177879"}
@@ -130,7 +133,6 @@ def test_empty_body_can_be_retried_without_redownloading_successful_body(tmp_pat
     calls = []
     fresh = b'{"success":1,"data":{"notice_content":"available"}}'
     monkeypatch.setattr(reports, "bounded_get", lambda *a, **kw: calls.append(kw) or fresh)
-    monkeypatch.setattr(reports, "blob", lambda raw, kind: (hashlib.sha256(raw).hexdigest(), "fresh.json"))
     try:
         client.invalidate_body(params["art_code"])
         value, receipt = client.get(reports.BODY_URL, params)

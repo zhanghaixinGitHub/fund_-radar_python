@@ -9,10 +9,19 @@ from pathlib import Path
 import httpx
 
 from app.integrations.dbfund_reports import bounded_get
-from app.integrations.public_fund_reports import BODY_URL, CATALOG_URL, report_period
+from app.integrations.public_fund_reports import (
+    BODY_URL,
+    CATALOG_URL,
+    announcement_body_version,
+    announcement_params,
+    existing_announcement,
+    report_period,
+)
+from app.services import fund_exposure_common as exposure
 from app.services.fund_exposure_common import _publish, now
 from app.services.fund_materials_store import versioned_save
 from app.services.material_content import content_digest, location_exists, source_bytes, source_size
+from app.services.original_downloads import fetch_original
 
 TABLE_URL = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
 
@@ -119,29 +128,53 @@ class MarketReportClient:
         raise ValueError("MARKET_REPORT_CATALOG_INCOMPLETE")
 
     def body(self, code: str, entry: dict, previous: dict | None = None) -> dict:
-        """同一目录版本只下载一次；解析失败可重用原文，空正文仍留回执并允许下次重试。"""
+        """同一目录版本只下载一次；解析失败可复用原文，空正文允许下次重试。"""
+        version = announcement_body_version(entry.get("title"), entry.get("published"))
         if previous and previous.get("source"):
             ref = previous["source"]
-            p = (self.root / ref["file"]).resolve()
-            if not p.is_relative_to(self.root.resolve()) or content_digest(source_bytes(p)) != ref["sha256"]:
-                raise ValueError("MARKET_REPORT_CACHED_HASH")
-            return ref
-        params = {"client_source": "web_fund", "show_all": 1, "art_code": entry["id"]}
-        raw = self._get(BODY_URL, params)
-        self.body_downloads += 1
-        value = json.loads(raw)
-        data = value.get("data") or {}
-        receipt = self._archive(raw, ".json", BODY_URL, params)
+            if ref.get("original_version") in (None, version):
+                read_source(self.root, ref)
+                return ref
+
+        def validate(raw):
+            value = json.loads(raw)
+            data = value.get("data") or {}
+            body = data.get("notice_content")
+            if (
+                value.get("success") != 1 or data.get("art_code") != entry["id"]
+                or code not in {s.get("stock") for s in data.get("security", [])}
+                or not isinstance(body, str) or len(body) < 1500
+            ):
+                raise ValueError("MARKET_REPORT_BODY_UNAVAILABLE")
+
+        _, receipt = self.announcement(code, entry, validate=validate)
         receipt.update(article_id=entry["id"], title=entry["title"], published_on=entry["published"])
         versioned_save(self.root / "receipts" / code / (entry["id"] + ".json"), receipt)
-        if (
-            value.get("success") != 1
-            or data.get("art_code") != entry["id"]
-            or code not in {s.get("stock") for s in data.get("security", [])}
-            or len(data.get("notice_content", "")) < 1500
-        ):
-            raise ValueError("MARKET_REPORT_BODY_UNAVAILABLE")
         return receipt
+
+    def announcement(self, code, entry, *, validate):
+        """公告正文由公告号和目录版本共同识别，报告、份额、消息入口共用。"""
+        if not re.fullmatch(r"AN\d{18}", entry["id"]):
+            raise ValueError("MARKET_REPORT_ARTICLE_ID")
+        params = announcement_params(entry["id"])
+
+        def download():
+            raw = self._get(BODY_URL, params)
+            self.body_downloads += 1
+            return raw
+
+        version = announcement_body_version(entry.get("title"), entry.get("published"))
+        name = entry["id"] + ".json"
+        local = [(self.root, self.root / category / code / name) for category in ("receipts", "body-receipts")]
+        raw, shared = fetch_original(
+            BODY_URL, "json", 20_000_000, download, params=params, version=version, validate=validate,
+            existing=lambda: existing_announcement(params, version, code, local),
+        )
+        return raw, {
+            "file": str(exposure.ROOT / shared["file"]), "storage": "shared-original-v1",
+            "sha256": shared["sha256"], "url": BODY_URL, "params": params, "received_at": shared["received_at"],
+            "original_version": version,
+        }
 
     def table(self, code: str, end: str, kind: str) -> dict:
         """仅新报告解析需要时读取同报告期的公开持仓表；不在日常目录检查中读取行情。"""
@@ -164,6 +197,15 @@ def read_source(root: Path, reference: dict) -> bytes:
     原文件。独立临时目录的显式解析仍沿用统一读取器的实体文件兼容行为。
     """
     path = (root / reference["file"]).resolve()
+    if reference.get("storage") == "shared-original-v1":
+        from app.services.material_file_access import original_bytes
+
+        sha = reference["sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError("MARKET_REPORT_SOURCE_HASH")
+        if path != (exposure.ROOT / "raw" / (sha + ".json")).resolve() or source_size(path) > 20_000_000:
+            raise ValueError("MARKET_REPORT_SOURCE_PATH")
+        return original_bytes(path, expected_hash=sha)
     if not path.is_relative_to(root.resolve()) or source_size(path) > 20_000_000:
         raise ValueError("MARKET_REPORT_SOURCE_PATH")
     raw = source_bytes(path)

@@ -266,6 +266,9 @@ def prepare(root: Path, legacy: Path, chain: Path, repair: Path) -> None:
 
 def fetch_sources(root: Path, legacy: Path, chain: Path, repair: Path) -> None:
     """权重下载期间独立取得全文，每份新源至多下载一次，失败不换公告。"""
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     verify(root)
     if (root / "source-acquisition.json").exists():
         print("FROZEN_SOURCES_ALREADY_ACQUIRED")
@@ -297,18 +300,18 @@ def fetch_sources(root: Path, legacy: Path, chain: Path, repair: Path) -> None:
         started = root / "acquisition" / f"{name}-started.json"
         if started.exists():
             raise ValueError("PREVIOUS_SOURCE_DOWNLOAD_UNKNOWN_NO_RETRY")
-        save(started, {"url": url, "started_at": datetime.now(UTC).isoformat()})
         issues, pages = [], 0
+        original = {}
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=60) as response:
-                pdf = response.read()
-            if not pdf.startswith(b"%PDF"):
-                raise ValueError("NOT_PDF")
-            path = root / "new-pdfs" / f"{name}.pdf"
-            path.parent.mkdir(exist_ok=True)
-            with path.open("xb") as target:
-                target.write(pdf)
+            def download(endpoint=url, reservation=started):
+                save(reservation, {"url": endpoint, "started_at": datetime.now(UTC).isoformat()})
+                req = urllib.request.Request(endpoint, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=60) as response:
+                    return response.read(15_000_001)
+
+            _, proof = fetch_original(url, "pdf", 15_000_000, download)
+            path = shared_root / proof["file"]
+            original = {"original_path": str(path), "original_sha256": proof["sha256"]}
             packet = extract_pdf(path)
             grid = checked_grid(packet)
             save(root / "packets" / f"{name}.json", packet)
@@ -318,7 +321,8 @@ def fetch_sources(root: Path, legacy: Path, chain: Path, repair: Path) -> None:
         except Exception as error:
             issues.append(f"FIRST_SOURCE_FAILED_NO_REPLACEMENT:{type(error).__name__}:{error}")
         save(root / "documents" / f"{name}.json", document)
-        result = {"id": name, "url": url, "pages": pages, "body_characters": len(document["body"]), "issues": issues}
+        result = {"id": name, "url": url, "pages": pages, "body_characters": len(document["body"]),
+                  "issues": issues, **original}
         save(receipt, result)
         results.append(result)
     save(root / "source-acquisition.json", {"results": results, "retries": 0, "failed_sources_not_replaced": True})

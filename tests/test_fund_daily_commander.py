@@ -1,12 +1,16 @@
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
+from os import link
 
 import pytest
+from app.services import fund_exposure_common as exposure
 from app.services.fund_daily_commander import Commander, business_result, identity, merge_worker_receipt
+from app.services.fund_daily_originals import audit_supplement_originals, record_supplement_original
 from app.services.fund_daily_prediction import DailyPredictionRun
 from app.services.fund_exposure_common import read
 from app.services.fund_materials_store import versioned_save
+from app.services.original_downloads import fetch_original
 from tests.test_fund_daily_prediction import Backend
 
 AT = datetime.fromisoformat("2026-11-24T01:00:00+08:00")
@@ -32,6 +36,7 @@ def receipt(s, code):
             "periods": [{"horizon": h, "review_complete": True, "counts_as_dated_forecast": True}
                         for h in ("T1", "T5_V1", "T20_V1", "M6_V1")],
             "advice": {"items": [{"fund_code": code, "read_back": True, "status": "READY",
+                                  "decision": "HOLD",
                                   "checklist_current_predictions": True, "inputs_current": True}]}}
 
 
@@ -43,7 +48,7 @@ def live_check(c, status="SUCCEEDED", issues=None):
     versioned_save(c.directory / "commander-live-check.json", {
         "commander_identity": c.binding,
         "commander_fingerprint": c.snapshot()["verification_fingerprint"],
-        "status": status, "issues": issues or [],
+        "status": status, "issues": issues or [], "holdings_results_verified": status == "SUCCEEDED",
     })
 
 
@@ -111,6 +116,43 @@ def test_each_fund_must_be_accepted_and_changed_inputs_invalidate_acceptance(tmp
     assert not c.change("finish")["can_finish"]
 
 
+def test_original_storage_blocks_verify_and_finish_even_after_business_readback(tmp_path, monkeypatch):
+    from app.commands import fund_daily_commander as command
+
+    s = state(["000001"])
+    run = tmp_path / "batch"
+    shared_root = tmp_path / "shared"
+    monkeypatch.setattr(exposure, "ROOT", shared_root)
+    monkeypatch.setattr(command, "now", lambda: AT)
+    versioned_save(run / "fund-business/000001/business-status.json", receipt(s, "000001"))
+    c = commander(run, s, audit(s, "REUSED_VERIFIED"))
+    c.change("accept", code="000001")
+    body = b"%PDF-same-original"
+    _, proof = fetch_original("https://public.example.org/disclosure.pdf", "pdf", 100, lambda: body)
+    record_supplement_original(run, proof)
+    evidence = run / "worker-evidence/000001"
+    evidence.mkdir(parents=True)
+    same = evidence / "linked.pdf"
+    link(shared_root / proof["file"], same)
+    assert audit_supplement_originals(run)["same_file"] == 1
+    live_check(c)
+    assert c.snapshot()["can_finish"]
+
+    copied = evidence / "duplicate.pdf"
+    copied.write_bytes(body)
+    unregistered = evidence / "unregistered.pdf"
+    unregistered.write_bytes(b"%PDF-other-original")
+    result = command.verify_live(run, s, None)
+    assert result["status"] == "ORIGINAL_STORAGE_INCOMPLETE"
+    assert not result["can_finish"]
+    assert result["original_storage"]["counts"] == {
+        "INDEPENDENT_ORIGINAL_COPY": 1, "MISSING_SHARED_REGISTRATION": 1,
+    }
+    rejected = c.change("finish")
+    assert rejected["status"] == "ORIGINAL_STORAGE_INCOMPLETE" and not rejected["can_finish"]
+    assert copied.read_bytes() == body and unregistered.is_file() and same.is_file()
+
+
 def test_old_scores_prepared_inputs_and_missing_advice_do_not_count_as_complete():
     s = state()
     r = receipt(s, "000001")
@@ -136,7 +178,46 @@ def test_actual_abstention_can_be_reported_without_inventing_direction(tmp_path)
     live_check(c, "INCOMPLETE", ["ADVICE_INPUTS_PENDING"])
     result = c.change("finish")
     assert result["status"] == "DONE_WITH_GAPS"
+    assert not result["can_finish"]
     assert result["predictions_complete"] == result["advice_complete"] == 0
+
+
+def test_verified_reference_outputs_allow_finish_with_material_backlog(tmp_path):
+    s = state(["000001"])
+    row = receipt(s, "000001")
+    row["ratings"]["readback"][0].update(
+        status="PARTIAL", score=None, partialScore="68", scoreCoverage={"coveredWeight": "0.50"},
+    )
+    row["ratings"]["newRule"]["items"][0]["status"] = "PARTIAL"
+    row["periods"][-1].update(status="CONDITIONAL_SAVED", counts_as_dated_forecast=False,
+                              direction_available=True, record_ids=["half-year"])
+    row["advice"]["items"][0].update(status="QUALIFIED", advice_state="QUALIFIED",
+                                     decision="REDUCE", missing=[],
+                                     execution_constraints=["基准日正式净值用于到期核对预测。"])
+    versioned_save(tmp_path / "fund-business/000001/business-status.json", row)
+    c = commander(tmp_path, s)
+    c.change("accept", code="000001")
+    versioned_save(c.directory / "commander-live-check.json", {
+        "commander_identity": c.binding, "commander_fingerprint": c.snapshot()["verification_fingerprint"],
+        "status": "INCOMPLETE", "issues": ["SUPPLEMENT_ITEMS_PENDING"], "holdings_results_verified": True,
+    })
+    result = c.change("finish")
+    assert result["can_finish"]
+    for output in ("rating", "predictions", "advice"):
+        assert result[output + "_delivered"] == 1 and result[output + "_complete"] == 0
+
+
+def test_avoid_increasing_can_be_delivered_but_does_not_close_the_input_gaps():
+    s = state(["000001"])
+    row = receipt(s, "000001")
+    item = row["advice"]["items"][0]
+    item.update(status="QUALIFIED", advice_state="QUALIFIED", decision="AVOID",
+                missing=["缺当期评分"], pending_dependencies=[{"step": "COMPLETE_RATING"}],
+                daily_reference_advice=True, reassessment_conditions=["当期评分有更新后复核"])
+    result = business_result(row, s, "000001")
+    assert result["advice_delivered"] and not result["advice_complete"]
+    item["reassessment_conditions"] = []
+    assert not business_result(row, s, "000001")["advice_delivered"]
 
 
 def test_initialization_does_not_start_global_collection_scoring_or_prediction(tmp_path):
@@ -186,6 +267,60 @@ def test_initialized_ledger_is_auditable_and_evidence_change_is_returned(tmp_pat
     assert fund_daily_check.read_supplement_work(tmp_path, s, AT)["counts"] == {"NEW_VERIFIED": 1}
     proof.write_text('{"nav": 9.9}', encoding="utf-8")
     assert fund_daily_check.read_supplement_work(tmp_path, s, AT)["counts"] == {"CONTINUE": 1}
+
+
+@pytest.mark.parametrize("legacy_review", [False, True])
+def test_forecast_receipt_rejects_late_sources_and_excludes_optional_review(tmp_path, monkeypatch, legacy_review):
+    from app.commands import fund_daily_check
+    from app.services import fund_daily_profiles
+    from app.services.fund_daily_commander import initialize_material_ledger
+
+    s = state(["000001"])
+    forecast = {
+        "fund_code": "000001", "field": "forecast_rates", "required_date": "2026-11-23",
+        "information_cutoff": "2026-11-24T00:30:00+08:00", "next_source": "公开收盘",
+    }
+    review = {
+        "fund_code": "000001", "field": "review_rates", "required_date": "2026-11-24",
+        "timing": "review_base", "next_source": "收盘后核验",
+    }
+    if legacy_review:
+        del review["timing"]
+        monkeypatch.setattr(fund_daily_profiles, "profiles", lambda: {
+            "000001": {"data_requirements": [{"id": "review_rates", "item": "行情", "timing": "review_base"}]},
+        })
+    monkeypatch.setattr(fund_daily_check, "PROJECT", tmp_path)
+
+    class Supplements:
+        previous = {}
+
+        def prepare(self, current):
+            versioned_save(tmp_path / "supplement-catalog.json", {
+                "job_id": "same-run", "window": s["window"], "tasks": [forecast, review],
+            })
+
+    initialize_material_ledger(tmp_path, s, Supplements())
+    work = fund_daily_check.read_supplement_work(tmp_path, s, AT)
+    assert work["counts"] == {"CONTINUE": 1}
+    assert [row["field"] for row in work["funds"]["000001"]["remaining"]] == ["forecast_rates"]
+    proof = tmp_path / "rates.json"
+    proof.write_bytes(b'{"observation_day":"2026-11-23"}')
+    row = {
+        **forecast, "status": "NEW_VERIFIED", "summary": "已核收费率指标",
+        "attempted_source": "官方原件", "attempted_at": AT.isoformat(), "observations": {"date": "2026-11-23"},
+        "evidence_ref": str(proof), "evidence_sha256": sha256(proof.read_bytes()).hexdigest(),
+        "public_sources": [{"published_at": "2026-11-24T00:45:00+08:00"}],
+    }
+    review_row = read(tmp_path / "supplement-funds/000001.json")["items"][1]
+    package = {"identity": identity(s), "fund_code": "000001", "reviewed_by": "commander", "items": [row, review_row]}
+    with pytest.raises(ValueError, match="SOURCE_CUTOFF"):
+        merge_worker_receipt(tmp_path, s, package, project=tmp_path)
+    row["public_sources"] = [{"published_at": "2026-11-24T00:15:00+08:00"}]
+    merge_worker_receipt(tmp_path, s, package, project=tmp_path)
+    work = fund_daily_check.read_supplement_work(tmp_path, s, AT)
+    assert work["counts"] == {"NEW_VERIFIED": 1}
+    assert work["status"] == "SUCCEEDED"
+    assert len(read(tmp_path / "supplement-funds/000001.json")["items"]) == 2
 
 
 def test_single_fund_aggregation_preserves_original_results_for_other_funds(tmp_path):
@@ -247,12 +382,13 @@ def test_worker_merge_preserves_other_funds_and_rejects_self_report_or_wrong_dat
     assert read(tmp_path / "run.json")["scope"] == s["scope"]
 
 
-def test_single_fund_business_uses_one_fund_and_does_not_publish_preparation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("redo_decision", [None, "ABSTAIN", "UP"])
+def test_single_fund_business_only_publishes_a_valid_review(tmp_path, monkeypatch, redo_decision):
     from app.commands.fund_daily_fund import advance_fund
     from app.services import fund_daily_advice
 
     s = state()
-    calls = []
+    calls, published = [], []
 
     class SingleBackend:
         def context(self):
@@ -267,20 +403,28 @@ def test_single_fund_business_uses_one_fund_and_does_not_publish_preparation(tmp
             return receipt(s, "000001")["ratings"]
 
         def periods(self, code, window):
-            return [{"horizon": h, "status": "READY", "review_complete": False} for h in sorted(
-                {"T1", "T5_V1", "T20_V1", "M6_V1"})]
+            return [
+                {"horizon": h, "status": "REVIEWED_ABSTAIN" if h == "T5_V1" and redo_decision else "READY"}
+                for h in sorted({"T1", "T5_V1", "T20_V1", "M6_V1"})
+            ]
 
-        def read_back(self, *args):
-            return False
+        def read_back(self, code, horizon, window):
+            return horizon == "T5_V1" and bool(redo_decision)
 
         def freeze(self, code, horizon, folder):
             calls.append(horizon)
             if horizon == "M6_V1":
                 raise ValueError("ONE_PERIOD_NEEDS_SOURCE_REPAIR")
+            if horizon == "T5_V1" and redo_decision:
+                review_path = folder / "reviewed.json"
+                versioned_save(review_path, {})
+                return {"review_path": str(review_path), "directory": str(folder), "evaluation": {"results": [
+                    {"fund_code": code, "horizon": horizon, "decision": redo_decision},
+                ]}}
             return {"generationStatus": "WAITING_ANALYSIS", "evaluation": None}
 
-        def import_and_archive(self, *args):
-            pytest.fail("只有准备记录不能发布")
+        def import_and_archive(self, code, horizon, folder, owner, window):
+            published.append(horizon)
 
         def advice(self, scoped, periods):
             assert scoped["scope"] == ["000001"]
@@ -290,13 +434,16 @@ def test_single_fund_business_uses_one_fund_and_does_not_publish_preparation(tmp
         {"fund_code": "000001", "read_back": True, "inputs_current": True}])
     result = advance_fund(tmp_path, s, "000001", SingleBackend(), publish=True)
     assert len(calls) == 4 and len(result["prepared"]) == 3
+    assert published == (["T5_V1"] if redo_decision == "UP" else [])
     assert result["failures"][0]["horizon"] == "M6_V1"
     assert not business_result(result, s, "000001")["predictions_complete"]
     assert read(tmp_path / "fund-business/000001/business-status.json")["identity"]["scope"] == s["scope"]
 
 
 @pytest.mark.parametrize("advice_current", [True, False])
-def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp_path, monkeypatch, advice_current):
+@pytest.mark.parametrize("history_status", ["pending", "ready", "unavailable"])
+def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp_path, monkeypatch, advice_current,
+                                                                              history_status):
     from app.commands import fund_daily_check
     from app.commands import fund_daily_commander as command
     from app.services import fund_daily_advice
@@ -339,7 +486,9 @@ def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp
             return r["periods"]
 
         def prediction_outcomes(self, scope):
-            return {"status": "SUCCEEDED", "summary": counts}
+            if history_status == "unavailable":
+                raise RuntimeError("历史预测核对暂不可用")
+            return {"status": "SUCCEEDED", "summary": {**counts, "pending": int(history_status == "pending")}}
 
         def one_day_outcomes(self, **kwargs):
             return {"status": "SUCCEEDED", "summary": counts, "scope": s["scope"], "owner_user_id": "owner",
@@ -361,6 +510,8 @@ def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp
     assert result["can_finish"] is advice_current
     assert read(tmp_path / "run.json")["scope"] == ["000001"]
     check = read(tmp_path / "commander-live-check.json")
-    assert (check["status"] == "SUCCEEDED") is advice_current
+    assert check["holdings_results_verified"] is advice_current
+    assert (check["status"] == "SUCCEEDED") is (advice_current and history_status == "ready")
+    assert bool(check["history_retry"]) is (history_status == "unavailable")
     if not advice_current:
         assert "ADVICE_INPUTS_CHANGED_OR_UNVERIFIED" in check["issues"]

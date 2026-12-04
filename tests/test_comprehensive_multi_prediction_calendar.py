@@ -44,6 +44,49 @@ def test_verified_thanksgiving_restores_twentieth_valuation_day(code):
     assert len(resolved) == 5
 
 
+@pytest.mark.parametrize("code, end_day", [("014978", 24), ("017437", 24), ("018853", 23)])
+def test_christmas_early_close_uses_verified_share_calendar(code, end_day):
+    import json
+
+    from app.services.fund_daily_profiles import profiles
+    from app.services.prediction_window_v2 import POLICY
+    from app.services.trading_calendar import load_live_calendars
+
+    proof = profiles()[code]["verified_valuation_dates"]
+    sessions = tuple(day for calendar in load_live_calendars() for day in calendar.sessions)
+    own = {"kind": "PROSPECTUS", "codes": [code], "body": proof["valuation_day_clause"], "body_hash": "own"}
+    exchange = {
+        "kind": "EXCHANGE_CALENDAR",
+        "url": "https://www.nyse.com/trade/hours-calendars",
+        "body_hash": "nyse",
+        "body": json.dumps({
+            "year": 2026,
+            "closed_dates": [
+                "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+                "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+            ],
+            "early_close_dates": ["2026-11-27", "2026-12-24"],
+            "source_text": "Core Trading Session closes at 4:00 p.m.",
+        }),
+    }
+    data = {
+        "fund_code": code,
+        "calendar_evidence": {
+            "policy": "QDII_CNY_VERIFIED_SESSION_V1", "prospectus_ref": "own", "calendar_refs": {"US": "nyse"},
+        },
+        "window": {
+            "generation_policy": POLICY, "base_nav_date": "2026-11-26", "target_nav_date": "2026-11-27",
+        },
+        "companies": [],
+        "market": {"US_REFERENCE": {"valuation_market": "US"}},
+    }
+    resolved, end, _ = service._matched_future_sessions(
+        data, {"own": own, "nyse": exchange}, sessions, date(2026, 12, 31), "cn"
+    )
+    assert end == date(2026, 12, end_day)
+    assert len([day for day in resolved if day >= date(2026, 11, 27)]) == end_day - 4
+
+
 @pytest.mark.parametrize("data", [{}, {"calendar_evidence": None}, {"calendar_evidence": {}}])
 def test_existing_fund_without_supplementary_calendar_keeps_original_path(data, monkeypatch):
     from app.services import prediction_features
@@ -169,6 +212,108 @@ def test_foreign_calendar_extension_stops_before_first_actual_difference(market,
     own["codes"] = ["000001"]
     with pytest.raises(PredictionFailure, match="条款"):
         service._matched_future_sessions(data, {"own": own, "foreign": foreign}, days, date(2026, 12, 31), "cn")
+
+
+@pytest.mark.parametrize("registered_code", ["011066", "010710"])
+@pytest.mark.parametrize("problem", [None, "different_fund", "changed_source", "changed_contract", "target_is_half_day"])
+def test_verified_hk_half_day_only_extends_matching_fund_calendar(registered_code, problem, monkeypatch):
+    from app.services import fund_daily_profiles
+    from app.services.prediction_window_v2 import POLICY
+    from app.services.trading_calendar import load_live_calendars
+
+    code = "019449" if problem == "different_fund" else registered_code
+    proof = fund_daily_profiles.profiles()[registered_code]["verified_hk_half_day"]
+    body = "Holiday Schedule for Year 2026\nSaturdays, Sundays\n" + "\n".join(
+        [*(f"{d} January 2026" for d in range(1, 16)), "25 December 2026", "24 December 2026"]
+    )
+    proof = {**proof, "cash_body_hash": digest(body)}
+    monkeypatch.setattr(fund_daily_profiles, "profiles", lambda: {registered_code: {"verified_hk_half_day": proof}})
+    own = {
+        "kind": "PROSPECTUS",
+        "codes": [code],
+        "body_hash": "own",
+        "body": proof["valuation_day_clause"] + "。" + (
+            "" if problem == "changed_contract" else proof["closing_price_clause"]
+        ),
+    }
+    exchange = {
+        "kind": "EXCHANGE_CALENDAR",
+        "url": proof["cash_url"],
+        "body_hash": digest(body),
+        "body": body + ("\n附注" if problem == "changed_source" else ""),
+    }
+    material = {
+        "fund_code": code,
+        "calendar_evidence": {
+            "policy": "CN_NAV_HK_CONNECT_WINDOW_V1", "prospectus_ref": "own", "calendar_ref": "hk",
+        },
+        "window": {
+            "generation_policy": POLICY,
+            "base_nav_date": "2026-12-23" if problem == "target_is_half_day" else "2026-11-26",
+            "target_nav_date": "2026-12-24" if problem == "target_is_half_day" else "2026-11-27",
+        },
+        "companies": [{"code": "00941.HK"}],
+    }
+    sessions = tuple(day for cal in load_live_calendars() for day in cal.sessions)
+    result, end, _ = service._matched_future_sessions(
+        material, {"own": own, "hk": exchange}, sessions, date(2026, 12, 31), "cn"
+    )
+    interval = [day for day in result if day >= date(2026, 11, 27)]
+    assert end == date(2026, 12, 23 if problem else 24)
+    assert len(interval) == (19 if problem else 20)
+
+
+@pytest.mark.parametrize("problem", [None, "different_fund", "changed_contract", "changed_calendar", "cn_closed"])
+def test_verified_hk_full_closure_retains_only_the_registered_fund_valuation_day(problem, monkeypatch):
+    from app.services import fund_daily_profiles
+    from app.services.prediction_window_v2 import POLICY
+    from app.services.trading_calendar import load_live_calendars
+
+    code = "010710" if problem == "different_fund" else "011066"
+    profile = fund_daily_profiles.profiles()["011066"]
+    half_day = profile["verified_hk_half_day"]
+    closed_day = profile["verified_hk_closed_valuation_day"]
+    contract = "。".join([
+        half_day["valuation_day_clause"], half_day["closing_price_clause"], *closed_day["prospectus_clauses"],
+    ])
+    holidays = "Holiday Schedule for Year 2026\nSaturdays, Sundays\n" + "\n".join(
+        [*(f"{d} January 2026" for d in range(1, 16)), "24 December 2026", "25 December 2026", "31 December 2026"]
+    )
+    profiles = {
+        "011066": {
+            "verified_hk_half_day": {**half_day, "cash_body_hash": digest(holidays)},
+            "verified_hk_closed_valuation_day": {
+                **closed_day, "prospectus_body_hash": digest(contract), "cash_body_hash": digest(holidays),
+            },
+        },
+        "010710": {"verified_hk_half_day": {**half_day, "cash_body_hash": digest(holidays)}},
+    }
+    monkeypatch.setattr(fund_daily_profiles, "profiles", lambda: profiles)
+    if problem == "changed_contract":
+        contract = contract.replace(closed_day["prospectus_clauses"][1], "")
+    if problem == "changed_calendar":
+        holidays += "\n附注"
+    documents = {
+        "own": {"kind": "PROSPECTUS", "codes": [code], "body": contract, "body_hash": digest(contract)},
+        "hk": {"kind": "EXCHANGE_CALENDAR", "url": closed_day["cash_url"], "body": holidays,
+               "body_hash": digest(holidays)},
+    }
+    data = {
+        "fund_code": code,
+        "calendar_evidence": {"policy": "CN_NAV_HK_CONNECT_WINDOW_V1", "prospectus_ref": "own", "calendar_ref": "hk"},
+        "window": {"generation_policy": POLICY, "base_nav_date": "2026-11-27", "target_nav_date": "2026-11-30"},
+        "companies": [{"code": "00941.HK"}],
+    }
+    christmas = date(2026, 12, 25)
+    sessions = tuple(
+        day for cal in load_live_calendars() for day in cal.sessions if problem != "cn_closed" or day != christmas
+    )
+    result, end, _ = service._matched_future_sessions(data, documents, sessions, date(2026, 12, 31), "cn")
+    assert (christmas in result) is (problem is None)
+    assert date(2026, 12, 31) not in result
+    if problem is None:
+        assert end == date(2026, 12, 30)
+        assert len([day for day in result if date(2026, 11, 30) <= day <= christmas]) == 20
 
 
 @pytest.mark.parametrize(

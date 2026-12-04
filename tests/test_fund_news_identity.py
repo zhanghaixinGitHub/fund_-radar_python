@@ -979,3 +979,16 @@ def test_server_upgrade_still_requires_actual_manager_and_service_body(sources):
         args = _specific_notice(sources, title, body)
         with pytest.raises(ValueError, match='MANAGER_IDENTITY_UNPROVEN|MANAGER_SCOPE_UNPROVEN'):
             review(sources, **args)
+
+
+@pytest.mark.parametrize('extra', ['', '同期暂停本基金申购。', '另行调整基金费率。'])
+def test_network_maintenance_is_only_a_channel_service(sources, extra):
+    title = '某某基金管理有限公司关于网络升级维护的通知'
+    body = ('某某基金管理有限公司拟定于2026年10月20日9:30至13:00进行网络升级维护，'
+            '届时将暂停网上交易系统（公司官网、APP、微信）对外服务。敬请提前做好交易安排。' + extra)
+    args = _specific_notice(sources, title, body)
+    if extra:
+        with pytest.raises(ValueError, match='MANAGER_SCOPE_UNPROVEN'):
+            review(sources, **args)
+    else:
+        assert review(sources, **args)['scope'] == 'MANAGER_SERVICE'

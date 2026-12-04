@@ -95,6 +95,8 @@ def _fund_holding(source: Originals, own_ref: str, target: dict, amount: str) ->
         alternatives = [(money[:-2], money[-2:])]
         if "," in money:
             prefix, tail = money.rsplit(",", 1)
+            # 最后一组的逗号可能和尾数一起排到下一行。
+            alternatives.append((prefix, "," + tail))
             alternatives.extend((money[:split], money[split:])
                                 for split in range(len(prefix) + 1, len(money) - 1))
         for prefix, tail in alternatives:

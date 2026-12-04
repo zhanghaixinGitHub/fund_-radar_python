@@ -1,7 +1,9 @@
 from datetime import timedelta
 
 import pytest
-from app.services.fund_daily_budget import DailyBudgetReached, budget_status, complete_round
+from app.services.fund_daily_budget import (
+    INDEPENDENT_RERUN_TICKET, DailyBudgetReached, assert_daily_budget, complete_round, round_progress,
+)
 from app.services.fund_daily_commander import Commander
 from app.services.fund_daily_stop_gate import armed_ticket
 from app.services.fund_materials_store import versioned_save
@@ -18,31 +20,62 @@ def prepare(tmp_path):
     return s, ticket
 
 
-def test_configured_runtime_boundary_and_five_round_boundary_are_independent(tmp_path):
-    s, ticket = prepare(tmp_path)
-    duration = timedelta(minutes=ticket["limits"]["max_runtime_minutes"])
-    assert not budget_status(ticket, AT + duration - timedelta(seconds=1))["limit_reached"]
-    assert budget_status(ticket, AT + duration)["pause_reason"] == "TIME_LIMIT"
-    ticket["completed_rounds"] = 5
-    assert budget_status(ticket, AT + timedelta(minutes=1))["pause_reason"] == "ROUND_LIMIT"
+def test_old_limits_in_existing_ticket_are_ignored(tmp_path):
+    _, ticket = prepare(tmp_path)
+    ticket.update(limits={"max_runtime_minutes": 540, "max_rounds": 5}, completed_rounds=6)
+    progress = round_progress(ticket, AT + timedelta(hours=10))
+    assert progress["elapsed_minutes"] == 600 and progress["current_round"] == 7
+    assert progress["max_runtime_minutes"] == 300 and progress["limit_reached"]
+    assert progress["deadline_at"] == (AT + timedelta(hours=5)).isoformat()
 
 
-def test_five_real_full_scope_rounds_pause_and_duplicate_record_does_not_increment(tmp_path):
+def test_budget_blocks_new_work_for_paused_batch_only(tmp_path, monkeypatch):
+    _, ticket = prepare(tmp_path)
+    ticket["enabled"] = False
+    versioned_save(tmp_path / "armed.json", ticket)
+    monkeypatch.setattr("app.services.fund_daily_budget.GATE_ROOT", tmp_path)
+    cutoff = AT + timedelta(hours=5)
+    assert_daily_budget(ticket["run_dir"], cutoff - timedelta(microseconds=1))
+    assert_daily_budget(tmp_path / "unrelated-run", cutoff)
+    with pytest.raises(DailyBudgetReached, match="DAILY_TIME_LIMIT"):
+        assert_daily_budget(ticket["run_dir"], cutoff)
+
+
+def test_independent_rerun_keeps_old_budget_and_stops_at_earlier_cutoff(tmp_path, monkeypatch):
+    from app.services.fund_daily_profiles import fund_checklist_directory
+
+    _, original = prepare(tmp_path)
+    original["enabled"] = False
+    versioned_save(tmp_path / "armed.json", original)
+    monkeypatch.setattr("app.services.fund_daily_budget.GATE_ROOT", tmp_path)
+    start = AT + timedelta(hours=6)
+    replay = tmp_path / "independent-rerun"
+    window_end = start + timedelta(hours=3)
+    versioned_save(replay / INDEPENDENT_RERUN_TICKET, {
+        "mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(replay),
+        "armed_at": start.isoformat(), "window_deadline_at": window_end.isoformat(),
+    })
+    assert_daily_budget(replay, start)
+    assert fund_checklist_directory(replay) == replay / "fund-supplements"
+    with pytest.raises(DailyBudgetReached, match="DAILY_TIME_LIMIT"):
+        assert_daily_budget(original["run_dir"], start)
+    with pytest.raises(DailyBudgetReached, match="DAILY_RERUN_WINDOW_EXPIRED"):
+        assert_daily_budget(replay, window_end)
+
+
+def test_rounds_can_continue_past_five_and_duplicate_record_does_not_increment(tmp_path):
     s, ticket = prepare(tmp_path)
-    for number in range(1, 6):
+    for number in range(1, 7):
         checked = AT + timedelta(minutes=number)
         c = Commander(tmp_path, s, checked, audit=audit(s))
         for code in s["scope"]:
             c.change("accept", code=code)
         ticket, outcome = complete_round(ticket, c, checked)
         assert outcome == "RECORDED" and ticket["completed_rounds"] == number
-        if number < 5:
-            same, outcome = complete_round(ticket, c, checked)
-            assert outcome == "ALREADY_RECORDED" and same["completed_rounds"] == number
-    assert len(ticket["round_history"]) == 5
+        same, outcome = complete_round(ticket, c, checked)
+        assert outcome == "ALREADY_RECORDED" and same["completed_rounds"] == number
+    assert len(ticket["round_history"]) == 6
     assert all(row["scope"] == s["scope"] for row in ticket["round_history"])
-    with pytest.raises(DailyBudgetReached, match="ROUND_LIMIT"):
-        complete_round(ticket, c, checked)
 
 
 def test_one_fund_and_unattempted_rows_cannot_be_claimed_as_full_round(tmp_path):
@@ -59,27 +92,11 @@ def test_one_fund_and_unattempted_rows_cannot_be_claimed_as_full_round(tmp_path)
         complete_round(ticket, c, checked)
 
 
-def test_budget_reached_refuses_new_business_before_backend_is_called(tmp_path, monkeypatch):
-    from app.commands import fund_daily_fund
-    from app.services import fund_daily_budget
-
-    s, ticket = prepare(tmp_path)
-    ticket["run_dir"] = str(tmp_path)
-    path = tmp_path / "budget-ticket.json"
-    versioned_save(path, ticket)
-    monkeypatch.setattr(fund_daily_budget, "TICKET_PATH", path)
-    monkeypatch.setattr(fund_daily_fund, "now",
-                        lambda: AT + timedelta(minutes=ticket["limits"]["max_runtime_minutes"]))
-
-    class Backend:
-        def context(self):
-            pytest.fail("达到时间上限后不能开始新的业务或调用后端")
-
-    with pytest.raises(DailyBudgetReached, match="TIME_LIMIT"):
-        fund_daily_fund.advance_fund(tmp_path, s, s["scope"][0], Backend())
-
-
-def test_same_day_rearming_preserves_start_and_rounds_after_restart(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("pause_status, elapsed, resumes", [
+    ("PAUSED_ROUND_LIMIT", 30, True), ("PAUSED_TIME_LIMIT", 30, True),
+    ("PAUSED_TIME_LIMIT", 300, False), ("PAUSED_WINDOW_EXPIRED", 30, False),
+])
+def test_rearming_keeps_history_and_respects_time_limit(tmp_path, monkeypatch, pause_status, elapsed, resumes):
     from app.commands import fund_daily_gate
     from app.services import prediction_trial_v2
     from app.services.fund_exposure_common import read
@@ -90,15 +107,20 @@ def test_same_day_rearming_preserves_start_and_rounds_after_restart(tmp_path, mo
     s = state()
     versioned_save(directory / "run.json", s)
     ticket = armed_ticket(directory, s, "original-commander", AT)
-    ticket.update(completed_rounds=3, round_started_at=(AT + timedelta(minutes=3)).isoformat(), enabled=False)
+    ticket.update(completed_rounds=5, round_started_at=(AT + timedelta(minutes=5)).isoformat(), enabled=False,
+                  pause_status=pause_status, paused_at=(AT + timedelta(minutes=5)).isoformat(),
+                  limits={"max_runtime_minutes": 540, "max_rounds": 5})
     gate_root = root / "daily-recovery"
     versioned_save(gate_root / "armed.json", ticket)
     monkeypatch.setattr(fund_daily_gate, "PROJECT", tmp_path)
     monkeypatch.setattr(fund_daily_gate, "GATE_ROOT", gate_root)
-    monkeypatch.setattr(fund_daily_gate, "now", lambda: AT + timedelta(minutes=30))
+    monkeypatch.setattr(fund_daily_gate, "now", lambda: AT + timedelta(minutes=elapsed))
     monkeypatch.setattr(prediction_trial_v2, "storage_check", lambda since: {})
     monkeypatch.setattr("sys.argv", ["gate", "--action", "arm", "--thread-id", "original-commander"])
     fund_daily_gate.main()
     saved = read(gate_root / "armed.json")
-    assert saved["armed_at"] == ticket["armed_at"] and saved["completed_rounds"] == 3
-    assert saved["round_started_at"] == ticket["round_started_at"] and not saved["enabled"]
+    assert saved["armed_at"] == ticket["armed_at"] and saved["completed_rounds"] == 5
+    assert saved["round_started_at"] == ticket["round_started_at"] and saved["enabled"] is resumes
+    assert "limits" not in saved
+    if resumes:
+        assert saved["previous_pause"] == {"status": pause_status, "at": ticket["paused_at"]}

@@ -58,9 +58,12 @@ def reconcile_due_endpoints(backend):
     codes = tuple(getattr(backend, "scope", ()))
     if not codes:
         return {"status": "EMPTY_HOLDINGS", "checked": 0, "items": []}
-    cursor_path = backend.directory.parent / "natural-month-endpoint-cursor.json"
+    scoped = bool(getattr(backend, "scope_selection", None))
+    cursor_name = "natural-month-endpoint-cursor-top-holdings.json" if scoped else "natural-month-endpoint-cursor.json"
+    cursor_path = backend.directory.parent / cursor_name
     cursor = read(cursor_path) if cursor_path.exists() else {}
-    offset = cursor.get("offset", 0) if cursor.get("owner_hash") == digest(backend.owner) else 0
+    same_scope = not scoped or cursor.get("scope") == sorted(codes)
+    offset = cursor.get("offset", 0) if cursor.get("owner_hash") == digest(backend.owner) and same_scope else 0
     with get_engine().connect() as connection:
         records = connection.execute(text("""
             SELECT r.release_id, item->'case' AS original FROM prediction_review_v2_release r,
@@ -93,6 +96,7 @@ def reconcile_due_endpoints(backend):
         versioned_save(backend.directory / "natural-month-endpoints" / (digest(item) + ".json"), item)
         items.append(item)
     versioned_save(cursor_path, {"owner_hash": digest(backend.owner),
-                                "offset": offset + 200 if len(records) > 200 else 0})
+                                "offset": offset + 200 if len(records) > 200 else 0,
+                                **({"scope": sorted(codes)} if scoped else {})})
     return {"status": "PARTIAL_SUCCESS" if len(records) > 200 or any(i["status"] != "RESOLVED" for i in items)
             else "SUCCEEDED", "checked": len(items), "has_more": len(records) > 200, "items": items}

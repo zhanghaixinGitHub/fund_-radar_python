@@ -8,7 +8,9 @@ from pathlib import Path
 from sys import argv
 from time import monotonic, sleep
 
+from app.services.fund_daily_budget import assert_daily_budget
 from app.services.fund_daily_prediction import TERMINAL, DailyPredictionRun, supplement_run_id
+from app.services.fund_daily_profiles import fund_checklist_directory
 from app.services.fund_daily_runtime import PROJECT, LocalDailyBackend
 from app.services.fund_exposure_common import now
 from app.services.material_content import material_read_cache
@@ -57,13 +59,19 @@ def main():
                         help="实际阅读并写入审阅文件后续办；仍核当前资料版本，不重复采集已有候选")
     parser.add_argument("--refresh-checklist", metavar="基金代码", help="只用本轮台账和最新档案重画指定基金的补数清单")
     parser.add_argument("--supplements-only", action="store_true", help="在已有运行中按原窗口逐项核查和补件")
-    parser.add_argument("--initialize-only", action="store_true", help="总指挥初始化真实持仓和今日清单后返回，不启动全量业务")
+    parser.add_argument("--initialize-only", action="store_true", help="初始化本轮持仓名单和清单后返回")
+    parser.add_argument("--top-holdings", action="store_true", help="定时批次首次初始化时，按持有金额取前十只")
     args = parser.parse_args()
+    if args.top_holdings and (not args.initialize_only or args.supplements_only or args.refresh_checklist
+                              or args.resume_batch or args.resume_only):
+        parser.error("前十名单只在定时批次初始化时生成；续办直接读取原名单")
     from app.services.prediction_trial_v2 import storage_check
 
     instant = now()
     storage_check(instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
     directory = args.run_dir or PROJECT / ".local-runs" / ("daily-prediction-" + now().strftime("%Y%m%d"))
+    if not args.refresh_checklist:
+        assert_daily_budget(directory, now())
     if args.supplements_only:
         from app.services.fund_daily_services import ensure_services
         from app.services.fund_daily_supplements import record_supplement_summary
@@ -97,6 +105,7 @@ def main():
     if args.refresh_checklist:
         from app.services.fund_daily_profiles import (
             VERIFIED_SOURCE_RESULTS,
+            holding_checklist_profile,
             profiles,
             save_fund_checklist,
             save_pending,
@@ -111,7 +120,9 @@ def main():
         if code not in state["scope"]:
             parser.error("基金不在本轮持仓范围")
         profile = read(directory / "fund-profiles.json")[code]
-        profile.update({k: v for k, v in profiles().get(code, {}).items() if v is not None})
+        profile = holding_checklist_profile({
+            **profile, **{k: v for k, v in profiles().get(code, {}).items() if v is not None},
+        })
         ledger = directory / "supplement-funds" / (code + ".json")
         audit = read(ledger) if ledger.is_file() else {}
         if (audit and audit.get("job_id") == supplement_run_id(state)
@@ -119,12 +130,15 @@ def main():
             rows = audit["items"]
             verified = {row["field"]: row for row in rows if row["status"] in VERIFIED_SOURCE_RESULTS}
             tasks = [{**row, "source_review": row} for row in rows if row["status"] not in VERIFIED_SOURCE_RESULTS]
-            save_fund_checklist(directory.parent / "fund-supplements", code, profile, state["window"],
-                                audit["day"], tasks, set(verified), verified=verified)
+            pending_count = save_fund_checklist(
+                fund_checklist_directory(directory), code, profile, state["window"],
+                audit["day"], tasks, set(verified), verified=verified, run_directory=directory,
+            )
         else:
             tasks = save_pending(directory, state, records={code: profile}, fund_code=code, aggregate=False)
-        print(json.dumps({"fund_code": code, "pending_count": len(tasks),
-                          "checklist": str(directory.parent / "fund-supplements" / f"{code}.md")}, ensure_ascii=False))
+            pending_count = sum(not profile.get("cutoff_checklist") or row.get("use") != "预测结果核验" for row in tasks)
+        print(json.dumps({"fund_code": code, "pending_count": pending_count,
+                          "checklist": str(fund_checklist_directory(directory) / f"{code}.md")}, ensure_ascii=False))
         return
     resume_receipt = None
     if args.resume_only:
@@ -147,7 +161,7 @@ def main():
     from app.services.fund_daily_services import ensure_services
 
     ensure_services(directory)
-    backend = LocalDailyBackend(directory)
+    backend = LocalDailyBackend(directory, top_holdings=args.top_holdings)
     if args.resume_batch and not (directory / "run.json").exists():
         # 接管也需真实核验纯资料模式与作业时间，不接受旧期作业冒充本次同步。
         from app.services.fund_materials_store import versioned_save
@@ -180,7 +194,8 @@ def main():
         runner = DailyPredictionRun(directory, backend)
         inputs = {
             "reviews": json.loads(args.reviews_file.read_text(encoding="utf-8")) if args.reviews_file else None,
-            "blocked_file": args.blocked_file, "publish_prepared": args.publish_prepared, "resume_only": args.resume_only,
+            "blocked_file": args.blocked_file, "publish_prepared": args.publish_prepared,
+            "resume_only": args.resume_only,
         }
         if args.initialize_only:
             inputs["initialize_only"] = True
@@ -198,6 +213,7 @@ def main():
             if monotonic() - last_storage_check >= 25:
                 storage_check(instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
                 last_storage_check = monotonic()
+            assert_daily_budget(directory, now())
             job = backend.get(backend.base + "/" + result["batch"]["job_id"])
             if job["status"] in TERMINAL:
                 result = runner.advance(**inputs)
@@ -219,7 +235,7 @@ def main():
                 "pending_funds": result.get("pending_funds", []),
                 "run_dir": str(directory.resolve()),
                 "work_items": str((directory / "work-items.json").resolve()),
-                "fund_checklists": str((directory.resolve().parent / "fund-supplements")),
+                "fund_checklists": str(fund_checklist_directory(directory.resolve())),
                 "all_predictions_generated": result.get("all_predictions_generated", False),
                 "all_reviews_saved": result.get("all_reviews_saved", False),
                 "reviewed_period_count": result.get("reviewed_period_count", 0),

@@ -7,17 +7,22 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from app.services.comprehensive_multi_prediction import review_calendar
+from app.services.daily_shared_inputs import enabled_for, save_packet, store_data
 from app.services.direction_1d_protocol import digest
-from app.services.prediction_window_v2 import fund_window, is_midnight, window
 from app.services.fund_exposure_common import now, read
 from app.services.fund_information_snapshot import prepare
 from app.services.fund_prediction_snapshot_compat import materials_input_identity
 from app.services.fund_workflow_materials import registered_materials
 from app.services.prediction_contract import PredictionFailure, add_months, prediction_policy, target_dates
-from app.services.prediction_daily_guidance import review_guidance
+from app.services.prediction_daily_guidance import (
+    CUTOFF_GUIDANCE_VERSIONS,
+    daily_information_cutoff,
+    review_guidance,
+)
 from app.services.prediction_review_v2 import policy_v2
 from app.services.prediction_trial_v2 import current_holdings, local_path, save_once, storage_check
 from app.services.prediction_v2_baseline import baseline_ready
+from app.services.prediction_window_v2 import fund_window, is_midnight, window
 
 HORIZONS = ("T5_V1", "T20_V1", "M6_V1")
 QDII_CALENDAR_REVIEW_ONLY = {
@@ -135,6 +140,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
     if codes and analysis_requests:
         raise ValueError("V2_SOURCE_CHOOSE_CODES_OR_REQUESTS")
     inventory, at = holdings_provider(), clock or now()
+    shared_inputs = enabled_for(directory)
     current = window(at)
     early = is_midnight(current)
     requests = {}
@@ -222,9 +228,15 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                         raise ValueError("V2_SOURCE_PREPARED_MATERIAL_HASH_MISMATCH")
                 data["planning_window"] = current
                 data["forecast_calendar_verified"] = True
+            if early and request and request.get("review_guidance", {}).get("version") in CUTOFF_GUIDANCE_VERSIONS:
+                data["information_cutoff"] = daily_information_cutoff(current, at).isoformat()
             packet = {"format": "CODEX_FUND_INPUT_V1", "input_hash": digest(data), "input": data}
             source = directory / "funds" / code / "T1" / "input.json"
-            save_once(source, packet)
+            if shared_inputs:
+                shared_identity = store_data(data)
+                save_packet(source, packet, shared_identity)
+            else:
+                save_once(source, packet)
             row.update(
                 source_path=str(source),
                 source_hash=digest(packet),
@@ -259,7 +271,11 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                     "analysis_policy": policy_v2(),
                 }
                 sibling = {"format": "CODEX_COMPREHENSIVE_MULTI_V1", "input_hash": digest(contents), "input": contents}
-                save_once(directory / "funds" / code / horizon / "input.json", sibling)
+                period_path = directory / "funds" / code / horizon / "input.json"
+                if shared_inputs:
+                    save_packet(period_path, sibling, shared_identity)
+                else:
+                    save_once(period_path, sibling)
                 row["periods"][horizon] = {
                     "status": dates["endDateStatus"],
                     "end_date": dates["endDate"],

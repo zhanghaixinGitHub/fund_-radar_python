@@ -7,8 +7,9 @@ from bs4 import BeautifulSoup
 
 from app.integrations.dbfund_reports import bounded_get
 from app.services.direction_1d_protocol import digest
-from app.services.fund_exposure_common import ROOT, blob, now, read, save
+from app.services.fund_exposure_common import ROOT, now, read, save
 from app.services.fund_exposure_supplement import SUPPLEMENT, verified_bytes
+from app.services.original_downloads import fetch_original
 
 # 每个地址都由本次标题检索和页面核对得到；这是有限补缺清单，不是任意网址采集入口。
 MIRRORS = {
@@ -94,17 +95,17 @@ def recover_news_mirrors():
                     document = read(path)
                     verified_bytes(document["receipt"])
                 else:
-                    raw = bounded_get(client, url, 4_000_000)
+                    raw, proof = fetch_original(
+                        url, "html", 4_000_000, lambda url=url: bounded_get(client, url, 4_000_000),
+                        validate=lambda raw, selector=selector, title=title_fragment: mirror_text(raw, selector, title),
+                    )
                     content = mirror_text(raw, selector, title_fragment)
-                    sha, filename = blob(raw, "html")
                     document = {
                         **items[key],
                         "url": url,
                         "receipt": {
                             "url": url,
-                            "sha256": sha,
-                            "file": filename,
-                            "received_at": now().isoformat(),
+                            **{field: proof[field] for field in ("sha256", "file", "received_at")},
                             "source_code": source,
                         },
                         "pages": [content],

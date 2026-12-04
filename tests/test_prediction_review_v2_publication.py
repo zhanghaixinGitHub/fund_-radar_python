@@ -126,6 +126,31 @@ def test_strict_trial_revalidates_and_keeps_real_times_without_private_fields(st
     assert view["periods"][0]["kind"] == "DATED_ANALYSIS"
 
 
+def test_strict_trial_publishes_shared_input_and_material_references(strict_trial, tmp_path, monkeypatch):
+    from app.services import daily_shared_inputs as shared
+    from app.services.fund_exposure_common import read as read_business
+    from app.services.shared_material_packages import pack_package
+
+    directory, inventory, _ = strict_trial
+    monkeypatch.setattr(shared, "STORE_ROOT", tmp_path / "shared-inputs")
+    monkeypatch.setattr(trial, "read", read_business)
+    packet = read(directory / "inputs/001234.json")
+    source_path = Path(packet["source_path"])
+    source = read(source_path)
+    material_path = Path(source["input"]["materials_path"])
+    material = read(material_path)
+    source_path.unlink()
+    shared.save_packet(source_path, source, shared.store_data(source["input"]))
+    save(material_path, pack_package(material))
+
+    prepared = service.prepare_trial_release(directory, holdings=inventory, clock=AT)
+
+    assert prepared["summary"]["records"] == 4
+    receipts = {receipt["path"]: receipt for receipt in prepared["archive"]["source_receipts"]}
+    assert receipts[str(source_path)]["payload_hash"] == digest(source)
+    assert receipts[str(material_path)]["payload_hash"] == digest(material)
+
+
 def test_blocked_period_is_saved_as_public_waiting_without_hiding_other_periods(strict_trial):
     directory, inventory, summary = strict_trial
     reviews = []
@@ -188,14 +213,15 @@ def release_db(monkeypatch):
     with original.begin() as connection:
         connection.execute(text(f"CREATE SCHEMA {schema}"))
     engine = create_engine(original.url, connect_args={"options": f"-c search_path={schema}"}, hide_parameters=True)
-    path = Path(__file__).parents[1] / "alembic/versions/20261112_44_prediction_review_v2_release.py"
-    spec = importlib.util.spec_from_file_location("review_v2_migration", path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
     try:
         with engine.begin() as connection:
-            monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
-            migration.upgrade()
+            directory = Path(__file__).parents[1] / "alembic/versions"
+            for name in ("20261112_44_prediction_review_v2_release", "20261126_47_prediction_release_evidence"):
+                spec = importlib.util.spec_from_file_location(name, directory / (name + ".py"))
+                migration = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(migration)
+                monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+                migration.upgrade()
         monkeypatch.setattr(service, "get_engine", lambda: engine)
         from app.services import prediction_review_v2_requests
 
@@ -206,6 +232,34 @@ def release_db(monkeypatch):
         engine.dispose()
         with original.begin() as connection:
             connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+def test_new_release_evidence_reuses_unchanged_sections_and_reads_original_bytes(release_db):
+    from app.services.direction_1d_protocol import canonical
+    from app.services.prediction_release_evidence import REF, ReleaseEvidence
+
+    documents = [{"id": str(i), "body": ("公告" + str(i)) * 100} for i in range(300)]
+    first = {"source_packets": {"006730": {"canonical_json": canonical(
+        {"data": {"documents": documents, "nav": [-0.0]}, "packet": {"day": 1}}
+    )}}}
+    second = {"source_packets": {"006730": {"canonical_json": canonical(
+        {"data": {"documents": documents, "nav": [-0.0]}, "packet": {"day": 2}}
+    )}}}
+    sql = text("SELECT count(*) FROM prediction_release_evidence")
+    with release_db.begin() as connection:
+        evidence = ReleaseEvidence(connection)
+        saved_first = evidence.write_archive(first)
+        first_count = connection.scalar(sql)
+        saved_second = evidence.write_archive(second)
+        assert connection.scalar(sql) == first_count + 1
+        assert REF in saved_first["source_packets"]["006730"]
+        assert evidence.write_archive(first) == saved_first
+        assert connection.scalar(sql) == first_count + 1
+    with release_db.connect() as connection:
+        reader = ReleaseEvidence(connection)
+        assert reader.read_archive(saved_first) == first
+        assert reader.read_archive(saved_second) == second
+        assert reader.read_archive(first) == first
 
 
 def test_history_keeps_dates_revisions_and_cursor_ties_without_private_archive(release_db):
@@ -293,6 +347,7 @@ def test_append_only_idempotence_and_per_fund_latest_keeps_other_funds(strict_tr
 
 def test_request_completion_runs_only_after_successful_commit(strict_trial, release_db, monkeypatch):
     from app.services import prediction_review_v2_requests
+    from app.services.prediction_release_evidence import ReleaseEvidence
 
     directory, inventory, _ = strict_trial
     prepared = service.prepare_trial_release(directory, holdings=inventory, clock=AT)
@@ -309,7 +364,7 @@ def test_request_completion_runs_only_after_successful_commit(strict_trial, rele
                 .mappings()
                 .one()
             )
-        assert digest(row["archive"]) == packet["contentHash"]
+            assert digest(ReleaseEvidence(connection).read_archive(row["archive"])) == packet["contentHash"]
         assert row["adopted_at"] == adopted_at
         called.append(str(release_id))
         return 0
@@ -321,8 +376,29 @@ def test_request_completion_runs_only_after_successful_commit(strict_trial, rele
     with pytest.raises(ValueError, match="DATABASE_READBACK_MISMATCH"):
         service._publish(invalid, adopt=True)
     assert called == []
+    with release_db.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM prediction_release_evidence")) == 0
     result = service._publish(prepared, adopt=True)
     assert called == [result["releaseId"]]
+
+
+def test_evidence_write_does_not_cross_release_deadline(strict_trial, release_db, monkeypatch):
+    directory, inventory, _ = strict_trial
+    prepared = service.prepare_trial_release(directory, holdings=inventory, clock=AT)
+    checked = []
+
+    def check(connection, cases):
+        checked.append(1)
+        if len(checked) == 2:
+            assert connection.scalar(text("SELECT count(*) FROM prediction_release_evidence")) > 0
+            raise ValueError("V2_PUBLICATION_WINDOW_EXPIRED")
+
+    monkeypatch.setattr(service, "_check_live_reference_nav", check)
+    with pytest.raises(ValueError, match="V2_PUBLICATION_WINDOW_EXPIRED"):
+        service._publish(prepared, adopt=True)
+    with release_db.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM prediction_release_evidence")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM prediction_review_v2_release")) == 0
 
 
 def test_routes_are_service_protected_and_use_new_queue(monkeypatch):
@@ -403,7 +479,7 @@ def test_current_forecast_uses_midnight_release_or_verified_plan(monkeypatch):
     from app.services import prediction_window_v2
 
     at = datetime.fromisoformat("2026-11-25T12:30:00+08:00")
-    planning = {"deadline_at": "2026-11-26T00:00:00+08:00"}
+    planning = {"deadline_at": "2026-11-26T00:00:00+08:00", "calendar_version": "verified-calendar"}
     monkeypatch.setattr(prediction_window_v2, "window", lambda clock: planning)
     monkeypatch.setattr(service, "get_engine", lambda: SimpleNamespace(connect=lambda: nullcontext(None)))
     archived = None
@@ -423,4 +499,6 @@ def test_current_forecast_uses_midnight_release_or_verified_plan(monkeypatch):
 
     archived = {"adopted_at": at, "views": {"008888": {"fundCode": "008888", "periods": [
         {"horizonId": "T1", "baseNavDate": "2026-11-25", "startDate": "2026-11-26", "decision": "UP"}]}}}
-    assert service.current_forecast("008888", clock=at)["review"]["periods"][0]["decision"] == "UP"
+    result = service.current_forecast("008888", clock=at)
+    assert result["review"]["periods"][0]["decision"] == "UP"
+    assert result["window"]["calendarVersion"] == planning["calendar_version"]

@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from app.core.config import get_settings
 from app.db.session import get_engine
@@ -55,6 +55,7 @@ def checked_documents(now: datetime, code: str, material: dict) -> list[dict]:
         published_at = datetime.fromisoformat(document["published_at"]) if document.get("published_at") else None
         published = document.get("published_date")
         undated = published is None and verified_undated_reference(document)
+        intraday = document.get("official_intraday_observation") is True
         if (
             uri.scheme not in {"https", "http"}
             or not uri.hostname
@@ -69,6 +70,7 @@ def checked_documents(now: datetime, code: str, material: dict) -> list[dict]:
             )
             or (isinstance(published, str) and published > str(now.date()))
             or (isinstance(published, str) and available.astimezone(ZONE).date().isoformat() < published)
+            or (intraday and not verified_official_intraday_observation(document, code, now))
             or (
                 published_at is not None
                 and (published_at.tzinfo is None or published_at > available or published_at > now)
@@ -76,6 +78,7 @@ def checked_documents(now: datetime, code: str, material: dict) -> list[dict]:
             or (
                 published_at is None
                 and published == str(now.date())
+                and not intraday
                 and not observed_public_notice(document, code, now)
                 and not verified_post_close_observation(document, code, now, price_responses)
                 and not verified_gold_close_observation(document, code, now)
@@ -181,6 +184,61 @@ def verified_gold_overnight_observation(document, code, as_of):
             return False
         return overnight_observation(raw, day.isoformat()) == document["body"]
     except (ArithmeticError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def official_intraday_quote(raw, url):
+    """从国证指数或深交所的实时原始响应取行情，保留盘中状态和市场时刻。"""
+    import json
+
+    uri = urlparse(url)
+    if uri.scheme != "https":
+        raise ValueError("INTRADAY_SOURCE_UNSUPPORTED")
+    response = json.loads(raw)
+    payload = response["data"]
+    params = parse_qs(uri.query)
+    if (uri.hostname, uri.path) == ("hq.cnindex.com.cn", "/market/market/getIndexLatestRealTimeData"):
+        symbol = params["indexCode"][0]
+        if payload["indexCode"] != symbol:
+            raise ValueError("INTRADAY_SYMBOL_MISMATCH")
+        row = payload["data"][0]
+        stamp = datetime.fromtimestamp(row[0] / 1000, ZONE)
+        quote = {"points": round(row[1], 2), "high": round(row[2], 2), "low": round(row[4], 2),
+                 "pct": round(row[7] * 100, 2), "turnover_yuan_to_observation": row[8]}
+    elif (uri.hostname, uri.path) == ("www.szse.cn", "/api/market/ssjjhq/getTimeData"):
+        symbol = params["code"][0]
+        if response["code"] != "0" or payload["code"] != symbol:
+            raise ValueError("INTRADAY_SYMBOL_MISMATCH")
+        stamp = datetime.fromisoformat(payload["marketTime"]).replace(tzinfo=ZONE)
+        quote = {"price": payload["now"], "pct": payload["deltaPercent"],
+                 "high": payload["high"], "low": payload["low"]}
+    else:
+        raise ValueError("INTRADAY_SOURCE_UNSUPPORTED")
+    return {"code": symbol, "date": stamp.date().isoformat(), "at": stamp.isoformat(), "final_close": False, **quote}
+
+
+def verified_official_intraday_observation(document, code, as_of):
+    """同日盘中报价以原件和取得回执核验，不把行情时刻冒充精确发布时间。"""
+    import json
+
+    if (document.get("kind") != "MARKET_DATA" or document.get("codes") != [code]
+            or document.get("official_intraday_observation") is not True):
+        return False
+    try:
+        raw = source_bytes(Path(document["raw_path"]))
+        if len(raw) > 2_000_000 or content_digest(raw) != document["raw_sha256"]:
+            return False
+        quote = official_intraday_quote(raw, document["url"])
+        stamp = datetime.fromisoformat(quote["at"])
+        received = datetime.fromisoformat(document["available_at"])
+        return (quote["date"] == document["published_date"]
+                and time(9, 25) <= stamp.time() < time(15)
+                # 行情服务器时钟可比本机快几秒，两种时刻原样保留，均须早于分析。
+                and stamp <= received + timedelta(seconds=3)
+                and max(stamp, received) <= as_of
+                and received.astimezone(ZONE).date() == stamp.date()
+                and quote == json.loads(document["body"]))
+    except (ArithmeticError, KeyError, OSError, TypeError, ValueError, IndexError):
         return False
 
 

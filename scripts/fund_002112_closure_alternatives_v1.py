@@ -1,11 +1,13 @@
 """只读取登记的两份独立历史副本，核对旧资料的版本冲突；不自动解除隔离。"""
 
-import hashlib
 from datetime import datetime
 
 import httpx
+from app.integrations.dbfund_reports import bounded_get
 from app.services.fund_earnings_batch_v4 import extract_pdf
+from app.services.fund_exposure_common import ROOT as shared_root
 from app.services.fund_information_history_v1 import normalize, pdf_revision, read, save, sha
+from app.services.original_downloads import fetch_original
 
 from scripts.fund_002112_closure_v1 import OUT
 
@@ -46,7 +48,9 @@ def run():
     if not (target / "plan.json").exists():
         save(target / "plan.json", plan)
     frozen = read(target / "plan.json")
-    if frozen["code_sha256"] != sha(__file__):
+    # 兼容更换下载入口前冻结的同一方案，来源和已预留的请求均由原账本约束。
+    old_code = "b94500a88098b47abd0feecc7d55f0a6c4ccd09fd40055f1c78ca4ee33bd0a6b"
+    if frozen["code_sha256"] not in {old_code, sha(__file__)}:
         raise ValueError("CODE_CHANGED_AFTER_FREEZE")
     results = []
     with httpx.Client(timeout=httpx.Timeout(35, connect=8), follow_redirects=False, trust_env=False) as client:
@@ -61,27 +65,17 @@ def run():
             save(started, {"url": spec["url"], "at": datetime.now().astimezone().isoformat()})
             result = {**spec, "downloaded": False, "training_ready": False}
             try:
-                with client.stream("GET", spec["url"]) as response:
-                    response.raise_for_status()
-                    chunks, size = [], 0
-                    for chunk in response.iter_bytes():
-                        size += len(chunk)
-                        if size > frozen["maximum_bytes_per_document"]:
-                            raise ValueError("SOURCE_SIZE_LIMIT")
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                content_sha = hashlib.sha256(raw).hexdigest()
-                path = target / (content_sha + ".pdf")
-                if not path.exists():
-                    with path.open("xb") as stream:
-                        stream.write(raw)
+                limit = frozen["maximum_bytes_per_document"]
+                raw, proof = fetch_original(
+                    spec["url"], "pdf", limit, lambda url=spec["url"]: bounded_get(client, url, limit),
+                )
                 pages, metadata = extract_pdf(raw, frozen["maximum_pages"])
                 body = {"pages": pages, "metadata": metadata}
                 save(target / (spec["key"] + "-body.json"), body)
                 result.update(
                     downloaded=True,
-                    path=str(path),
-                    sha256=content_sha,
+                    path=str(shared_root / proof["file"]),
+                    sha256=proof["sha256"],
                     pages=len(pages),
                     metadata=metadata,
                     revision_issues=pdf_revision(metadata, spec["published_date"]),

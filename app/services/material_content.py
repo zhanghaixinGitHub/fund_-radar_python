@@ -1291,17 +1291,9 @@ def document_pdfium(value, **kwargs):
 
 
 def source_pages(path, *, limit=None):
-    from contextlib import closing
+    from app.services.shared_extraction import pdf_file_pages
 
-    from app.core.pdf import PDF_LOCK
-
-    with PDF_LOCK, document_pdfium(path) as document:
-        count = len(document) if limit is None else min(limit, len(document))
-        result = []
-        for i in range(count):
-            with closing(document[i]) as page, closing(page.get_textpage()) as text:
-                result.append(text.get_text_range())
-        return result
+    return pdf_file_pages(path, limit=limit)
 
 
 def validate_completeness(content, path, *, repo, raw=None):

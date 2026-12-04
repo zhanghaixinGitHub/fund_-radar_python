@@ -8,6 +8,7 @@ import json
 import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import httpx
 
@@ -18,6 +19,7 @@ from app.services.fund_exposure_common import ROOT, blob, now, read
 from app.services.fund_materials_store import versioned_save
 from app.services.material_content import content_digest, location_exists, source_bytes
 from app.services.material_content import document_reader as PdfReader
+from app.services.shared_extraction import pdf_pages
 
 CATALOG_URL = "https://api.fund.eastmoney.com/f10/JJGG"
 BODY_URL = "https://np-cnotice-fund.eastmoney.com/api/content/ann"
@@ -52,6 +54,74 @@ ISSUER_PDFS = {
 }
 
 
+def announcement_body_version(title, published):
+    if not title or not published:
+        return None
+    return digest({"title": re.sub(r"\s+", "", title), "published": str(published)[:10]})
+
+
+def announcement_params(article_id):
+    return {"client_source": "web_fund", "show_all": 1, "art_code": article_id}
+
+
+def peer_body_receipt(params):
+    return STORE / "receipts" / (digest({"url": BODY_URL, "params": params}) + ".json")
+
+
+def existing_announcement(params, version, code, local=()):
+    """只在可核对的旧回执中找同版正文，不扫历史目录，也不移动旧文件。"""
+    from app.core.config import get_settings
+    from app.services.material_file_access import original_bytes
+
+    if version is None:
+        return None
+    paths = [*local, (ROOT, peer_body_receipt(params))]
+    if code and re.fullmatch(r"[0-9]{6}", code):
+        root = Path(get_settings().fund_insight_directory)
+        news = root / "market-workflow" / "news"
+        holdings = root / "market-maintenance"
+        name = params["art_code"] + ".json"
+        paths.extend([
+            (news, news / "body-receipts" / code / name),
+            (holdings, holdings / "receipts" / code / name),
+        ])
+    for root, path in paths:
+        if not location_exists(path):
+            continue
+        receipt = read(path)
+        if receipt.get("invalid") or receipt.get("url") != BODY_URL or receipt.get("params") != params:
+            continue
+        stored_version = receipt.get("original_version")
+        if stored_version and stored_version != version:
+            continue
+        source = (root / receipt["file"]).resolve()
+        if not source.is_relative_to(root.resolve()):
+            from app.services.fund_exposure_common import ROOT as shared_root
+
+            if receipt.get("storage") != "shared-original-v1" or not source.is_relative_to(shared_root / "raw"):
+                raise ValueError("REPORT_CACHED_BODY_PATH")
+        if not stored_version:
+            raw = original_bytes(source, expected_hash=receipt["sha256"])
+            data = check_announcement_body(raw, params["art_code"])["data"]
+            if announcement_body_version(data.get("notice_title"), data.get("notice_date")) != version:
+                continue
+        return source, receipt["sha256"], receipt["received_at"]
+    return None
+
+
+def check_announcement_body(raw, article_id, *, report=False):
+    value = json.loads(raw)
+    data = value.get("data") or {}
+    if value.get("success") != 1:
+        raise ValueError("REPORT_PUBLIC_SOURCE_REJECTED")
+    if data.get("art_code") and data["art_code"] != article_id:
+        raise ValueError("REPORT_FUND_IDENTITY_MISMATCH")
+    body = data.get("notice_content")
+    if not isinstance(body, str) or len(body.strip()) < (1500 if report else 1):
+        raise ValueError("REPORT_BODY_EMPTY_OR_TRUNCATED")
+    return value
+
+
 class ReportClient:
     """单轮有界请求，正文按版本复用；目录每个任务重新核对，重试沿用同一检查标识。"""
 
@@ -67,7 +137,7 @@ class ReportClient:
     def close(self):
         self.client.close()
 
-    def get(self, url, params, *, catalog=False):
+    def get(self, url, params, *, catalog=False, version=None, fund_code=None):
         if url not in (CATALOG_URL, BODY_URL):
             raise ValueError("REPORT_HOST_NOT_ALLOWED")
         # 基金代码和公告标识必须显式提供，禁止空参数扩大为全市场。
@@ -77,14 +147,57 @@ class ReportClient:
             raise ValueError("REPORT_ARTICLE_ID_INVALID")
         path = STORE / "receipts" / (digest({"url": url, "params": params}) + ".json")
         old = read(path) if location_exists(path) else None
-        if old:
-            due = now() - datetime.fromisoformat(old["checked_at"]) >= timedelta(days=30)
-            reuse = old.get("check_id") == self.check_id if catalog else not due
-            if reuse and not old.get("invalid"):
+        if old and not old.get("invalid"):
+            reuse = old.get("check_id") == self.check_id if catalog else old.get("original_version") in (None, version)
+            if reuse:
                 raw = source_bytes(ROOT / old["file"])
                 if content_digest(raw) != old["sha256"]:
                     raise ValueError("REPORT_CACHED_BODY_CHANGED")
+                if not catalog and version is not None and not old.get("original_version"):
+                    old = {**old, "original_version": version}
+                    versioned_save(path, old)
                 return json.loads(raw), old
+        if not catalog:
+            from app.services.original_downloads import fetch_original
+
+            def validate(raw):
+                check_announcement_body(raw, params["art_code"], report=fund_code is not None)
+
+            raw, proof = fetch_original(
+                url, "json", 8_000_000, lambda: self._download(url, params, catalog=False),
+                params=params, version=version, validate=validate,
+                existing=lambda: existing_announcement(params, version, fund_code),
+            )
+            value = json.loads(raw)
+        else:
+            raw = self._download(url, params, catalog=True)
+            value = json.loads(raw)
+            sha, filename = blob(raw, "json")
+            proof = {"sha256": sha, "file": filename, "received_at": now().isoformat()}
+        sha = proof["sha256"]
+        receipt = {
+            "url": url,
+            "params": params,
+            "sha256": sha,
+            "file": proof["file"],
+            "received_at": old["received_at"] if old and sha == old["sha256"] else proof["received_at"],
+            "checked_at": now().isoformat(),
+            "check_id": self.check_id,
+            "source": "EASTMONEY_PUBLIC_ISSUER_REPORT_REPRINT",
+            "format": "PUBLIC_REPRINT_TEXT",
+            "historical_first_seen_verified": False,
+            "previous_sha256": old["sha256"] if old and sha != old["sha256"] else (old or {}).get("previous_sha256"),
+            "revised_after_receipt": bool(
+                (old or {}).get("revised_after_receipt") or (old and sha != old["sha256"] and not old.get("invalid"))
+            ),
+            "invalid": catalog and not bool(value.get("Data")),
+        }
+        if not catalog:
+            receipt["original_version"] = version
+        versioned_save(path, receipt)
+        return value, receipt
+
+    def _download(self, url, params, *, catalog):
         # 连续网络失败后停止本轮外呼，后续仍可复用成功缓存；避免来源故障时逐项轰击。
         if not catalog and self.failed_requests >= 4:
             raise ValueError("REPORT_SOURCE_TEMPORARILY_UNAVAILABLE")
@@ -101,47 +214,26 @@ class ReportClient:
                     raise ValueError("REPORT_PUBLIC_SOURCE_REJECTED")
                 if not catalog:
                     self.failed_requests = 0
-                break
+                return raw
             except (httpx.HTTPError, json.JSONDecodeError):
                 if attempt:
                     if not catalog:
                         self.failed_requests += 1
                     raise
                 time.sleep(2)
-        sha, filename = blob(raw, "json")
-        receipt = {
-            "url": url,
-            "params": params,
-            "sha256": sha,
-            "file": filename,
-            "received_at": old["received_at"] if old and sha == old["sha256"] else now().isoformat(),
-            "checked_at": now().isoformat(),
-            "check_id": self.check_id,
-            "source": "EASTMONEY_PUBLIC_ISSUER_REPORT_REPRINT",
-            "format": "PUBLIC_REPRINT_TEXT",
-            "historical_first_seen_verified": False,
-            # 同一公告正文变化时保留旧摘要，新版本最早只能从实际发现时起使用。
-            "previous_sha256": old["sha256"] if old and sha != old["sha256"] else (old or {}).get("previous_sha256"),
-            "revised_after_receipt": bool(
-                (old or {}).get("revised_after_receipt") or (old and sha != old["sha256"] and not old.get("invalid"))
-            ),
-            "invalid": not bool(value.get("Data"))
-            if catalog
-            else not bool((value.get("data") or {}).get("notice_content")),
-        }
-        versioned_save(path, receipt)
-        return value, receipt
 
     def invalidate_body(self, article_id):
         """失败正文仍保留原文和版本；下一轮允许重新询问该项，不冻结一次空值或截断。"""
-        params = {"client_source": "web_fund", "show_all": 1, "art_code": article_id}
-        path = STORE / "receipts" / (digest({"url": BODY_URL, "params": params}) + ".json")
+        params = announcement_params(article_id)
+        path = peer_body_receipt(params)
         if location_exists(path):
             value = read(path)
             versioned_save(path, {**value, "invalid": True})
 
-    def issuer_pdf(self, code, article_id, *, url=None):
+    def issuer_pdf(self, code, article_id, *, url=None, version=None):
         """仅取已核对的管理人原文，成功后按哈希复用；不会打开转载站的访问校验。"""
+        from app.services.original_downloads import fetch_original
+
         if url is None:
             url = ISSUER_PDFS[(code, article_id)]
         elif code != "006038" or not re.fullmatch(
@@ -150,29 +242,35 @@ class ReportClient:
             raise ValueError("REPORT_HOST_NOT_ALLOWED")
         path = STORE / "receipts" / (digest({"issuer_pdf": url}) + ".json")
         old = read(path) if location_exists(path) else None
-        if old and now() - datetime.fromisoformat(old["checked_at"]) < timedelta(days=30):
+        if old and old.get("original_version") in (None, version):
             raw = source_bytes(ROOT / old["file"])
             if content_digest(raw) != old["sha256"]:
                 raise ValueError("REPORT_CACHED_BODY_CHANGED")
+            if version is not None and old.get("original_version") is None:
+                old = {**old, "original_version": version}
+                versioned_save(path, old)
             return raw, old
-        if self.count >= 600:
-            raise ValueError("REPORT_REQUEST_BUDGET")
-        self.count += 1
-        raw = bounded_get(self.client, url, 20_000_000)
-        if not raw.startswith(b"%PDF-"):
-            raise ValueError("REPORT_RESPONSE_NOT_PDF")
-        sha, filename = blob(raw, "pdf")
+
+        def download():
+            if self.count >= 600:
+                raise ValueError("REPORT_REQUEST_BUDGET")
+            self.count += 1
+            return bounded_get(self.client, url, 20_000_000)
+
+        raw, saved = fetch_original(url, "pdf", 20_000_000, download, version=version)
+        revised = bool(old and saved["sha256"] != old["sha256"])
         receipt = {
             "url": url,
-            "sha256": sha,
-            "file": filename,
-            "received_at": old["received_at"] if old and sha == old["sha256"] else now().isoformat(),
+            "sha256": saved["sha256"],
+            "file": saved["file"],
+            "received_at": old["received_at"] if old and not revised else saved["received_at"],
             "checked_at": now().isoformat(),
             "source": "ISSUER_PUBLIC_REPORT",
             "format": "ISSUER_PDF",
             "historical_first_seen_verified": False,
-            "previous_sha256": old["sha256"] if old and sha != old["sha256"] else (old or {}).get("previous_sha256"),
-            "revised_after_receipt": bool((old or {}).get("revised_after_receipt") or (old and sha != old["sha256"])),
+            "previous_sha256": old["sha256"] if revised else (old or {}).get("previous_sha256"),
+            "revised_after_receipt": revised or bool((old or {}).get("revised_after_receipt")),
+            "original_version": version,
         }
         versioned_save(path, receipt)
         return raw, receipt
@@ -250,11 +348,10 @@ def acquire_one(client: ReportClient, code: str, entry: dict):
             parsed.get("source", {}).get(k) == entry.get(k)
             for k in ("TITLE", "report_end", "report_type", "published_date")
         )
-        if (
-            unchanged
-            and parsed.get("parser_version") == PARSER
-            and now() - datetime.fromisoformat(receipt["checked_at"]) < timedelta(days=30)
-        ):
+        alternate_due = receipt.get("catalog_receipt") and (
+            now() - datetime.fromisoformat(receipt["checked_at"]) >= timedelta(days=30)
+        )
+        if unchanged and parsed.get("parser_version") == PARSER and not alternate_due:
             if content_digest(source_bytes(ROOT / receipt["file"])) != receipt["sha256"]:
                 raise ValueError("REPORT_CACHED_BODY_CHANGED")
             return parsed, path, False
@@ -289,10 +386,7 @@ def _acquire_one(client: ReportClient, code: str, entry: dict, *, fallback=False
         else:
             raw, receipt = client.issuer_pdf(code, entry["ID"])
             official_entry = {"title": entry["TITLE"], "published_date": entry["published_date"]}
-        pdf = PdfReader(raw)
-        if len(pdf.pages) > 180:
-            raise ValueError("REPORT_PAGE_LIMIT")
-        pages = [page.extract_text() for page in pdf.pages]
+        pages = pdf_pages(raw, reader=PdfReader, maximum=180, page_error="REPORT_PAGE_LIMIT")
         value = {
             "data": {
                 "art_code": entry["ID"],
@@ -304,7 +398,12 @@ def _acquire_one(client: ReportClient, code: str, entry: dict, *, fallback=False
             }
         }
     else:
-        value, receipt = client.get(BODY_URL, {"client_source": "web_fund", "show_all": 1, "art_code": entry["ID"]})
+        params = announcement_params(entry["ID"])
+        version = announcement_body_version(entry.get("TITLE"), entry.get("published_date"))
+        if version is None:
+            value, receipt = client.get(BODY_URL, params)
+        else:
+            value, receipt = client.get(BODY_URL, params, version=version, fund_code=code)
     data = value.get("data") or {}
     text = data.get("notice_content")
     if data.get("art_code") != entry["ID"] or code not in {s.get("stock") for s in data.get("security", [])}:

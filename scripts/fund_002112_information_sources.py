@@ -259,6 +259,10 @@ def strategy_facts(sources):
 
 def public_facts(sources):
     """有限公开补查：保存原网页、显示日期和短原文锚点，不回填更早的文件落款日。"""
+    from app.integrations.dbfund_reports import bounded_get
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     records, rejected = [], []
     save_once(
         OUT / "public-source-plan.json",
@@ -278,20 +282,24 @@ def public_facts(sources):
                 if request.exists():
                     rejected.append({"id": spec["key"], "reason": "INCOMPLETE_REQUEST_NO_AUTORETRY"})
                     continue
-                save_once(request, {"url": spec["url"], "at": datetime.now().astimezone().isoformat()})
+                def download(request=request, url=spec["url"]):
+                    save_once(request, {"url": url, "at": datetime.now().astimezone().isoformat()})
+                    return bounded_get(client, url, 4_000_000, headers={"User-Agent": "Mozilla/5.0"})
+
+                def verify(raw, item=spec):
+                    soup = BeautifulSoup(raw, "html.parser", from_encoding="utf-8")
+                    text = re.sub(r"\s+", "", soup.get_text())
+                    if (re.sub(r"\s+", "", item["title"]) not in text or item["anchor"] not in text
+                            or item["published"] not in raw.decode("utf-8")):
+                        raise ValueError("DISPLAY_DATE_OR_TEXT_ANCHOR_MISMATCH")
+
                 try:
-                    response = client.get(spec["url"], headers={"User-Agent": "Mozilla/5.0"})
-                    response.raise_for_status()
-                    if len(response.content) > 4_000_000:
-                        raise ValueError("SOURCE_PAGE_TOO_LARGE")
-                    raw = OUT / "public" / (spec["key"] + ".html")
-                    with raw.open("xb") as stream:
-                        stream.write(response.content)
+                    _, proof = fetch_original(spec["url"], "html", 4_000_000, download, validate=verify)
                     receipt = {
                         "passed": True,
-                        "path": str(raw),
-                        "sha256": file_hash(raw),
-                        "received_at": datetime.now().astimezone().isoformat(),
+                        "path": str(shared_root / proof["file"]),
+                        "sha256": proof["sha256"],
+                        "received_at": proof["received_at"],
                     }
                 except Exception as exc:
                     receipt = {"passed": False, "reason": type(exc).__name__}

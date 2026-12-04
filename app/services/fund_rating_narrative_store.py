@@ -53,6 +53,10 @@ def load(result, snapshot, *, root):
 
 def prepare(result, snapshot, *, root, force=False):
     """只编译已发布/待同事务发布结果的解释，不修改数据库对象或评分快照。"""
+    from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+    if (snapshot.get("method") or {}).get("revision") == CHIP_REVISION:
+        return {"fund_code": result.fund_code, "state": "EMBEDDED"}
     if not force and load(result, snapshot, root=root) is not None:
         return {"fund_code": result.fund_code, "state": "REUSED"}
     matches = [m for m in snapshot.get("members", []) if m.get("fund_code") == result.fund_code]
@@ -96,6 +100,10 @@ def enrich(item, result, snapshot, *, root):
     """已通过现有时效/撤回/事项门禁之后才允许叠加评价。"""
     if item.get("status") not in {"RATED", "SCORED", "PARTIAL"}:
         return {**item, "dimensions": [{**d, "assessment": None} for d in item.get("dimensions", [])]}
+    from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
+
+    if (snapshot.get("method") or {}).get("revision") == CHIP_REVISION:
+        return item
     if not getattr(result, "batch_id", None):
         return item
     facts = load(result, snapshot, root=root)

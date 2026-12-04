@@ -62,6 +62,9 @@ def inventory():
 
 def fetch(url):
     """只抓取公开HTTPS网页，原始响应与失败留档；不更改原缓存。"""
+    from app.services.fund_exposure_common import ROOT as shared_root
+    from app.services.original_downloads import fetch_original
+
     host = urlparse(url).hostname or ""
     if not url.startswith("https://") or not (host.endswith(".gov.cn") or host.endswith(".nhsa.gov.cn")):
         raise ValueError("SOURCE_REQUIRES_SEPARATE_ADAPTER")
@@ -72,28 +75,39 @@ def fetch(url):
         raw = (ROOT / receipt["file"]).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == receipt["sha256"]
         return raw, receipt
-    with LOCK:
-        count = sum(1 for _ in (ROOT / "public-requests").glob("*.json"))
-        if count >= core.plan()["public_requests_max"]:
-            raise ValueError("PUBLIC_REQUEST_BUDGET_REACHED")
-        request_path = ROOT / "public-requests" / (key + ".json")
-        if request_path.exists():
-            request_path = ROOT / "public-requests" / (key + "-retry2.json")
+    def download():
+        with LOCK:
+            count = sum(1 for _ in (ROOT / "public-requests").glob("*.json"))
+            if count >= core.plan()["public_requests_max"]:
+                raise ValueError("PUBLIC_REQUEST_BUDGET_REACHED")
+            request_path = ROOT / "public-requests" / (key + ".json")
             if request_path.exists():
-                raise ValueError("PUBLIC_TWO_ATTEMPTS_EXHAUSTED")
-        io.save(request_path, {"url": url, "at": io.now()})
-    with httpx.Client(timeout=25, trust_env=False, follow_redirects=False) as client:
-        response = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-    raw = response.content
-    digest = hashlib.sha256(raw).hexdigest()
-    dest = ROOT / "public-raw" / (digest + ".html")
-    with LOCK:
-        if not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open("xb") as f:
-                f.write(raw)
-    receipt = {"at": io.now(), "url": url, "status": response.status_code,
-               "sha256": digest, "file": str(dest.relative_to(ROOT))}
+                request_path = ROOT / "public-requests" / (key + "-retry2.json")
+                if request_path.exists():
+                    raise ValueError("PUBLIC_TWO_ATTEMPTS_EXHAUSTED")
+            io.save(request_path, {"url": url, "at": io.now()})
+        with httpx.Client(timeout=25, trust_env=False, follow_redirects=False) as client:
+            response = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            response.raise_for_status()
+        return response.content
+
+    try:
+        raw, proof = fetch_original(url, "html", 8_000_000, download)
+        receipt = {"at": proof["received_at"], "url": url, "status": 200,
+                   "sha256": proof["sha256"], "file": str(shared_root / proof["file"])}
+    except httpx.HTTPStatusError as error:
+        raw = error.response.content
+        if len(raw) > 8_000_000:
+            raise ValueError("PUBLIC_RESPONSE_SIZE_LIMIT") from None
+        digest = hashlib.sha256(raw).hexdigest()
+        dest = ROOT / "public-raw" / (digest + ".html")
+        with LOCK:
+            if not dest.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("xb") as stream:
+                    stream.write(raw)
+        receipt = {"at": io.now(), "url": url, "status": error.response.status_code,
+                   "sha256": digest, "file": str(dest.relative_to(ROOT))}
     io.save(receipt_path, receipt)
     return raw, receipt
 

@@ -47,7 +47,7 @@ def prepare_daily_review(directory, request_packet):
         "reviews_file": str(reviews),
         "evaluation": evaluated,
         "next_action": (
-            "实际阅读prepared_input及其原文，独立撰写四周期reviews_file；"
+            "通过项目的fund_exposure_common.read读取prepared_input和所指向的资料，核对原文后撰写四周期reviews_file；"
             "继续原每日入口自动核验、发布、读回及生成建议。"
         ),
     }

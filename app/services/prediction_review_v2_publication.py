@@ -12,10 +12,15 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from app.db.session import get_engine
+from app.services.daily_shared_inputs import FORMAT as SHARED_INPUT_FORMAT
+from app.services.daily_shared_inputs import shared_reads
 from app.services.direction_1d_protocol import ZONE, canonical, digest
+from app.services.fund_exposure_common import read
 from app.services.material_file_access import physical_path
+from app.services.material_packet_storage import FORMAT as TEXT_REFERENCE_FORMAT
 from app.services.prediction_review_v2 import policy_v2
 from app.services.prediction_trial_v2 import current_holdings, storage_check
+from app.services.shared_material_packages import FORMAT as SHARED_MATERIAL_FORMAT
 
 PROJECT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = PROJECT / ".local-runs"
@@ -46,6 +51,11 @@ def _load(path, cache):
             if digest(value["payload"]) != value["hash"]:
                 raise ValueError("V2_PUBLICATION_ENVELOPE_HASH_MISMATCH")
             value = value["payload"]
+            # 正式发布按还原后的资料核对内容摘要，同时保留磁盘上引用文件的字节摘要。
+            if isinstance(value, dict) and value.get("storage_format") in (
+                SHARED_INPUT_FORMAT, SHARED_MATERIAL_FORMAT, TEXT_REFERENCE_FORMAT,
+            ):
+                value = read(path)
         cache[key] = (value, hashlib.sha256(raw).hexdigest())
     return cache[key][0]
 
@@ -98,8 +108,8 @@ def _public_period(row, assessment, original, source, reviewed_at):
     if not primary or not counter or not conditions:
         raise ValueError("V2_PUBLICATION_REASON_OR_CONDITIONS_MISSING")
     source_cutoff = (
-        assessment.get("source_cutoff")
-        or assessment.get("information_cutoff")
+        assessment.get("information_cutoff")
+        or assessment.get("source_cutoff")
         or source.get("source_cutoff")
         or source.get("as_of")
         or source.get("created_at")
@@ -310,7 +320,6 @@ def adopt_release(ledger_path: Path, *, adopt=False):
 def _check_live_reference_nav(connection, cases):
     from app.repositories import direction_1d as repo
     from app.services.fund_prediction_nav_identity import available_prediction_nav
-
     from app.services.prediction_window_v2 import publication_deadline
 
     timed = [case["workflow_identity"] for case in cases if case.get("workflow_identity", {}).get("deadline_at")]
@@ -351,6 +360,8 @@ def _publish(prepared, *, adopt=False, expected_current=None):
     ):
         raise ValueError("V2_PUBLICATION_HOLDINGS_CHANGED_BEFORE_ADOPTION")
     with get_engine().begin() as connection:
+        from app.services.prediction_release_evidence import ReleaseEvidence
+
         connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('prediction_review_v2_release'))"))
         for code, expected in (expected_current or {}).items():
             active = _active(connection, code)
@@ -358,29 +369,41 @@ def _publish(prepared, *, adopt=False, expected_current=None):
                 raise ValueError("V2_PUBLICATION_PRIOR_RELEASE_CHANGED")
         _check_live_reference_nav(connection, prepared["archive"]["cases"])
         release_id = uuid4()
-        connection.execute(
-            text("""INSERT INTO prediction_review_v2_release
-          (release_id,version,policy_hash,content_hash,archive,views)
-          VALUES(:id,:version,:policy,:hash,CAST(:archive AS jsonb),CAST(:views AS jsonb))
-          ON CONFLICT(content_hash) DO NOTHING"""),
-            {
-                "id": release_id,
-                "version": VERSION,
-                "policy": prepared["policyHash"],
-                "hash": prepared["contentHash"],
-                "archive": canonical(prepared["archive"]),
-                "views": canonical(prepared["views"]),
-            },
-        )
+        evidence = ReleaseEvidence(connection)
         stored = (
             connection.execute(
                 text("SELECT * FROM prediction_review_v2_release WHERE content_hash=:hash"),
                 {"hash": prepared["contentHash"]},
-            )
-            .mappings()
-            .one()
+            ).mappings().first()
         )
-        if digest(stored["archive"]) != prepared["contentHash"] or stored["views"] != prepared["views"]:
+        if stored is None:
+            archive = prepared["archive"]
+            if connection.scalar(text("SELECT to_regclass('prediction_release_evidence')")) is not None:
+                archive = evidence.write_archive(archive)
+            archive_json, views_json = canonical(archive), canonical(prepared["views"])
+            # 大资料拆分和写证据可能跨过截止时间。正式行入库前再用数据库时钟校验。
+            _check_live_reference_nav(connection, prepared["archive"]["cases"])
+            stored = connection.execute(
+                text("""INSERT INTO prediction_review_v2_release
+              (release_id,version,policy_hash,content_hash,archive,views)
+              VALUES(:id,:version,:policy,:hash,CAST(:archive AS jsonb),CAST(:views AS jsonb))
+              ON CONFLICT(content_hash) DO NOTHING RETURNING *"""),
+                {
+                    "id": release_id,
+                    "version": VERSION,
+                    "policy": prepared["policyHash"],
+                    "hash": prepared["contentHash"],
+                    "archive": archive_json,
+                    "views": views_json,
+                },
+            ).mappings().first()
+            if stored is None:
+                stored = connection.execute(
+                    text("SELECT * FROM prediction_review_v2_release WHERE content_hash=:hash"),
+                    {"hash": prepared["contentHash"]},
+                ).mappings().one()
+        restored = evidence.read_archive(stored["archive"])
+        if digest(restored) != prepared["contentHash"] or stored["views"] != prepared["views"]:
             raise ValueError("V2_PUBLICATION_DATABASE_READBACK_MISMATCH")
     # 先提交并读回正式结果，再完成同一期的新请求；重复采用也可补完先前中断的进度。
     from app.services.prediction_review_v2_requests import complete_from_release
@@ -502,7 +525,8 @@ def current_forecast(fund_code, *, clock=None):
         review = public_view(row["views"][fund_code], row["adopted_at"], clock=clock)
         first = review["periods"][0]
         response["review"] = review
-        response["window"].update(baseNavDate=first["baseNavDate"], targetNavDate=first["startDate"])
+        response["window"].update(baseNavDate=first["baseNavDate"], targetNavDate=first["startDate"],
+                                  calendarVersion=planning["calendar_version"])
         return response
 
     from app.services.prediction_window_v2 import public_dates
@@ -557,6 +581,7 @@ def review_history(fund_code, *, before=None, before_id=None, limit=30):
     }
 
 
+@shared_reads()
 def prepare_trial_release(directory: Path, *, holdings=None, clock=None):
     """任意当前持仓的严格第二版审阅结果，重新验收后封包；不重新生成观点。"""
     from app.services.fund_prediction_snapshot_compat import materials_input_identity
@@ -619,6 +644,7 @@ def prepare_trial_release(directory: Path, *, holdings=None, clock=None):
             or record["fund_code"] != code
             or record["horizon"] != h
             or record["period"] != packet["periods"][h]
+            or record.get("information_cutoff") != data.get("information_cutoff")
         ):
             raise ValueError("V2_PUBLICATION_STRICT_RESULT_IDENTITY_INVALID")
         checked = validate_review_v2(packet, data, review, at=evaluated)
@@ -760,10 +786,12 @@ def daily_records(owner, codes, target):
     if not codes:
         return []
     owner_hash = digest(owner)
+    from app.services.prediction_release_evidence import ReleaseEvidence
     from app.services.prediction_window_v2 import publication_deadline
 
     result = []
     with get_engine().connect() as connection:
+        evidence = ReleaseEvidence(connection)
         if connection.scalar(text("SELECT to_regclass('prediction_review_v2_release')")) is None:
             return []
         db_clock = connection.scalar(text("SELECT clock_timestamp()"))
@@ -783,7 +811,8 @@ def daily_records(owner, codes, target):
                 continue
             from app.services.fund_prediction_nav_identity import nav_identity
 
-            frozen = stored["archive"].get("source_packets", {}).get(code, {}).get("canonical_json")
+            packet = stored["archive"].get("source_packets", {}).get(code, {})
+            frozen = evidence.read_packet(packet).get("canonical_json")
             frozen_nav = json.loads(frozen).get("data", {}).get("nav", []) if frozen else None
             for item in stored["archive"]["cases"]:
                 row, identity = item["case"], item.get("workflow_identity", {})

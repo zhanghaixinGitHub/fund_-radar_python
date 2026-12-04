@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from app.commands import fund_prediction_v2_sources as command
+from app.services import daily_shared_inputs as shared
 from app.services import prediction_trial_v2 as trial
 from app.services.direction_1d_protocol import digest
 from app.services.fund_comprehensive_materials import checked_documents
@@ -109,7 +111,7 @@ def test_freeze_selection_can_directly_prepare_without_v1_review(tmp_path, isola
     assert result["directions_generated"] == 0
     guidance = read(Path(result["review_guidance_path"]))
     assert result["review_guidance_hash"] == digest(guidance)
-    assert guidance["changes_strict_validation"] is False
+    assert guidance["changes_strict_validation"] is True
     assert result["source_ready_count"] == 1
     assert selection[0]["source_kind"] == "FROZEN"
     source = read(Path(selection[0]["source_path"]))
@@ -123,6 +125,70 @@ def test_freeze_selection_can_directly_prepare_without_v1_review(tmp_path, isola
     assert packet["periods"]["M6_V1"]["end_date_basis"] == "CALENDAR_MONTH"
     assert packet["periods"]["M6_V1"]["nominal_end_date"] == "2027-05-12"
     assert "decision" not in source
+
+
+def test_new_daily_periods_share_one_input_and_keep_old_content(tmp_path, isolated, monkeypatch):
+    inventory, data, _ = isolated
+    local = tmp_path / ".local-runs"
+    store = local / "shared-inputs"
+    monkeypatch.setattr(shared, "PROJECT", tmp_path)
+    monkeypatch.setattr(shared, "STORE_ROOT", store)
+    data["documents"] = [{"id": "unchanged", "body": "不变的旧原文" * 1800},
+                         {"id": "report", "body": "第一版报告" * 1800}]
+
+    def freeze(day, label):
+        directory = local / f"daily-prediction-{day}" / label
+        result = command.freeze_sources(directory, holdings_provider=lambda: inventory, clock=AT)
+        files = [directory / "funds" / "002112" / period / "input.json" for period in trial.HORIZONS]
+        return files, result
+
+    def versions():
+        return {file.name: (file.stat().st_size, file.stat().st_mtime_ns) for file in store.rglob("*.json")}
+
+    legacy, _ = freeze("20261126", "legacy")
+    assert read(legacy[0], resolve_shared=False)["format"] == "CODEX_FUND_INPUT_V1"
+    assert not store.exists()
+
+    first, prepared = freeze("20261127", "first")
+    raw = [read(file, resolve_shared=False) for file in first]
+    assert all(item["storage_format"] == shared.FORMAT for item in raw)
+    identity = raw[0]["manifest"]
+    assert {item["manifest"] for item in raw} == {identity}
+    assert all(file.stat().st_size < 2000 for file in first)
+    original = read(first[0])
+    existing = versions()
+
+    again, _ = freeze("20261128", "same-materials")
+    assert read(again[0]) == original and versions() == existing
+
+    data["documents"][1]["body"] = "第二版报告" * 1800
+    changed, _ = freeze("20261129", "changed-report")
+    assert read(changed[0], resolve_shared=False)["manifest"] != identity
+    assert read(changed[0])["input"]["documents"] == data["documents"]
+    assert read(first[0]) == original
+    updated = versions()
+    assert {key: updated[key] for key in existing} == existing
+    assert len(updated) - len(existing) == 3  # 新原文、新记录和新资料目录各一项。
+
+    result = trial.prepare_trial(tmp_path / "trial-shared", prepared["selection_path"], holdings=inventory, clock=AT)
+    _, actual = trial.checked_input(tmp_path / "trial-shared", result["selection"][0])
+    assert actual == original["input"]
+
+    shared.object_path(identity).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="DAILY_SHARED_INPUT_OBJECT_CHANGED"):
+        read(first[0])
+
+
+def test_same_shared_object_published_once_by_concurrent_writers(tmp_path, monkeypatch):
+    root = tmp_path / "objects"
+    monkeypatch.setattr(shared, "STORE_ROOT", root)
+    data = {"documents": [{"body": "共享原文" * 2000}]}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        identities = set(pool.map(shared.store_data, (data,) * 8))
+    assert len(identities) == 1
+    assert shared.load_data(identities.pop()) == data
+    assert len(list(root.rglob("*.json"))) == 3
+    assert not list(root.rglob("*.tmp"))
 
 
 def test_baseline_gap_is_not_promoted_to_source_ready(tmp_path, isolated):
@@ -140,14 +206,16 @@ def test_baseline_gap_is_not_promoted_to_source_ready(tmp_path, isolated):
     assert packet["periods"]["M6_V1"]["end_date_basis"] == "CALENDAR_MONTH"
 
 
-def test_midnight_freeze_keeps_actual_fund_dates_without_using_older_nav(tmp_path, isolated, monkeypatch):
+@pytest.mark.parametrize("daily", [False, True])
+def test_midnight_freeze_keeps_actual_fund_dates_without_using_older_nav(tmp_path, isolated, monkeypatch, daily):
     from datetime import date, timedelta
 
     from app.services import prediction_window_v2
     from app.services.prediction_contract import ValuationCalendar, target_dates
+    from app.services.prediction_daily_guidance import review_guidance
 
-    inventory, data, _ = isolated
-    at = datetime.fromisoformat("2026-11-12T00:30:00+08:00")
+    inventory, data, handoff = isolated
+    at = datetime.fromisoformat("2026-11-12T01:15:00+08:00")
     start, end = date(2026, 11, 9), date(2026, 12, 31)
     domestic = tuple(day for n in range((end - start).days + 1)
                      if (day := start + timedelta(days=n)).weekday() < 5)
@@ -162,12 +230,29 @@ def test_midnight_freeze_keeps_actual_fund_dates_without_using_older_nav(tmp_pat
     monkeypatch.setattr(command, "prepare", lambda at, code, path, *, planning, **kwargs:
                         {**deepcopy(data), "window": planning, "as_of": at.isoformat()})
 
-    result = command.freeze_sources(tmp_path / "sources", holdings_provider=lambda: inventory, clock=at)
+    requests = None
+    if daily:
+        path = tmp_path / "request.json"
+        versioned_save(path, {
+            "format": "FUND_PREDICTION_V2_DAILY_ANALYSIS_REQUEST",
+            "fund_code": "002112",
+            "owner_hash": inventory["owner_hash"],
+            "policy_hash": digest(command.policy_v2()),
+            "window": prediction_window_v2.window(at),
+            "materials_hash": handoff["materials_hash"],
+            "materials_input_hash": command.materials_input_identity(read(Path(handoff["materials_path"]))),
+            "review_guidance": review_guidance(),
+        })
+        requests = [path]
+    result = command.freeze_sources(
+        tmp_path / "sources", analysis_requests=requests, holdings_provider=lambda: inventory, clock=at,
+    )
     trial.prepare_trial(tmp_path / "trial", Path(result["selection_path"]), holdings=inventory, clock=at)
     packet = read(tmp_path / "trial/inputs/002112.json")
     frozen = read(Path(packet["source_path"]))["input"]
     assert packet["source_ready"] is True
     assert "reference_nav_date" not in frozen
+    assert frozen.get("information_cutoff") == ("2026-11-12T00:30:00+08:00" if daily else None)
     assert frozen["planning_window"]["target_nav_date"] == "2026-11-13"
     assert {p["base_date"] for p in packet["periods"].values()} == {"2026-11-12"}
     assert {p["start_date"] for p in packet["periods"].values()} == {"2026-11-16"}
@@ -177,7 +262,7 @@ def test_midnight_freeze_keeps_actual_fund_dates_without_using_older_nav(tmp_pat
 
     for hour in (10, 15, 22):
         assert prediction_window_v2.window(at.replace(hour=hour)) == result["window"]
-    assert prediction_window_v2.window(at - timedelta(minutes=31))["target_nav_date"] == "2026-11-12"
+    assert prediction_window_v2.window(at - timedelta(hours=2))["target_nav_date"] == "2026-11-12"
     saturday = at.replace(day=14)
     assert prediction_window_v2.window(saturday)["target_nav_date"] == "2026-11-16"
     assert prediction_window_v2.window(saturday)["base_nav_date"] == "2026-11-13"

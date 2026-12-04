@@ -13,7 +13,9 @@ def appointment_verified(pages, person, begin):
     只接受姓名开头的人员行、任职年份后紧接离任/从业栏，以及下一正文行
     的月日。不能在任意履历段落中拼日期，也不能跨人员或跨页寻找月日。
     """
-    pattern = rf"{begin.year}(?:年|-0?){begin.month}(?:月|-0?){begin.day}日?"
+    month = rf"0?{begin.month}" if begin.month < 10 else str(begin.month)
+    day = rf"0?{begin.day}" if begin.day < 10 else str(begin.day)
+    pattern = rf"{begin.year}(?:年|-){month}(?:月|-){day}(?!\d)日?"
     for page in pages:
         if re.search(re.escape(person) + r".{0,220}" + pattern, normalized_text(page)):
             return True

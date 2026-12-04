@@ -201,42 +201,63 @@ def test_pdf_text_extractor_marks_blank_page_for_review():
     assert pages == [""] and status == "PARTIAL_TEXT_CHECK_IMAGES"
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_report_same_url_refresh_preserves_old_source_version(tmp_path, monkeypatch, changed):
+@pytest.mark.parametrize("catalog_state", ["legacy", "unchanged", "revised"])
+def test_report_same_url_download_requires_catalog_change(tmp_path, monkeypatch, catalog_state):
     from types import SimpleNamespace
 
     from app.integrations import dbfund_reports as reports
+    from app.services import fund_exposure_common as exposure
     from app.services.direction_1d_protocol import digest
 
     monkeypatch.setattr(reports, "ROOT", tmp_path)
+    monkeypatch.setattr(exposure, "ROOT", tmp_path)
     at = datetime(2026, 9, 24, 23, tzinfo=ZONE)
     monkeypatch.setattr(reports, "now", lambda: at)
+    monkeypatch.setattr(exposure, "now", lambda: at)
     monkeypatch.setattr(reports, "initialize", lambda: {})
     entry = {"url": "https://www.dbfund.com.cn/upload/pdf/report.pdf", "title": "示例"}
     monkeypatch.setattr(reports, "catalog", lambda _: [entry])
     old = b"%PDF-old"
-    fresh = b"%PDF-new" if changed else old
+    fresh = b"%PDF-new"
     (tmp_path / "old.pdf").write_bytes(old)
     old_sha = hashlib.sha256(old).hexdigest()
     old_received = (at - timedelta(days=8)).isoformat()
     receipt_path = tmp_path / "report-receipts" / (digest(entry["url"]) + ".json")
-    save(receipt_path, {"url": entry["url"], "file": "old.pdf", "sha256": old_sha, "received_at": old_received})
+    previous = {"url": entry["url"], "file": "old.pdf", "sha256": old_sha, "received_at": old_received}
+    revised = catalog_state == "revised"
+    if catalog_state != "legacy":
+        previous["catalog_hash"] = digest({**entry, "title": "初版"}) if revised else digest(entry)
+    save(receipt_path, previous)
     old_parsed = {
         "report_end": "2026-06-30",
         "report_type": "HALF",
         "holding_count": 0,
+        "source": entry,
         "raw": {"sha256": old_sha, "url": entry["url"]},
         "parsed_at": old_received,
     }
     save(tmp_path / "reports" / (old_sha + "-" + reports.PARSER_VERSION + ".json"), old_parsed)
-    monkeypatch.setattr(reports, "bounded_get", lambda *_: fresh)
-    monkeypatch.setattr(reports, "blob", lambda raw, _: (hashlib.sha256(raw).hexdigest(), "new.pdf"))
+    requests = []
+
+    def download(client, url, limit):
+        requests.append(url)
+        return fresh
+
+    monkeypatch.setattr(reports, "bounded_get", download)
     monkeypatch.setattr(reports, "PdfReader", lambda _: SimpleNamespace(pages=[]))
     monkeypatch.setattr(
         reports, "parse_text", lambda *_: {"report_end": "2026-06-30", "report_type": "HALF", "holding_count": 0}
     )
     result = reports.acquire()
     assert not result["errors"] and result["reports"] == 1
-    assert read(receipt_path)["received_at"] == (at.isoformat() if changed else old_received)
+    current = read(receipt_path)
+    assert current["received_at"] == (at.isoformat() if revised else old_received)
+    assert current["catalog_hash"] == digest(entry)
+    assert requests == ([entry["url"]] if revised else [])
+    assert (tmp_path / current["file"]).read_bytes() == (fresh if revised else old)
+    assert (tmp_path / "old.pdf").read_bytes() == old
     archived = list((tmp_path / "report-receipt-versions").glob("*.json"))
-    assert len(archived) == 1 and read(archived[0])["sha256"] == old_sha
+    if revised:
+        assert len(archived) == 1 and read(archived[0]) == previous
+    else:
+        assert not archived

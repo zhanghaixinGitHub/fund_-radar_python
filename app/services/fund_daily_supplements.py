@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
@@ -10,10 +10,12 @@ from time import monotonic
 
 import httpx
 
-from app.services.direction_1d_protocol import calendar, digest
+from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_daily_budget import assert_daily_budget
+from app.services.fund_daily_checklist_dates import MARKET_AT_CUTOFF, REVIEW_BASE, REVIEW_TIMINGS, public_by_cutoff
 from app.services.fund_daily_prediction import FUND_INPUT_ERRORS, record_fund_failure, supplement_run_id
 from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS, save_fund_checklist, save_pending
+from app.services.fund_daily_supplement_history import save_listing
 from app.services.fund_exposure_common import PROJECT, ROOT, blob, now, read
 from app.services.fund_materials_store import versioned_save
 from app.services.material_content import source_bytes, source_exists
@@ -410,18 +412,19 @@ class DailySupplements:
         self.requests[key] = result
         return result
 
-    def official_shibor(self, day):
+    def official_shibor(self, day, *, compare_base=True):
         from app.services.fund_daily_source_routes import SHIBOR, shibor_publication_time, shibor_rows
 
         base = self.window["base_nav_date"]
         publication = shibor_publication_time(day)
-        next_source = f"从中国货币网历史报价核对 {base} 和 {day} 的隔夜、七天利率。"
+        required = {base, day} if compare_base else {day}
+        dates = " 和 ".join(sorted(required))
+        next_source = f"从中国货币网历史报价核对 {dates} 的隔夜、七天利率。"
         if now() < publication:
             result = pending("NOT_PUBLISHED", SHIBOR, "已核对官方公布时点，当前尚未到北京时间 11:00。",
                              {"publication_time": publication.isoformat()}, next_source)
             result["retry_at"] = publication.isoformat()
             return result
-        required = {base, day}
         payload, proof = self.request_json(SHIBOR, {"startDate": min(required), "endDate": max(required)})
         if payload is None:
             return pending("TEMPORARY_FAILURE", SHIBOR, "中国货币网未返回可读取的同业利率响应。", proof, next_source)
@@ -430,7 +433,7 @@ class DailySupplements:
         if set(points) != required:
             return pending("TEMPORARY_FAILURE", SHIBOR, f"官方响应缺少 {', '.join(sorted(required - set(points)))}。",
                            evidence, next_source)
-        return verified(SHIBOR, f"已取得 {base} 和 {day} 的官方隔夜与七天利率，已核对日期和期限。",
+        return verified(SHIBOR, f"已取得 {dates} 的官方隔夜与七天利率，已核对日期和期限。",
                         evidence, new=day == self.day)
 
     def same_time_bonds(self, day):
@@ -497,6 +500,9 @@ class DailySupplements:
 
         from bs4 import BeautifulSoup
 
+        from app.integrations.dbfund_reports import bounded_get
+        from app.services.original_downloads import fetch_original
+
         source = "中国人民银行公开市场业务交易公告"
         directory = "https://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/index.html"
         publication_path = re.compile(r"/zhengcehuobisi/125207/125213/125431/125475/(\d{8})\d{11}/index\.html")
@@ -524,6 +530,16 @@ class DailySupplements:
                     break
         legs, raw, directory_proof = [], {}, None
         refs = signed.get("references") or []
+
+        def extract_operations(content):
+            text = re.sub(r"\s+", "", BeautifulSoup(content, "html.parser").get_text(" ", strip=True))
+            if "中国人民银行公开市场业务操作室" not in text or "公开市场业务交易公告" not in text:
+                raise ValueError("PBC_OPERATIONS_TITLE")
+            operations = re.findall(r"开展了([\d,]+)亿元(隔夜|\d+天期)逆回购操作", text)
+            if not operations:
+                raise ValueError("PBC_OPERATIONS_VALUE_MISSING")
+            return operations
+
         try:
             with httpx.Client(timeout=httpx.Timeout(12, connect=5), trust_env=False) as client:
                 if not refs:
@@ -547,19 +563,13 @@ class DailySupplements:
                         raise ValueError("PBC_OPERATIONS_REFERENCE_IDENTITY")
                     if published.isoformat() not in relevant or published.isoformat() in raw:
                         raise ValueError("PBC_OPERATIONS_REFERENCE_DATE")
-                    response = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-                    response.raise_for_status()
-                    if len(response.content) > 1_000_000:
-                        raise ValueError("PBC_OPERATIONS_RESPONSE_SIZE")
-                    sha, saved = blob(response.content, "html")
-                    raw[published.isoformat()] = {"sha256": sha, "path": str(ROOT / saved), "url": url}
-                    text = re.sub(r"\s+", "", BeautifulSoup(response.content, "html.parser").get_text(" ", strip=True))
-                    if "中国人民银行公开市场业务操作室" not in text or "公开市场业务交易公告" not in text:
-                        raise ValueError("PBC_OPERATIONS_TITLE")
-                    operations = re.findall(r"开展了([\d,]+)亿元(隔夜|\d+天期)逆回购操作", text)
-                    if not operations:
-                        raise ValueError("PBC_OPERATIONS_VALUE_MISSING")
-                    for amount, term in operations:
+                    content, proof = fetch_original(
+                        url, "html", 1_000_000,
+                        lambda url=url: bounded_get(client, url, 1_000_000, headers={"User-Agent": "Mozilla/5.0"}),
+                        validate=extract_operations,
+                    )
+                    raw[published.isoformat()] = {"sha256": proof["sha256"], "path": str(ROOT / proof["file"]), "url": url}
+                    for amount, term in extract_operations(content):
                         if term == "隔夜":
                             maturity = next((d for d in sessions if d > published), None)
                         else:
@@ -598,6 +608,11 @@ class DailySupplements:
 
         symbol = target_symbol(self.profiles[code], task["target_fund"])
         raw_day = day.replace("-", "")
+        public_day = self.day
+        if task.get("information_cutoff"):
+            # 净值接口只有公告日期。同日公告缺精确发布时间时，由逐项来源核对其可得性。
+            cutoff_day = datetime.fromisoformat(task["information_cutoff"]).astimezone(ZONE).date()
+            public_day = (cutoff_day - timedelta(days=1)).isoformat()
         key = task.get("check_key")
         source = "已授权 Tushare 基金净值、份额及交易所日收盘"
         evidence, gaps = {}, []
@@ -634,7 +649,7 @@ class DailySupplements:
             def net_values(payload):
                 nav = source_values(payload, fields, symbol, "nav_date", "unit_nav", {raw_day})
                 posts = [r[1] for r in payload["data"]["items"]]
-                return nav if posts and all(stamp and raw_day <= stamp <= self.day.replace("-", "")
+                return nav if posts and all(stamp and raw_day <= stamp <= public_day.replace("-", "")
                                             for stamp in posts) else {}
 
             nav = observe("nav", "fund_nav", {"start_date": raw_day, "end_date": raw_day}, fields, net_values) or {}
@@ -757,7 +772,9 @@ class DailySupplements:
     def vietnam_culture_day(self, code, day, docs):
         from bs4 import BeautifulSoup
 
+        from app.integrations.dbfund_reports import bounded_get
         from app.services.fund_rating_market_review import normalized_text
+        from app.services.original_downloads import fetch_original
 
         source = "天弘基金公告与越南证券登记结算公司公告"
         url = "https://vsdc.vn/en/ad/202680"
@@ -774,15 +791,25 @@ class DailySupplements:
                 or not all(term in normalized_text(notice["body"]) for term in terms)):
             return pending("REVIEW_REQUIRED", source, "本份额公告原件、日期或申赎适用范围还未核对一致。",
                            {"fund_notice": fund_original, "official_market_url": url})
+
+        def holiday_text(content):
+            text = " ".join(BeautifulSoup(content, "html.parser").get_text(" ", strip=True).split())
+            if "Date update 13/11/2026" not in text or "28/2026/QH16" not in text:
+                raise ValueError("VIETNAM_OFFICIAL_HOLIDAY_IDENTITY")
+            return text
+
         try:
             with httpx.Client(timeout=httpx.Timeout(12, connect=5), trust_env=False) as client:
-                response = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-            response.raise_for_status()
-            if len(response.content) > 1_000_000:
-                raise ValueError("VIETNAM_OFFICIAL_HOLIDAY_RESPONSE_SIZE")
-            sha, path = blob(response.content, "html")
-            market_original = {"url": url, "sha256": sha, "path": str(ROOT / path), "retrieved_at": now().isoformat()}
-            text = " ".join(BeautifulSoup(response.content, "html.parser").get_text(" ", strip=True).split())
+                content, receipt = fetch_original(
+                    url, "html", 1_000_000,
+                    lambda: bounded_get(client, url, 1_000_000, headers={"User-Agent": "Mozilla/5.0"}),
+                    validate=holiday_text,
+                )
+            market_original = {
+                "url": url, "sha256": receipt["sha256"], "path": str(ROOT / receipt["file"]),
+                "retrieved_at": receipt["received_at"],
+            }
+            text = holiday_text(content)
         except (httpx.HTTPError, ValueError) as error:
             return pending("TEMPORARY_FAILURE", source, "已核本份额公告，越南结算机构原公告未成功取回。",
                            {"fund_notice": fund_original, "official_market_url": url, "reason": type(error).__name__})
@@ -892,6 +919,22 @@ class DailySupplements:
         base = self.window["base_nav_date"]
         manifest = material.get("source_manifest", {})
         notice = manifest.get("current_notice_check", {})
+        timing = task.get("timing")
+        if timing in REVIEW_TIMINGS and not reuse_only:
+            collection = task.get("collection")
+            earliest = {
+                "中国货币网同业利率": time(11),
+                "中国货币网同刻现券报价": time(11, 20),
+                "中国货币网回购成交": time(17),
+            }.get(collection, time(15))
+            if not day:
+                return pending("REVIEW_REQUIRED", "原预测窗口及逐笔收付凭证",
+                               "事后按原窗口内实际发生及公布的日期查取。")
+            available = datetime.combine(date.fromisoformat(day), earliest, ZONE)
+            if now() < available:
+                result = pending("NOT_PUBLISHED", "原窗口对应的事后行情或核验资料",
+                                 "尚未到取数时段，公布后用于事后核验。")
+                return {**result, "retry_at": available.isoformat()}
         if field == "NAV" and day:
             return self.nav(code, day, item)
         if field == "outcome_nav" and support.get("direct"):
@@ -908,6 +951,8 @@ class DailySupplements:
         if task.get("collection") == "登记指数日线" and task.get("reference_index") and day:
             return self.reference_index(task["reference_index"], day)
         if task.get("collection") == "中国货币网同业利率" and day:
+            if timing in {MARKET_AT_CUTOFF, REVIEW_BASE}:
+                return self.official_shibor(day, compare_base=False)
             return self.official_shibor(day)
         if task.get("collection") == "中国货币网同刻现券报价" and day:
             return self.same_time_bonds(day)
@@ -952,8 +997,12 @@ class DailySupplements:
         if field.startswith("CLOSE:"):
             symbol = field.split(":", 1)[1]
             quote = quotes.get(symbol, {})
-            proof = self.document(docs.get(quote.get("source_ref")))
-            if proof and quote.get("date") == day and quote.get("close") is not None and quote.get("change_pct") is not None:
+            document = docs.get(quote.get("source_ref"))
+            proof = self.document(document)
+            cutoff = task.get("information_cutoff")
+            if (day and proof and quote.get("date") == day and quote.get("close") is not None
+                    and quote.get("change_pct") is not None
+                    and (not cutoff or public_by_cutoff(document, datetime.fromisoformat(cutoff)))):
                 return verified(proof["url"], f"{symbol} {day} 收盘值 {quote['close']}，原始行情和适用日期一致。",
                                 {"quote": quote, "source": proof})
             if reuse_only:
@@ -963,8 +1012,9 @@ class DailySupplements:
                 for row in item.get(kind, []) if isinstance(row, dict) and
                 (row.get("code") or row.get("security")) == symbol
             ]
+            required = day or "该市场截点前最后一个已收盘且已公开的交易日"
             return pending("REVIEW_REQUIRED", "本轮行情资料及正式取数回执",
-                           f"{symbol} 缺 {day} 可核对原件的有效收盘价；同日行情、换股或停牌规则仍待核实。",
+                           f"{symbol} 缺 {required} 可核对原件的有效收盘价；同日行情、换股或停牌规则仍待核实。",
                            {"attempts": attempts, "quote_date": quote.get("date")})
         if field == "MATERIALS" and day == base:
             entry = manifest.get("latest_partial_report") or {}
@@ -1181,8 +1231,10 @@ class DailySupplements:
             record_fund_failure(state, item, code, error)
 
     def process(self, state, *, refresh_dependents=False, recover_materials=None, publish_prepared=False):
+        from app.services.fund_daily_profiles import fund_checklist_directory
         from app.services.fund_daily_rating_sources import published_inputs
 
+        assert_daily_budget(self.root, now())
         direct = bool(state.get("supplement_run_id"))
         self.prepare(state)
         support = {
@@ -1251,7 +1303,6 @@ class DailySupplements:
                     quotes.update(material.get("market", {}))
                     item["materials_checklist_day"] = self.day
             for key, task in tasks_by_fund[code]:
-                assert_daily_budget(self.root, now())
                 previous = self.previous_proof(key)
                 recheck = refresh_dependents and key[1].startswith(("advice_", "rating_", "outcome_"))
                 if direct and key in self.results and not recheck:
@@ -1285,16 +1336,16 @@ class DailySupplements:
             versioned_save(proof_path, {
                 "fund_code": code, "day": self.day, "window": self.window, "job_id": self.job, "items": fund_rows,
             })
-            save_fund_checklist(self.root.parent / "fund-supplements", code, self.profiles[code], self.window,
-                                self.day, remaining, set(verified_rows), verified=verified_rows)
+            save_fund_checklist(fund_checklist_directory(self.root), code, self.profiles[code], self.window,
+                                self.day, remaining, set(verified_rows), verified=verified_rows, run_directory=self.root)
             completed.extend(fund_rows)
             waiting.extend(remaining)
             counts[code] = dict(Counter(row["status"] for row in fund_rows))
         self.check_storage()
         versioned_save(self.catalog_path, {"window": self.window, "job_id": self.job, "tasks": list(self.tasks.values())})
         combined = {**self.previous, **{task_key(row): row for row in completed}}
-        versioned_save(self.source_path, {**self.window_fields(), "job_id": self.job, "items": list(combined.values())})
-        versioned_save(self.queue_path, {
+        save_listing(self.source_path, {**self.window_fields(), "job_id": self.job, "items": list(combined.values())})
+        save_listing(self.queue_path, {
             "checked_at": now().isoformat(), "window": self.window, "job_id": self.job,
             "tasks": waiting, "item_alignment": str(self.root / "supplement-execution.json"),
         })

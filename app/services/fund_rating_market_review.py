@@ -4,6 +4,8 @@ import re
 import unicodedata
 from decimal import Decimal, localcontext
 
+from app.services.shared_extraction import shared_parser
+
 
 def normalized_text(value: str) -> str:
     """只规范字符形态和空白，保留原文的业务数值及比较符。"""
@@ -39,6 +41,7 @@ def annual_fee_score(fees: dict) -> dict:
         }
 
 
+@shared_parser("FUND_FEE_TERMS_V1")
 def fee_profile(
     text: str, *, code: str, share_class: str, legal_name: str, supporting_text: str = "",
     published_on: str | None = None,

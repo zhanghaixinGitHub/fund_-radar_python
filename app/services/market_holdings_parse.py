@@ -16,6 +16,7 @@ from app.services.fund_holdings_publication import (
 )
 from app.services.fund_materials_build import safe_url
 from app.services.fund_rating_public_market import public_document, publication
+from app.services.shared_extraction import shared_parser
 
 
 def _unfold_partial_stock_rows(body: str) -> str:
@@ -642,6 +643,7 @@ def partial_stock_sections(text: str) -> tuple[list[dict], list[dict]]:
     return holdings, groups
 
 
+@shared_parser("QUARTER_SINGLE_FUND_HOLDINGS_V1")
 def disclosed_single_fund(text: str, title: str) -> list[dict]:
     """解析仅一只基金的直接投资表；跨列金额只拼接明确数值列，不推算、不借用旧期。"""
     found = list(re.finditer(r"(?m)^\s*5\.\d+(?:\.\d+)?\s+[^\n]*(?:基金投资明细|投资目标基金明细)", text))
@@ -779,6 +781,7 @@ def partial_vietnam_stock_rows(text: str) -> list[dict]:
     return rows
 
 
+@shared_parser("QUARTER_MULTIPLE_FUND_HOLDINGS_V1")
 def disclosed_multiple_funds(text: str) -> list[dict]:
     """读取原油等FOF多基金表；基金名称、金额和权重仅连接原表各自列。
 

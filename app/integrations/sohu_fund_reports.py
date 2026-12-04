@@ -16,9 +16,10 @@ from app.services.material_content import content_digest, location_exists, sourc
 BASE = "https://q.fund.sohu.com"
 
 
-def page(client, code, url, *, body=False):
-    """只读固定候选的正常公开页面，原文按内容留存，30 天复用；失败不覆盖成功文件。"""
+def page(client, code, url, *, body=False, version=None):
+    """公告正文按已核对版本留存，目录维持原来的刷新周期。"""
     from app.integrations.public_fund_reports import PEERS, STORE
+    from app.services.original_downloads import fetch_original
 
     parsed = urlparse(url)
     query = parse_qs(parsed.query)
@@ -34,26 +35,44 @@ def page(client, code, url, *, body=False):
         raise ValueError("REPORT_REPRINT_ARTICLE_INVALID")
     path = STORE / "receipts" / (digest({"sohu": url}) + ".json")
     old = read(path) if location_exists(path) else None
-    if old and now() - datetime.fromisoformat(old["checked_at"]) < timedelta(days=30):
+    if old and (
+        (body and old.get("original_version") in (None, version))
+        or (not body and now() - datetime.fromisoformat(old["checked_at"]) < timedelta(days=30))
+    ):
         raw = source_bytes(ROOT / old["file"])
         if content_digest(raw) != old["sha256"]:
             raise ValueError("REPORT_CACHED_BODY_CHANGED")
+        if body and version is not None and not old.get("original_version"):
+            old = {**old, "original_version": version}
+            versioned_save(path, old)
         return raw, old
-    if client.count >= 600:
-        raise ValueError("REPORT_REQUEST_BUDGET")
-    time.sleep(max(0, 0.4 - (time.monotonic() - client.last)))
-    client.count += 1
-    client.last = time.monotonic()
-    raw = bounded_get(client.client, url, 8_000_000, headers={"Referer": BASE + "/"})
-    soup = BeautifulSoup(raw, "html.parser")
-    if code not in soup.get_text() or (body and not soup.select_one("#sohu_content")):
-        raise ValueError("REPORT_REPRINT_EMPTY_OR_CHALLENGE")
-    sha, filename = blob(raw, "html")
+
+    def download():
+        if client.count >= 600:
+            raise ValueError("REPORT_REQUEST_BUDGET")
+        time.sleep(max(0, 0.4 - (time.monotonic() - client.last)))
+        client.count += 1
+        client.last = time.monotonic()
+        return bounded_get(client.client, url, 8_000_000, headers={"Referer": BASE + "/"})
+
+    def validate(raw):
+        soup = BeautifulSoup(raw, "html.parser")
+        if code not in soup.get_text() or (body and not soup.select_one("#sohu_content")):
+            raise ValueError("REPORT_REPRINT_EMPTY_OR_CHALLENGE")
+
+    if body:
+        raw, proof = fetch_original(url, "html", 8_000_000, download, version=version, validate=validate)
+    else:
+        raw = download()
+        validate(raw)
+        sha, filename = blob(raw, "html")
+        proof = {"sha256": sha, "file": filename, "received_at": now().isoformat()}
+    sha = proof["sha256"]
     receipt = {
         "url": url,
         "sha256": sha,
-        "file": filename,
-        "received_at": old["received_at"] if old and sha == old["sha256"] else now().isoformat(),
+        "file": proof["file"],
+        "received_at": old["received_at"] if old and sha == old["sha256"] else proof["received_at"],
         "checked_at": now().isoformat(),
         "source": "SOHU_PUBLIC_ISSUER_REPORT_REPRINT",
         "format": "PUBLIC_REPRINT_TEXT",
@@ -61,6 +80,8 @@ def page(client, code, url, *, body=False):
         # 网页侧栏净值每天变化，正文修订由下面的内容摘要单独判断。
         "previous_sha256": old["sha256"] if old and sha != old["sha256"] else (old or {}).get("previous_sha256"),
     }
+    if body:
+        receipt["original_version"] = version
     versioned_save(path, receipt)
     return raw, receipt
 
@@ -109,12 +130,13 @@ def catalog(client, code):
 
 def report(client, code, entry):
     """目录匹配之外再次核正文标题、C 类代码和送出日期；页面日期参与可得时间。"""
-    from app.integrations.public_fund_reports import PEERS, STORE, report_period
+    from app.integrations.public_fund_reports import PEERS, STORE, announcement_body_version, report_period
 
     item = catalog(client, code).get((entry["report_end"], entry["report_type"]))
     if not item:
         raise ValueError("REPORT_REPRINT_PERIOD_NOT_FOUND")
-    raw, receipt = page(client, code, item["url"], body=True)
+    version = announcement_body_version(item.get("title"), item["published_date"])
+    raw, receipt = page(client, code, item["url"], body=True, version=version)
     soup = BeautifulSoup(raw, "html.parser")
     title = soup.select_one("h1")
     body = soup.select_one("#sohu_content")

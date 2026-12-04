@@ -31,14 +31,23 @@ def advance_fund(directory, state, code, backend, *, publish=False):
     for period in periods:
         assert_daily_budget(directory, now())
         try:
-            if backend.read_back(code, period["horizon"], window) or period["status"] != "READY":
+            horizon = period["horizon"]
+            retry_review = period["status"] == "REVIEWED_ABSTAIN"
+            if not retry_review and (period["status"] != "READY" or backend.read_back(code, horizon, window)):
                 continue
-            packet = backend.freeze(code, period["horizon"], directory / "funds" / code / period["horizon"])
+            packet = backend.freeze(code, horizon, directory / "funds" / code / horizon)
             result["prepared"].append(packet)
             versioned_save(output / "business-status.json", result)
             # 没有真实审阅文件及严格evaluate结果，绝不自动写方向或暂不判断。
-            if publish and packet.get("evaluation") and Path(packet["review_path"]).is_file():
-                backend.import_and_archive(code, period["horizon"], Path(packet["directory"]), owner, window)
+            evaluation = packet.get("evaluation")
+            if publish and evaluation and Path(packet["review_path"]).is_file():
+                # 已读回的暂不判断只在新审阅给出方向时重新发布。原审阅有独立归档。
+                if not retry_review or any(
+                    row["fund_code"] == code and row["horizon"] == horizon and row["decision"] in {"UP", "DOWN"}
+                    for row in evaluation.get("results", [])
+                ):
+                    assert_daily_budget(directory, now())
+                    backend.import_and_archive(code, horizon, Path(packet["directory"]), owner, window)
         except FUND_INPUT_ERRORS as error:
             result.setdefault("failures", []).append({"horizon": period["horizon"], "type": type(error).__name__,
                                                        "reason": str(error)[:250]})

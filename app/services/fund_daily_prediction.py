@@ -82,6 +82,8 @@ class DailyPredictionRun:
                 raise ValueError("DAILY_RESUME_JOB_MISSING")
             state["supplement_run_id"] = str(uuid4())
         previous_scope = state.get("scope")
+        if selection := getattr(b, "scope_selection", None):
+            state["scope_selection"] = selection
         state.update(checked_at=at, scope=scope, scope_hash=digest(scope), status="CHECKING")
         checklists = hasattr(b, "save_profiles")
         strict_supplements = checklists and hasattr(b, "supplements")
@@ -245,6 +247,7 @@ class DailyPredictionRun:
                                 }
                             )
                             continue
+                        assert_daily_budget(root, now())
                         receipt = b.import_and_archive(code, horizon, folder, owner, state["window"])
                         if not b.read_back(code, horizon, state["window"]):
                             raise ValueError("OWNER_ARCHIVE_READBACK_MISSING")
@@ -264,6 +267,7 @@ class DailyPredictionRun:
             except FUND_INPUT_ERRORS as error:
                 record_fund_failure(state, item, code, error)
             versioned_save(self.path, state)
+        assert_daily_budget(root, now())
         final = b.guard(root / "followthrough.json", blocked_file)
         if supplements is not None:
             supplements.check_storage()

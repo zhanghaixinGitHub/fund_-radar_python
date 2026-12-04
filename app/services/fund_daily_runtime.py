@@ -8,7 +8,8 @@ from pathlib import Path
 import httpx
 
 from app.core.config import get_settings
-from app.services.direction_1d_protocol import digest, window as close_window
+from app.services.direction_1d_protocol import digest
+from app.services.direction_1d_protocol import window as close_window
 from app.services.fund_daily_prediction import TERMINAL, supplement_run_id
 from app.services.fund_exposure_common import now, read
 from app.services.fund_materials_store import versioned_save
@@ -21,9 +22,11 @@ PROJECT = Path(__file__).resolve().parents[2]
 class LocalDailyBackend:
     """逐基金补件与正式结果读回；旧运行可查询已登记的同步作业。"""
 
-    def __init__(self, directory, core=Path(r"D:\Project-FullStack\workSpace01\02-java")):
+    def __init__(self, directory, core=Path(r"D:\Project-FullStack\workSpace01\02-java"), *, top_holdings=False):
         self.directory, self.core = Path(directory), core
         self.active_block_file = None
+        self.top_holdings = top_holdings
+        self.scope_selection = None
         self.settings = get_settings()
         self.client = httpx.Client(
             timeout=httpx.Timeout(25, connect=5),
@@ -41,7 +44,12 @@ class LocalDailyBackend:
         from app.services.fund_daily_outcomes import reconcile
         from app.services.prediction_natural_month import reconcile_due_endpoints
 
-        result = reconcile(self, all_archived=all_archived)
+        if getattr(self, "scope_selection", None) and not all_archived:
+            # Java 的旧一日到期入口面向全持仓。缩小范围后保留旧待办，避免该接口处理第十一名以后。
+            result = {"status": "DEFERRED_OWNER_WIDE", "scope": self.scope}
+            versioned_save(self.directory / "one-day-outcomes.json", result)
+        else:
+            result = reconcile(self, all_archived=all_archived)
         result["natural_month_endpoints"] = reconcile_due_endpoints(self)
         versioned_save(self.directory / "natural-month-endpoints-summary.json", result["natural_month_endpoints"])
         return result
@@ -58,6 +66,8 @@ class LocalDailyBackend:
         return result
 
     def one_day_outcome_status(self):
+        if getattr(self, "scope_selection", None):
+            return None
         return self.get(
             self.settings.core_service_base_url
             + f"/internal/v1/direction-1d/sync/users/{self.owner}/outcomes/status?dueBefore={now().date()}"
@@ -225,7 +235,9 @@ class LocalDailyBackend:
             result["checklist_month_covered"] = [
                 row["fundCode"] for row in result["readback"]
                 if row.get("asOfDate") and row["fundCode"] in self.rating_bundles
-                and _period_covered(self.rating_bundles[row["fundCode"]], date.fromisoformat(row["asOfDate"]), month_end)
+                and _period_covered(
+                    self.rating_bundles[row["fundCode"]], date.fromisoformat(row["asOfDate"]), month_end,
+                )
             ]
             return result
         finally:
@@ -238,6 +250,7 @@ class LocalDailyBackend:
 
     def context(self):
         from app.commands.fund_prediction_followthrough import owner_scope
+        from app.services.fund_daily_scope import existing_scope, select_top_holdings, selected_codes
 
         self.owner = json.loads((PROJECT / ".local-runs/automation-owner/account.json").read_text(encoding="utf-8"))[
             "owner_user_id"
@@ -248,6 +261,17 @@ class LocalDailyBackend:
         ):
             self.get(url)
         scope = owner_scope(self.settings, self.owner)
+        state_path = self.directory / "run.json"
+        if state_path.is_file():
+            state = read(state_path)
+            self.scope_selection = state.get("scope_selection")
+            if self.scope_selection:
+                scope = existing_scope(state, self.owner, scope)
+            elif self.top_holdings:
+                raise ValueError("DAILY_TOP_HOLDINGS_REQUIRES_NEW_RUN")
+        elif self.top_holdings:
+            self.scope_selection = select_top_holdings(self.owner, scope)
+            scope = selected_codes(self.scope_selection)
         self.scope = scope
         # 一个运行分页读取一次正式档案；新保存后只刷新受影响基金，避免逐周期N+1。
         from app.commands.fund_prediction_followthrough import saved_records
@@ -275,6 +299,11 @@ class LocalDailyBackend:
         ]
         if self.active_block_file:
             command += ["--blocked-file", str(self.active_block_file)]
+        if getattr(self, "scope_selection", None):
+            for code in self.scope:
+                command += ["--fund-code", code]
+            if not self.scope:
+                return {"status": "EMPTY_HOLDINGS", "scope": [], "owner_user_id": self.owner, "window": self.window}
         # 收尾会逐份核对本人多个周期的原结果、正文和完整输入快照。现场52份
         # 结果已因120秒旧上限被提前中断；仍有界等待五分钟，不跳过任何读回，
         # 超限继续保留失败，绝不将旧守卫或已导入记录当作完成。

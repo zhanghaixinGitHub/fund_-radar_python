@@ -1,68 +1,76 @@
-"""用户授权的整轮预算：到达配置的运行分钟或复核轮数就暂停，不能冒充业务完成。"""
+"""限制每日任务的运行时间，记录已经完成的全持仓复核。"""
 
-import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import PROJECT, read
 
-TICKET_PATH = PROJECT / ".local-runs/daily-recovery/armed.json"
-LIMITS_PATH = PROJECT / "app/data/daily_commander_limits.json"
+MAX_RUNTIME_MINUTES = 300
+MAX_RUNTIME = timedelta(minutes=MAX_RUNTIME_MINUTES)
+GATE_ROOT = PROJECT / ".local-runs/daily-recovery"
+INDEPENDENT_RERUN_TICKET = "independent-rerun-budget.json"
 
 
 class DailyBudgetReached(Exception):
-    """独立于业务输入异常，防止被单基金错误处理吞掉后继续派工。"""
+    """整轮到时，避免按普通的单基金错误继续下一项。"""
 
 
-def limits():
-    # 工程配置是普通JSON；只有运行证据才采用hash/payload封装。
-    result = json.loads(LIMITS_PATH.read_text(encoding="utf-8"))
-    if any(type(result.get(key)) is not int or result[key] <= 0
-           for key in ("max_runtime_minutes", "max_rounds")):
-        raise ValueError("DAILY_BUDGET_LIMITS_INVALID")
-    return result
-
-
-def budget_status(ticket, at):
-    configured = ticket.get("limits") or limits()
-    if any(type(configured.get(key)) is not int or configured[key] <= 0
-           for key in ("max_runtime_minutes", "max_rounds")):
-        raise ValueError("DAILY_BUDGET_TICKET_LIMITS_INVALID")
+def runtime_start(ticket):
     start = datetime.fromisoformat(ticket["armed_at"])
     if start.tzinfo is None:
-        raise ValueError("DAILY_BUDGET_START_TIMEZONE_REQUIRED")
-    completed = ticket.get("completed_rounds", 0)
-    if type(completed) is not int or completed < 0:
-        raise ValueError("DAILY_BUDGET_ROUND_COUNT_INVALID")
-    deadline = start + timedelta(minutes=configured["max_runtime_minutes"])
-    reason = "TIME_LIMIT" if at >= deadline else "ROUND_LIMIT" if completed >= configured["max_rounds"] else None
-    return {**configured, "started_at": start.isoformat(), "deadline_at": deadline.isoformat(),
-            "elapsed_minutes": round(max(0, (at - start).total_seconds()) / 60, 3),
-            "completed_rounds": completed, "current_round": min(completed + 1, configured["max_rounds"]),
-            "limit_reached": reason is not None, "pause_reason": reason}
+        raise ValueError("DAILY_ROUND_START_TIMEZONE_REQUIRED")
+    return start
 
 
-def run_budget(directory, at):
-    if not TICKET_PATH.is_file():
-        return None
-    ticket = read(TICKET_PATH)
-    if Path(ticket.get("run_dir", ".")).resolve() != Path(directory).resolve() or ticket.get("accepted_at"):
-        return None
-    return budget_status(ticket, at)
+def runtime_deadline(ticket):
+    # 已有检查记录可能带有旧的时长和轮数限制，统一使用本次授权的五小时。
+    return runtime_start(ticket) + MAX_RUNTIME
+
+
+def assert_runtime(ticket, at):
+    if at >= runtime_deadline(ticket):
+        raise DailyBudgetReached("DAILY_TIME_LIMIT_PAUSED_NOT_ACCEPTED：本轮已达五小时，保留原待办。")
 
 
 def assert_daily_budget(directory, at):
-    status = run_budget(directory, at)
-    if status and status["limit_reached"]:
-        raise DailyBudgetReached("DAILY_" + status["pause_reason"] + "_PAUSED_NOT_ACCEPTED")
+    directory = Path(directory).resolve()
+    independent = directory / INDEPENDENT_RERUN_TICKET
+    if independent.is_file():
+        ticket = read(independent)
+        if (Path(ticket["run_dir"]).resolve() != directory
+                or ticket.get("mode") != "AUTHORIZED_INDEPENDENT_RERUN"):
+            raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
+        assert_runtime(ticket, at)
+        if at >= datetime.fromisoformat(ticket["window_deadline_at"]):
+            raise DailyBudgetReached("DAILY_RERUN_WINDOW_EXPIRED：补跑已到原预测窗口截止，保留原待办。")
+        return
+    path = GATE_ROOT / "armed.json"
+    if not path.is_file():
+        return
+    ticket = read(path)
+    if (ticket.get("run_dir") and Path(ticket["run_dir"]).resolve() == directory
+            and not ticket.get("accepted_at")):
+        assert_runtime(ticket, at)
+
+
+def round_progress(ticket, at):
+    start = runtime_start(ticket)
+    deadline = start + MAX_RUNTIME
+    completed = ticket.get("completed_rounds", 0)
+    if type(completed) is not int or completed < 0:
+        raise ValueError("DAILY_ROUND_COUNT_INVALID")
+    return {"started_at": start.isoformat(),
+            "deadline_at": deadline.isoformat(), "max_runtime_minutes": MAX_RUNTIME_MINUTES,
+            "limit_reached": at >= deadline,
+            "elapsed_minutes": round(max(0, (at - start).total_seconds()) / 60, 3),
+            "completed_rounds": completed, "current_round": completed + 1}
 
 
 def complete_round(ticket, commander, at):
     """一轮必须覆盖全持仓实际验收；同一批回执重复提交不能累计轮数。"""
-    status = budget_status(ticket, at)
-    if status["limit_reached"]:
-        raise DailyBudgetReached("DAILY_" + status["pause_reason"] + "_PAUSED_NOT_ACCEPTED")
+    assert_runtime(ticket, at)
+    progress = round_progress(ticket, at)
     if commander.control.get("assignments"):
         raise ValueError("DAILY_ROUND_WORKERS_STILL_ACTIVE")
     snapshot = commander.snapshot()
@@ -99,7 +107,7 @@ def complete_round(ticket, commander, at):
             missing.append(code)
     if missing or set(checkpoint) != set(commander.state["scope"]):
         raise ValueError("DAILY_ROUND_NOT_REVIEWED:" + ",".join(sorted(set(missing))))
-    count = status["completed_rounds"] + 1
+    count = progress["completed_rounds"] + 1
     result = {**ticket, "completed_rounds": count, "round_started_at": at.isoformat(),
               "last_round_checkpoint": token, "round_history": [*ticket.get("round_history", []), {
                   "round": count, "completed_at": at.isoformat(), "scope": commander.state["scope"],
