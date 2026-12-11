@@ -134,6 +134,12 @@ class PeriodAssessment(Strict):
     missing_effect: Explanation
 
 
+class EstimatedTarget(Strict):
+    day: Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+    basis: Explanation
+    evidence: Quote
+
+
 class Review(Strict):
     version: Identifier
     policy_hash: Identifier
@@ -154,7 +160,8 @@ class Review(Strict):
     sensitivity: Explanation
     sensitive_to_unknowns: bool
     sensitivity_cases: list[SensitivityCase] = Field(default_factory=list)
-    output_kind: Literal["DATED_ANALYSIS", "CONDITIONAL_OUTLOOK"] = "DATED_ANALYSIS"
+    output_kind: Literal["DATED_ANALYSIS", "CONDITIONAL_OUTLOOK", "ESTIMATED_OUTLOOK"] = "DATED_ANALYSIS"
+    estimated_target: EstimatedTarget | None = None
     change_conditions: list[Explanation] = Field(min_length=1)
     abstention_reasons: list[Identifier]
     recovery_conditions: list[Explanation]
@@ -400,6 +407,18 @@ def validate_review_v2(packet, data, value, *, at=None):
     if r.output_kind == "CONDITIONAL_OUTLOOK" and r.horizon != "M6_V1":
         raise ValueError("V2_CONDITIONAL_OUTLOOK_ONLY_M6")
     period = packet["periods"][r.horizon]
+    approximate = r.output_kind == "ESTIMATED_OUTLOOK"
+    if approximate != (r.estimated_target is not None):
+        raise ValueError("V2_ESTIMATED_TARGET_REQUIRED_ONLY_FOR_REFERENCE")
+    if r.estimated_target is not None:
+        start = date.fromisoformat(period["start_date"])
+        end = date.fromisoformat(r.estimated_target.day)
+        if (r.horizon not in {"T5_V1", "T20_V1"} or period["status"] != "UNVERIFIED"
+                or period.get("end_date") is not None or end.year <= start.year
+                or not 0 < (end - start).days <= (14 if r.horizon == "T5_V1" else 60)
+                or r.decision not in {"UP", "DOWN"}):
+            raise ValueError("V2_ESTIMATED_TARGET_WINDOW_INVALID")
+        quote_check(r.estimated_target.evidence)
     if r.horizon == "M6_V1" and period.get("end_date_basis") == "CALENDAR_MONTH":
         from app.services.prediction_natural_month import RULE, natural_month_target
 
@@ -429,7 +448,7 @@ def validate_review_v2(packet, data, value, *, at=None):
         if r.classification.base_type == "MONEY_MARKET":
             raise ValueError("V2_SEPARATE_INCOME_TARGET_REQUIRED")
         if not packet["source_ready"] or (
-            packet["periods"][r.horizon]["status"] != "RESOLVED" and r.output_kind != "CONDITIONAL_OUTLOOK"
+            period["status"] != "RESOLVED" and r.output_kind == "DATED_ANALYSIS"
         ):
             raise ValueError("V2_TARGET_OR_SOURCE_UNVERIFIED")
         if any(c.gap_effect == "BLOCK" for c in r.checks.values()):

@@ -4,10 +4,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.services.direction_1d_protocol import digest
+from app.services.fund_daily_scope import SINGLE_RUN_NAME
 from app.services.fund_exposure_common import PROJECT, read
 
 MAX_RUNTIME_MINUTES = 300
-MAX_RUNTIME = timedelta(minutes=MAX_RUNTIME_MINUTES)
+FUND_RUNTIME_MINUTES = {"008888": 120, "002112": 120}
 GATE_ROOT = PROJECT / ".local-runs/daily-recovery"
 INDEPENDENT_RERUN_TICKET = "independent-rerun-budget.json"
 
@@ -23,18 +24,37 @@ def runtime_start(ticket):
     return start
 
 
+def runtime_minutes(ticket):
+    return FUND_RUNTIME_MINUTES.get(ticket.get("fund_code"), MAX_RUNTIME_MINUTES)
+
+
 def runtime_deadline(ticket):
-    # 已有检查记录可能带有旧的时长和轮数限制，统一使用本次授权的五小时。
-    return runtime_start(ticket) + MAX_RUNTIME
+    return runtime_start(ticket) + timedelta(minutes=runtime_minutes(ticket))
 
 
 def assert_runtime(ticket, at):
     if at >= runtime_deadline(ticket):
-        raise DailyBudgetReached("DAILY_TIME_LIMIT_PAUSED_NOT_ACCEPTED：本轮已达五小时，保留原待办。")
+        raise DailyBudgetReached(
+            f"DAILY_TIME_LIMIT_PAUSED_NOT_ACCEPTED：本轮已达 {runtime_minutes(ticket)} 分钟，保留原待办。"
+        )
 
 
 def assert_daily_budget(directory, at):
     directory = Path(directory).resolve()
+    single_run = SINGLE_RUN_NAME.fullmatch(directory.name)
+    if single_run:
+        path = GATE_ROOT / "funds" / single_run[1] / "armed.json"
+        ticket = read(path) if path.is_file() else {}
+        if (ticket.get("run_dir") != str(directory) or ticket.get("fund_code") != single_run[1]
+                or ticket.get("day") != at.date().isoformat() or not ticket.get("enabled")):
+            raise ValueError("DAILY_SINGLE_HOLDING_GATE_NOT_ACTIVE")
+        assert_runtime(ticket, at)
+        state_path = directory / "run.json"
+        if state_path.is_file():
+            deadline = read(state_path)["window"].get("deadline_at")
+            if deadline and at >= datetime.fromisoformat(deadline):
+                raise DailyBudgetReached("DAILY_SINGLE_HOLDING_WINDOW_EXPIRED：已到原预测窗口截止，保留原待办。")
+        return
     independent = directory / INDEPENDENT_RERUN_TICKET
     if independent.is_file():
         ticket = read(independent)
@@ -56,12 +76,12 @@ def assert_daily_budget(directory, at):
 
 def round_progress(ticket, at):
     start = runtime_start(ticket)
-    deadline = start + MAX_RUNTIME
+    deadline = runtime_deadline(ticket)
     completed = ticket.get("completed_rounds", 0)
     if type(completed) is not int or completed < 0:
         raise ValueError("DAILY_ROUND_COUNT_INVALID")
     return {"started_at": start.isoformat(),
-            "deadline_at": deadline.isoformat(), "max_runtime_minutes": MAX_RUNTIME_MINUTES,
+            "deadline_at": deadline.isoformat(), "max_runtime_minutes": runtime_minutes(ticket),
             "limit_reached": at >= deadline,
             "elapsed_minutes": round(max(0, (at - start).total_seconds()) / 60, 3),
             "completed_rounds": completed, "current_round": completed + 1}

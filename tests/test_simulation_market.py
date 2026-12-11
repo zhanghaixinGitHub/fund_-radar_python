@@ -1,6 +1,6 @@
 """模拟行情内部契约、精度和基金支持范围；不调用真实外部行情。"""
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -182,3 +182,98 @@ def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(mon
     sync.sync_market_dividends.assert_called_once_with((ts_code,))
     sync.close.assert_called_once()
     assert any("SUCCEEDED" in str(call.args[0]) for call in session.execute.call_args_list)
+
+
+def test_scheduled_market_refresh_uses_scoped_codes_and_saves_nav_readback(tmp_path, monkeypatch):
+    from app.services import fund_daily_runtime as runtime
+    from app.services import simulation_market as service
+    from app.services.fund_exposure_common import read
+
+    refreshes = []
+    monkeypatch.setattr(service, "validate_registered_codes", lambda codes: codes)
+    monkeypatch.setattr(service, "refresh_market", lambda codes: refreshes.append(codes))
+    market = SimpleNamespace(
+        refresh_status="SUCCEEDED",
+        refresh_message=None,
+        source="DBFUND_OFFICIAL_NAV+TUSHARE_PRO_FUND",
+        navs=[SimpleNamespace(nav_date=date(2026, 12, 4)), SimpleNamespace(nav_date=date(2026, 12, 7))],
+    )
+    monkeypatch.setattr(service, "read_market", lambda *args: market)
+    monkeypatch.setattr(runtime, "now", lambda: datetime.fromisoformat("2026-12-08T00:30:00+08:00"))
+    backend = object.__new__(runtime.LocalDailyBackend)
+    backend.directory = tmp_path
+
+    result = backend.refresh_scheduled_market(["002112"])
+
+    assert refreshes == [("002112",)]
+    assert result["status"] == "SUCCEEDED"
+    assert result["items"] == [{
+        "fund_code": "002112",
+        "status": "SUCCEEDED",
+        "source": "DBFUND_OFFICIAL_NAV+TUSHARE_PRO_FUND",
+        "latest_nav_date": "2026-12-07",
+        "nav_dates": ["2026-12-04", "2026-12-07"],
+        "message": None,
+    }]
+    assert read(tmp_path / "simulation-market-refresh.json") == result
+
+
+def test_official_nav_is_preferred_and_conflicts_are_rejected():
+    from app.services.simulation_market import merge_nav_sources
+
+    provider = SimpleNamespace(
+        nav_date=date(2026, 12, 8), unit_nav=Decimal("2.6961"), accumulated_nav=Decimal("2.8441")
+    )
+    official = SimpleNamespace(
+        nav_date=date(2026, 12, 8), unit_nav=Decimal("2.6961"), accumulated_nav=Decimal("2.8441")
+    )
+    assert merge_nav_sources([(provider, "TUSHARE_PRO_FUND"), (official, "DBFUND_OFFICIAL_NAV")]) == [
+        (official, "DBFUND_OFFICIAL_NAV")
+    ]
+    official.unit_nav = Decimal("2.7")
+    with pytest.raises(ValueError, match="OFFICIAL_NAV_PROVIDER_CONFLICT"):
+        merge_nav_sources([(provider, "TUSHARE_PRO_FUND"), (official, "DBFUND_OFFICIAL_NAV")])
+
+
+def test_official_nav_failure_still_uses_tushare_fallback(monkeypatch):
+    from app.services import simulation_market as service
+
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.execute.return_value.scalar.return_value = None
+    session.scalar.side_effect = ["002112.OF", date(2026, 12, 7)]
+    monkeypatch.setattr(service, "Session", lambda _engine: session)
+    monkeypatch.setattr(service, "get_engine", lambda: None)
+    sync = MagicMock()
+    monkeypatch.setattr(service, "TushareFundSyncService", lambda: sync)
+
+    def fail(*args):
+        raise ValueError("OFFICIAL_UNAVAILABLE")
+
+    monkeypatch.setattr(service, "sync_official_nav", fail)
+    service._refresh_one("002112")
+    sync.sync_market_nav_history.assert_called_once()
+    sync.sync_market_dividends.assert_called_once_with(("002112.OF",))
+
+
+def test_official_response_preserves_decimal_nav_and_unknown_announcement_date():
+    import json
+
+    from app.services.official_fund_nav import official_nav_records
+
+    raw = json.dumps({
+        "currentPage": 1,
+        "totalCount": 1,
+        "totalPage": 1,
+        "dataList": [{
+            "date": "2026-12-08",
+            "fundcode": "002112",
+            "netvalue": "2.6961",
+            "totalnetvalue": "2.8441",
+        }],
+    }).encode()
+    records = official_nav_records(raw, cutoff=date(2026, 12, 9))
+    assert len(records) == 1
+    assert records[0].unit_nav == Decimal("2.6961")
+    assert records[0].accumulated_nav == Decimal("2.8441")
+    assert records[0].ann_date is None

@@ -58,10 +58,17 @@ def verify_outputs(code, window, records, *, materials_input_hash=None, material
             if horizon == "M6_V1" and r.get("record_kind") == "CONDITIONAL_OUTLOOK" and not r.get("end_date")
             and r.get("decision") in {"UP", "DOWN"}
         ]
+        estimated = [
+            r for r in candidates
+            if r.get("record_kind") == "ESTIMATED_OUTLOOK" and r.get("estimated_end_date")
+            and not r.get("end_date") and r.get("decision") in {"UP", "DOWN"}
+        ]
         abstain = [r for r in candidates if r.get("decision") == "ABSTAIN"
                    and (r.get("review_complete") is True or r.get("ex_ante_eligible") is True)]
         if dated:
             status, selected = "SAVED_AND_READ_BACK", dated
+        elif estimated:
+            status, selected = "ESTIMATED_SAVED", estimated
         elif conditional:
             status, selected = "CONDITIONAL_SAVED", conditional
         elif abstain:
@@ -77,7 +84,7 @@ def verify_outputs(code, window, records, *, materials_input_hash=None, material
                 "generationStatus": "SUCCEEDED"
                 if dated
                 else "CONDITIONAL"
-                if conditional
+                if conditional or estimated
                 else "BLOCKED" if data_blocked else "ABSTAIN"
                 if abstain
                 else "WAITING_ANALYSIS"
@@ -87,7 +94,9 @@ def verify_outputs(code, window, records, *, materials_input_hash=None, material
                 "review_complete": bool(selected),
                 "data_blocked": data_blocked,
                 "source_reasons": [r["source_reason"] for r in selected if r.get("source_reason")],
-                "direction_available": bool(dated or conditional),
+                "direction_available": bool(dated or conditional or estimated),
+                **({"estimated_end_date": estimated[0]["estimated_end_date"]}
+                   if status == "ESTIMATED_SAVED" else {}),
                 "review_status": (
                     "REVIEWED_BLOCKED" if data_blocked else "REVIEWED_ABSTAIN" if abstain
                     else "REVIEWED_DIRECTION" if selected else "NOT_REVIEWED"
@@ -155,6 +164,7 @@ def followthrough_report(owner, codes, window, records, *, at):
         "all_reviews_saved": not pending,
         "dated_prediction_count": sum(p["counts_as_dated_forecast"] for p in periods),
         "conditional_saved_count": sum(p["status"] == "CONDITIONAL_SAVED" for p in periods),
+        "estimated_saved_count": sum(p["status"] == "ESTIMATED_SAVED" for p in periods),
         "abstain_saved_count": sum(p["status"] == "REVIEWED_ABSTAIN" and not p["data_blocked"] for p in periods),
         "blocked_saved_count": sum(p["data_blocked"] for p in periods),
         "reviewed_period_count": sum(p["review_complete"] for p in periods),

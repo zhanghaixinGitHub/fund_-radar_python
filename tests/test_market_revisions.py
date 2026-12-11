@@ -57,16 +57,28 @@ def test_scope_is_bounded_and_rejects_personal_fields(client, monkeypatch, items
     read.assert_not_called()
 
 
-def test_batch_executes_one_read_and_returns_only_versions(monkeypatch):
+def test_batch_combines_provider_and_official_versions(monkeypatch):
+    def response(rows):
+        value = MagicMock()
+        value.mappings.return_value.all.return_value = rows
+        return value
+
     connection = MagicMock()
-    connection.execute.return_value.mappings.return_value.all.return_value = [
-        {"key": "002112", "nav_version": "nav", "dividend_version": "div", "ready": True}
+    connection.execute.side_effect = [
+        response([{"key": "002112", "nav_version": "nav", "dividend_version": "div", "ready": False}]),
+        response([{
+            "key": "002112",
+            "official_nav_version": "official",
+            "official_ready": True,
+            "official_source_version": ["source"],
+        }]),
     ]
     monkeypatch.setattr(service, "get_engine", lambda: SimpleNamespace(connect=lambda: nullcontext(connection)))
     result = service.read_revisions(service.RevisionRequest(items=[ITEM]))
     assert len(result["calendar_revision"]) == 64
     assert set(result["items"][0]) == {"key", "revision", "ready"}
-    connection.execute.assert_called_once()
+    assert result["items"][0]["ready"] is True
+    assert connection.execute.call_count == 2
     assert json.loads(connection.execute.call_args.args[1]["queries"])[0] == ITEM
 
 

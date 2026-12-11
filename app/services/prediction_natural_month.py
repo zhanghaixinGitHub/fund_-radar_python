@@ -58,9 +58,14 @@ def reconcile_due_endpoints(backend):
     codes = tuple(getattr(backend, "scope", ()))
     if not codes:
         return {"status": "EMPTY_HOLDINGS", "checked": 0, "items": []}
-    scoped = bool(getattr(backend, "scope_selection", None))
-    cursor_name = "natural-month-endpoint-cursor-top-holdings.json" if scoped else "natural-month-endpoint-cursor.json"
-    cursor_path = backend.directory.parent / cursor_name
+    from app.services.fund_daily_scope import SINGLE_HOLDING
+
+    selection = getattr(backend, "scope_selection", None) or {}
+    scoped = bool(selection)
+    suffix = "-top-holdings" if scoped else ""
+    if selection.get("policy") == SINGLE_HOLDING:
+        suffix = f"-fund-{selection['fund_code']}"
+    cursor_path = backend.directory.parent / f"natural-month-endpoint-cursor{suffix}.json"
     cursor = read(cursor_path) if cursor_path.exists() else {}
     same_scope = not scoped or cursor.get("scope") == sorted(codes)
     offset = cursor.get("offset", 0) if cursor.get("owner_hash") == digest(backend.owner) and same_scope else 0

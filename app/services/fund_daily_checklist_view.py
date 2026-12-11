@@ -74,7 +74,7 @@ def _operation_status(folder, key, tasks, receipt):
         if not statuses:
             return "□ 待核对"
         reasons = "、".join(PENDING_LABELS[status] for status in sorted(statuses))
-        return f"□ 待补齐 · {reasons}"
+        return f"🟠 **待补齐** · {reasons}"
 
     receipt = receipt or {}
     source = receipt.get("evidence_ref")
@@ -83,10 +83,10 @@ def _operation_status(folder, key, tasks, receipt):
         return "□ 待核对"
     evidence = _link(folder, source, "核对依据")
     if key in RESULT_FIELDS:
-        return f"✓ 结果已核对 · {evidence}"
+        return f"✅ **结果已核对** · {evidence}"
     if key == "outcome_nav":
-        return f"✓ 已核实 · 净值适用日期见{evidence}"
-    return f"✓ 已核实 · {verification} · {evidence}"
+        return f"✅ **已核实** · 净值适用日期见{evidence}"
+    return f"✅ **已核实** · {verification} · {evidence}"
 
 
 def round_appendix(folder, directory, code, day, window, index):

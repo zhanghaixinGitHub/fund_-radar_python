@@ -2,6 +2,7 @@
 
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -74,7 +75,11 @@ def initialize_material_ledger(directory, state, supplements):
 def merge_worker_receipt(directory, state, receipt, *, project):
     """正式合并明确执行，拒绝串期、漏条和缺少独立原件摘要的成功自述。"""
     from app.services.fund_daily_checklist_dates import public_by_cutoff
-    from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
+    from app.services.fund_daily_profiles import (
+        VERIFIED_SOURCE_RESULTS,
+        read_checklist_profile,
+        save_fund_receipts_checklist,
+    )
     from app.services.fund_daily_supplements import task_key
     from app.services.material_file_access import original_bytes
 
@@ -127,7 +132,12 @@ def merge_worker_receipt(directory, state, receipt, *, project):
     if source.get("job_id") != supplement_run_id(state):
         raise ValueError("COMMANDER_SOURCE_JOB_CHANGED")
     existing = [row for row in source["items"] if row["fund_code"] != code]
-    return publish_material_rows(directory, state, catalog, existing + rows)
+    # 旧台账可能没有档案快照，仍可合并回执；本轮有快照时同步刷新该基金的可见清单。
+    profile = read_checklist_profile(directory, code) if (directory / "fund-profiles.json").is_file() else None
+    result = publish_material_rows(directory, state, catalog, existing + rows)
+    if profile is not None:
+        save_fund_receipts_checklist(directory, code, profile, state["window"], result["day"], rows)
+    return result
 
 
 def identity(state):
@@ -199,8 +209,14 @@ def business_result(receipt, state, code):
                     and len(checked) == 1 and checked[0].get("fundCode") == code)
     scored = bool(rating_bound and rows[0].get("status") in {"SCORED", "RATED"}
                   and rows[0].get("score") is not None and checked[0].get("status") in {"SCORED", "RATED"})
+    coverage = (rows[0].get("scoreCoverage") or {}) if rating_bound else {}
+    dimension_points = rating_bound and any(row.get("score") is not None for row in rows[0].get("dimensions", []))
+    try:
+        dimension_partial = dimension_points and Decimal(str(coverage.get("pointWeight", "0"))) > 0
+    except (ArithmeticError, ValueError):
+        dimension_partial = False
     partial = bool(rating_bound and rows[0].get("status") == checked[0].get("status") == "PARTIAL"
-                   and rows[0].get("partialScore") is not None and rows[0].get("scoreCoverage"))
+                   and (rows[0].get("partialScore") is not None or dimension_partial))
     advice = receipt.get("advice", {}) if bound else {}
     items = advice.get("items", [])
     reference = len(items) == 1 and reference_advice_delivered(items[0])
@@ -216,8 +232,9 @@ def business_result(receipt, state, code):
                      and items[0].get("status") in {"READY", "QUALIFIED"})
     forecast_horizons = {row["horizon"] for row in periods if row.get("horizon") in HORIZONS
                          and (row.get("counts_as_dated_forecast") or (
-                             row["horizon"] == "M6_V1" and row.get("status") == "CONDITIONAL_SAVED"
-                             and row.get("direction_available") and row.get("record_ids")))}
+                             row.get("direction_available") and row.get("record_ids")
+                             and ((row["horizon"] == "M6_V1" and row.get("status") == "CONDITIONAL_SAVED")
+                                  or (row.get("status") == "ESTIMATED_SAVED" and row.get("estimated_end_date")))))}
     reviewed_no_direction = bool(
         scored and four and all(row.get("review_complete") and row.get("status") == "REVIEWED_ABSTAIN"
                                  and row.get("source_reasons") and not row.get("data_blocked") for row in periods)
@@ -332,6 +349,10 @@ class Commander:
             "ready_for_final_check": ready and storage_ok,
             "can_finish": ready and storage_ok and live_ok, "fund_count": len(funds),
             "live_verified": bool(live_ok), "verification_fingerprint": fingerprint,
+            **({"announcement_check": verified["announcement_check"]}
+               if live_bound and "announcement_check" in verified else {}),
+            **({"advice_body_verified": verified["advice_body_verified"]}
+               if live_bound and "advice_body_verified" in verified else {}),
             "next_action": "KEEP_ORIGINAL_PENDING" if expired else "REVIEW_ORIGINAL_STORAGE" if not storage_ok else
             "FINISH" if ready and live_ok else "VERIFY_FINAL" if ready else "CONTINUE",
             "original_storage": original_storage,

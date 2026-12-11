@@ -1,5 +1,6 @@
 """公开基金资料只读查询；只返回页面白名单字段，不暴露原文件路径或采集凭据。"""
 
+import json
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -7,12 +8,19 @@ from pathlib import Path
 from app.core.config import get_settings
 from app.services.fund_exposure_common import read
 from app.services.material_content import location_exists
+from app.services.material_file_access import physical_path
 
 
 @lru_cache(maxsize=8)
-def _snapshot(path: str, modified_ns: int | str) -> dict:
+def _snapshot(path: str, version: tuple[int, int, int, int] | str) -> dict:
     """同版本快照只校验一次，替换文件后自动失效；避免翻页时反复读取数万条资料。"""
     return read(Path(path))
+
+
+@lru_cache(maxsize=1)
+def _company_introductions() -> dict:
+    path = Path(__file__).resolve().parents[1] / "data" / "company_introductions.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def snapshot(code: str, *, reader=None) -> dict | None:
@@ -23,11 +31,15 @@ def snapshot(code: str, *, reader=None) -> dict | None:
         return reader(p) if location_exists(p) else None
     from app.services.material_content import managed, repository
 
-    if managed(p):
-        metadata = repository().metadata(path=p)
-        if metadata is not None:
-            return _snapshot(str(p.resolve()), metadata.source_hash)
-    return _snapshot(str(p.resolve()), p.stat().st_mtime_ns) if location_exists(p) else None
+    try:
+        info = physical_path(p).stat()
+    except FileNotFoundError:
+        metadata = repository().metadata(path=p) if managed(p) else None
+        return _snapshot(str(p.resolve()), metadata.source_hash) if metadata is not None else None
+
+    # 当前资料会原子替换，旧入库记录的摘要可能没有变化。用实际文件的身份和日期刷新页面缓存。
+    version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return _snapshot(str(p.resolve()), version)
 
 
 def overview(code: str, report_id: str | None = None, stock_code: str | None = None) -> dict:
@@ -50,6 +62,8 @@ def overview(code: str, report_id: str | None = None, stock_code: str | None = N
     company = next((c for c in data["companies"] if c["stockCode"] == stock_code), None) if stock_code else None
     if stock_code and company is None:
         raise ValueError("MATERIAL_COMPANY_NOT_FOUND")
+    if company is not None:
+        company = {**company, "introduction": _company_introductions().get(stock_code)}
     return {
         "available": True,
         "fundCode": code,

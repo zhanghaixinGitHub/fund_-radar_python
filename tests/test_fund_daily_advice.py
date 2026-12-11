@@ -89,6 +89,49 @@ def test_saved_report_is_not_current_when_authoritative_input_check_changed():
     assert row["applicability"] == "CHANGED"
 
 
+@pytest.mark.parametrize(("decision", "action"), [("HOLD", "继续持有，暂缓加仓"),
+                                                     ("REDUCE", "考虑减仓，先核对操作条件"),
+                                                     ("AVOID", "暂缓操作")])
+def test_single_fund_readback_requires_current_company_evidence_and_complete_body(decision, action):
+    evidence = {"fundCode": "008888", "releaseId": "release", "sourceCutoff": "2026-12-04T00:30:00+08:00",
+                "holdingAsOf": "2026-09-30", "coveragePct": "50.00",
+                "companies": [{"stockCode": str(index), "name": f"重仓公司{index}", "impact": "影响",
+                               "weightPct": "5.00", "reason": "经营回款经核实"} for index in range(10)]}
+    brief = {**evidence, "action": action, "reasons": ["当时事实"], "reconsider": "资金条件变化后复核"}
+    saved = {"fundCode": "008888", "strategyVersion": advice.VERSION, "reportId": "saved",
+             "adviceState": "READY", "decision": decision, "predictionSnapshot": {"adviceEvidence": evidence},
+             "adviceBrief": brief, "reassessmentConditions": [brief["reconsider"]],
+             "diagnosisSnapshot": {"disclosedOverlap": {"checked": False}}}
+    receipt = {"items": [{"fund_code": "008888", "report_id": "saved", "decision": decision,
+                          "advice_state": "READY", "status": "READY"}]}
+
+    class ReadConnection(Connection):
+        def execute(self, statement, parameters):
+            return SimpleNamespace(scalar_one_or_none=lambda: saved)
+
+    class ReadEngine(Engine):
+        def connect(self):
+            return ReadConnection()
+
+    backend = SimpleNamespace(settings=SimpleNamespace(core_service_base_url="http://local"),
+                              get=lambda url: {**saved, "applicability": "CURRENT"})
+    current = advice.read_saved_advice("owner", receipt, backend=backend, engine_factory=ReadEngine,
+                                      announcement_date="2026-12-04")[0]
+    stale = advice.read_saved_advice("owner", receipt, backend=backend, engine_factory=ReadEngine,
+                                    announcement_date="2026-12-05")[0]
+    assert current["announcement_evidence_current"]
+    assert current["advice_body_current"]
+    assert not stale["announcement_evidence_current"]
+    assert not stale["advice_body_current"]
+    for missing in ("adviceBrief", "diagnosisSnapshot", "reassessmentConditions"):
+        removed = saved.pop(missing)
+        partial = advice.read_saved_advice("owner", receipt, backend=backend, engine_factory=ReadEngine,
+                                          announcement_date="2026-12-04")[0]
+        assert partial["announcement_evidence_current"]
+        assert not partial["advice_body_current"]
+        saved[missing] = removed
+
+
 def test_one_fund_failure_does_not_prevent_other_funds_database_readback(monkeypatch):
     monkeypatch.setattr(advice, "owner_scope", lambda *args: ["001632", "006730"])
 

@@ -14,6 +14,7 @@ from app.models.fund import FundDividend, FundShareClass, NavDaily, SourceRegist
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
 from app.schemas.simulation_market import SimulationDividend, SimulationMarket, SimulationNav
 from app.services.fund_catalog_read import get_fund
+from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES, sync_official_nav
 from app.services.tushare_fund_sync import TushareFundSyncService
 
 logger = get_logger(__name__)
@@ -29,6 +30,23 @@ def unsupported_reason(fund) -> str | None:
     if fund.data_source != TUSHARE_SOURCE_CODE or not fund.unit_nav or fund.unit_nav <= 0:
         return "尚无可核验的同源单位净值。"
     return None
+
+
+def merge_nav_sources(rows):
+    selected = {}
+    for nav, source_code in rows:
+        current = selected.get(nav.nav_date)
+        if current is not None:
+            previous, _ = current
+            if previous.unit_nav != nav.unit_nav or (
+                previous.accumulated_nav is not None
+                and nav.accumulated_nav is not None
+                and previous.accumulated_nav != nav.accumulated_nav
+            ):
+                raise ValueError("OFFICIAL_NAV_PROVIDER_CONFLICT")
+        if current is None or source_code == DBFUND_SOURCE_CODE:
+            selected[nav.nav_date] = (nav, source_code)
+    return [selected[day] for day in sorted(selected)]
 
 
 @observe_market_read
@@ -47,18 +65,31 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
                     SourceRegistry.source_code == TUSHARE_SOURCE_CODE,
                 )
             )
+            source_codes = {TUSHARE_SOURCE_CODE}
+            if fund_code in OFFICIAL_NAV_CODES:
+                source_codes.add(DBFUND_SOURCE_CODE)
+            sources = dict(
+                session.execute(
+                    select(SourceRegistry.source_code, SourceRegistry.source_id).where(
+                        SourceRegistry.source_code.in_(source_codes)
+                    )
+                ).all()
+            )
         with market_stage("nav_history"):
-            navs = session.scalars(
-                select(NavDaily)
-                .where(
-                    NavDaily.fund_code == fund_code,
-                    NavDaily.source_id == source,
-                    NavDaily.nav_date >= start,
-                    NavDaily.nav_date <= end,
-                    NavDaily.unit_nav > 0,
-                )
-                .order_by(NavDaily.nav_date)
-            ).all()
+            navs = merge_nav_sources(
+                session.execute(
+                    select(NavDaily, SourceRegistry.source_code)
+                    .join(SourceRegistry, NavDaily.source_id == SourceRegistry.source_id)
+                    .where(
+                        NavDaily.fund_code == fund_code,
+                        NavDaily.source_id.in_(tuple(sources.values())),
+                        NavDaily.nav_date >= start,
+                        NavDaily.nav_date <= end,
+                        NavDaily.unit_nav > 0,
+                    )
+                    .order_by(NavDaily.nav_date)
+                ).all()
+            )
         with market_stage("dividends"):
             dividends = session.scalars(
                 select(FundDividend)
@@ -88,6 +119,7 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
             fund_name=fund.fund_name,
             supported=unsupported_reason(fund) is None,
             reason=unsupported_reason(fund),
+            source="+".join(sorted({source_code for _, source_code in navs})) or TUSHARE_SOURCE_CODE,
             navs=tuple(
                 SimulationNav(
                     nav_date=n.nav_date,
@@ -96,7 +128,7 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
                     announced_on=n.ann_date,
                     revision=n.content_hash,
                 )
-                for n in navs
+                for n, _ in navs
             ),
             dividends=tuple(
                 SimulationDividend(
@@ -163,12 +195,15 @@ def _refresh_one(code: str) -> None:
         # 避免场内基金放开下单后，因刷新被跳过而一直无法完成分红核验。
         if not ts_code:
             return
+        source_codes = {TUSHARE_SOURCE_CODE}
+        if code in OFFICIAL_NAV_CODES:
+            source_codes.add(DBFUND_SOURCE_CODE)
         last = session.scalar(
             select(NavDaily.nav_date)
             .join(SourceRegistry)
             .where(
                 NavDaily.fund_code == code,
-                SourceRegistry.source_code == TUSHARE_SOURCE_CODE,
+                SourceRegistry.source_code.in_(source_codes),
             )
             .order_by(NavDaily.nav_date.desc())
             .limit(1)
@@ -186,6 +221,11 @@ def _refresh_one(code: str) -> None:
         service = TushareFundSyncService()
         # 留出重叠窗口以发现近七天来源修正；缺失基线仅回填一年，仍由提交端校验支持范围。
         start = (last - timedelta(days=7)) if last else now.date() - timedelta(days=365)
+        if code in OFFICIAL_NAV_CODES:
+            try:
+                sync_official_nav(code, start, now.date())
+            except Exception:
+                logger.exception("simulation_market.refresh_market >>> official NAV failed, fund_code=%s", code)
         service.sync_market_nav_history((ts_code,), start_date=start, end_date=now.date())
         service.sync_market_dividends((ts_code,))
         with Session(get_engine()) as session, session.begin():

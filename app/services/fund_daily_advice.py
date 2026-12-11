@@ -1,6 +1,7 @@
 """每日建议的正式生成与数据库读回；只生成报告，不调用交易入口。"""
 
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import text
 
@@ -18,7 +19,51 @@ def reference_advice_delivered(row):
             and bool(row.get("missing")) and bool(row.get("reassessment_conditions")))
 
 
-def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engine):
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _nonnegative(value):
+    try:
+        number = Decimal(str(value))
+        return number.is_finite() and number >= 0
+    except InvalidOperation:
+        return False
+
+
+def _complete_advice_body(report, evidence):
+    brief = report.get("adviceBrief") or {}
+    action = {"HOLD": "继续持有", "REDUCE": "考虑减仓", "AVOID": "暂缓操作"}.get(report.get("decision"))
+    reasons = brief.get("reasons")
+    reconsider = brief.get("reconsider")
+    companies = brief.get("companies")
+    recent_events = brief.get("recentEvents")
+    overlap = (report.get("diagnosisSnapshot") or {}).get("disclosedOverlap") or {}
+    limits = report.get("executionConstraints")
+    return bool(
+        action and _nonblank(brief.get("action")) and brief["action"].startswith(action)
+        and isinstance(reasons, list) and reasons and all(map(_nonblank, reasons))
+        and _nonblank(reconsider) and reconsider in (report.get("reassessmentConditions") or [])
+        and brief.get("sourceCutoff") == evidence.get("sourceCutoff")
+        and _nonblank(brief.get("holdingAsOf")) and brief["holdingAsOf"] == evidence.get("holdingAsOf")
+        and _nonnegative(brief.get("coveragePct")) and brief["coveragePct"] == evidence.get("coveragePct")
+        and isinstance(companies, list) and len(companies) == 10 and companies == evidence.get("companies")
+        and all(isinstance(row, dict) and _nonnegative(row.get("weightPct"))
+                and all(_nonblank(row.get(field)) for field in ("stockCode", "name", "impact", "reason"))
+                for row in companies)
+        and len({row["stockCode"] for row in companies}) == 10
+        and recent_events == evidence.get("recentEvents")
+        and (recent_events is None or isinstance(recent_events, list) and all(
+            isinstance(row, dict) and all(_nonblank(row.get(field)) for field in ("publishedAt", "title", "impact", "url"))
+            for row in recent_events))
+        and (overlap.get("checked") is False or (overlap.get("checked") is True
+             and _nonblank(overlap.get("reportDate")) and _nonnegative(overlap.get("additionalAmount"))))
+        and (report.get("fundCode") == "008888"
+             or isinstance(limits, list) and limits and all(map(_nonblank, limits)))
+    )
+
+
+def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engine, announcement_date=None):
     """独立检查只读正式报告，绝不调用生成接口。"""
     engine, rows = engine_factory(), []
     try:
@@ -49,9 +94,19 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                         applicable = bool(live and live.get("reportId") == report_id and applicability == "CURRENT")
                     except Exception:
                         applicability = "READ_FAILED"
-                rows.append({"fund_code": code, "report_id": report_id, "read_back": matched,
-                             "inputs_current": applicable, "applicability": applicability,
-                             "status": item["status"]})
+                check = {"fund_code": code, "report_id": report_id, "read_back": matched,
+                         "inputs_current": applicable, "applicability": applicability, "status": item["status"]}
+                if announcement_date is not None:
+                    prediction = (value or {}).get("predictionSnapshot") or {}
+                    evidence = prediction.get("adviceEvidence") or {}
+                    check["announcement_evidence_current"] = bool(
+                        applicable and evidence.get("fundCode") == code and evidence.get("releaseId")
+                        and str(evidence.get("sourceCutoff", ""))[:10] == announcement_date
+                        and len(evidence.get("companies") or []) == 10
+                    )
+                    check["advice_body_current"] = (check["announcement_evidence_current"]
+                                                    and _complete_advice_body(value, evidence))
+                rows.append(check)
     finally:
         engine.dispose()
     return rows

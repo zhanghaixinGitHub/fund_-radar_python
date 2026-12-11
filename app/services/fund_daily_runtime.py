@@ -22,10 +22,12 @@ PROJECT = Path(__file__).resolve().parents[2]
 class LocalDailyBackend:
     """逐基金补件与正式结果读回；旧运行可查询已登记的同步作业。"""
 
-    def __init__(self, directory, core=Path(r"D:\Project-FullStack\workSpace01\02-java"), *, top_holdings=False):
+    def __init__(self, directory, core=Path(r"D:\Project-FullStack\workSpace01\02-java"), *,
+                 top_holdings=False, single_fund=None):
         self.directory, self.core = Path(directory), core
         self.active_block_file = None
         self.top_holdings = top_holdings
+        self.single_fund = single_fund
         self.scope_selection = None
         self.settings = get_settings()
         self.client = httpx.Client(
@@ -92,6 +94,35 @@ class LocalDailyBackend:
 
         return prepare_monthly(scope, self.directory)
 
+    def refresh_scheduled_market(self, scope):
+        from datetime import timedelta
+
+        from app.services.simulation_market import read_market, refresh_market, validate_registered_codes
+
+        checked_at = now()
+        codes = validate_registered_codes(tuple(scope))
+        refresh_market(codes)
+        items = []
+        for code in codes:
+            market = read_market(code, checked_at.date() - timedelta(days=14), checked_at.date())
+            nav_dates = sorted(nav.nav_date for nav in market.navs) if market else []
+            items.append({
+                "fund_code": code,
+                "status": market.refresh_status if market else "NOT_FOUND",
+                "source": market.source if market else None,
+                "latest_nav_date": nav_dates[-1].isoformat() if nav_dates else None,
+                "nav_dates": [value.isoformat() for value in nav_dates],
+                "message": market.refresh_message if market else "未找到基金。",
+            })
+        result = {
+            "checked_at": checked_at.isoformat(),
+            "scope": list(codes),
+            "status": "SUCCEEDED" if all(item["status"] == "SUCCEEDED" for item in items) else "PARTIAL_SUCCESS",
+            "items": items,
+        }
+        versioned_save(self.directory / "simulation-market-refresh.json", result)
+        return result
+
     def nav_input_hash(self, code):
         if is_midnight(self.window):
             return None
@@ -109,6 +140,52 @@ class LocalDailyBackend:
                 code, current_window["base_nav_date"], Path(output) / "base-nav-refresh"
             )
         return self.nav_refreshes[code]
+
+    def _notice_failures_reviewed(self, news, notice):
+        """转载失败时，只接受本轮逐件核过的管理人原件和无评分影响的结论。"""
+        from urllib.parse import urlsplit
+
+        from app.services.fund_daily_originals import LIMIT, RECEIPTS
+        from app.services.original_downloads import lookup_original, read_original_receipt
+
+        if news.get("status") != "PARTIAL_SUCCESS" or not notice:
+            return False
+        errors = news.get("errors") or []
+        observations = notice.get("observations")
+        if not isinstance(observations, dict):
+            return False
+        verified = observations.get("verified_notice_originals")
+        if not isinstance(verified, dict) or not errors or {row.get("article_id") for row in errors} != set(verified):
+            return False
+        for article, review in verified.items():
+            if not article or not isinstance(review, dict) or review.get("decision") != "NO_RATING_IMPACT":
+                return False
+            try:
+                request = review["request_hash"]
+                kind = review.get("kind", "pdf")
+                if kind == "html":
+                    # 华夏渠道提示仅以官方网页发布，需以公告地址读回同一份已登记原件。
+                    url = review["url"]
+                    parsed = urlsplit(url)
+                    if (parsed.scheme, parsed.netloc) != ("https", "www.chinaamc.com"):
+                        return False
+                    found = lookup_original(url, kind, LIMIT)
+                    if found is None or found[1]["request_hash"] != request:
+                        return False
+                    _, original = found
+                elif kind == "pdf":
+                    _, original = read_original_receipt(request, kind, LIMIT)
+                else:
+                    return False
+                registered = read(self.directory / RECEIPTS / (request + ".json"))
+                if not (
+                    original["sha256"] == review["sha256"]
+                    and all(original[key] == registered[key] for key in ("sha256", "file", "byte_count"))
+                ):
+                    return False
+            except (FileNotFoundError, KeyError, TypeError, ValueError):
+                return False
+        return True
 
     def advice(self, state, final):
         from datetime import date, timedelta
@@ -172,7 +249,7 @@ class LocalDailyBackend:
             return {"status": "SUCCEEDED", "scope": [], "reason": "EMPTY_HOLDINGS", "readback": []}
         workflow = MarketSyncWorkflow(scope_provider=lambda: [r for r in catalog if r["fund_code"] in codes])
         try:
-            checked_notices = set()
+            checked_notices = {}
             for child in terminal.get("children", ()):
                 items = (child.get("result_summary") or {}).get("items", [])
                 if child["job_type"] == "FUND_NEWS":
@@ -190,14 +267,14 @@ class LocalDailyBackend:
                             or receipt.get("day") != state["checked_at"][:10]):
                         continue
                     verified_fields = {
-                        row["field"] for row in receipt["items"]
+                        row["field"]: row for row in receipt["items"]
                         if row.get("required_date") == state["window"]["base_nav_date"]
                         and row.get("status") in VERIFIED_SOURCE_RESULTS and row.get("evidence_ref")
                     }
                     if "MATERIALS" in verified_fields:
                         workflow.material_results[code] = {"status": "SUCCEEDED", "gaps": []}
                     if "NOTICES" in verified_fields:
-                        checked_notices.add(code)
+                        checked_notices[code] = verified_fields["NOTICES"]
             from app.services.fund_market_review import pending_events
 
             # 同步中心的精简摘要不含事项正文；必须读取原公告台账，不能把字段缺失当作无事项。
@@ -209,7 +286,8 @@ class LocalDailyBackend:
                 # 旧子任务的失败回执保留，但不能继续遮蔽已完成的补办。
                 item["status"] = (
                     "SUCCEEDED"
-                    if news.get("status") == "SUCCEEDED"
+                    if (news.get("status") == "SUCCEEDED"
+                        or self._notice_failures_reviewed(news, checked_notices.get(code)))
                     and news.get("catalog_complete")
                     and news.get("coverage", {}).get("end", "") >= str(now().date())
                     and (state is None or code in checked_notices)
@@ -250,7 +328,14 @@ class LocalDailyBackend:
 
     def context(self):
         from app.commands.fund_prediction_followthrough import owner_scope
-        from app.services.fund_daily_scope import existing_scope, select_top_holdings, selected_codes
+        from app.services.fund_daily_scope import (
+            SINGLE_HOLDING,
+            SINGLE_RUN_NAME,
+            existing_scope,
+            select_single_holding,
+            select_top_holdings,
+            selected_codes,
+        )
 
         self.owner = json.loads((PROJECT / ".local-runs/automation-owner/account.json").read_text(encoding="utf-8"))[
             "owner_user_id"
@@ -262,13 +347,30 @@ class LocalDailyBackend:
             self.get(url)
         scope = owner_scope(self.settings, self.owner)
         state_path = self.directory / "run.json"
+        scoped_run = SINGLE_RUN_NAME.fullmatch(self.directory.name)
+        fund_code = scoped_run[1] if scoped_run else None
+        requested = getattr(self, "single_fund", None)
+        if requested and fund_code and requested != fund_code:
+            raise ValueError("DAILY_SINGLE_HOLDING_DIRECTORY_MISMATCH")
         if state_path.is_file():
             state = read(state_path)
             self.scope_selection = state.get("scope_selection")
+            requested_code = requested or fund_code
+            if requested_code and (not self.scope_selection or self.scope_selection.get("policy") != SINGLE_HOLDING
+                                   or self.scope_selection.get("fund_code") != requested_code):
+                raise ValueError("DAILY_SINGLE_HOLDING_DIRECTORY_MISMATCH")
             if self.scope_selection:
                 scope = existing_scope(state, self.owner, scope)
             elif self.top_holdings:
                 raise ValueError("DAILY_TOP_HOLDINGS_REQUIRES_NEW_RUN")
+        elif fund_code:
+            if requested != fund_code:
+                raise ValueError("DAILY_SINGLE_HOLDING_INITIALIZATION_REQUIRED")
+            self.scope_selection = select_single_holding(fund_code, scope)
+            scope = selected_codes(self.scope_selection)
+        elif requested:
+            self.scope_selection = select_single_holding(requested, scope)
+            scope = selected_codes(self.scope_selection)
         elif self.top_holdings:
             self.scope_selection = select_top_holdings(self.owner, scope)
             scope = selected_codes(self.scope_selection)
@@ -279,8 +381,32 @@ class LocalDailyBackend:
 
         clock = now()
         self.window = window(clock) if adoption() is not None else close_window(clock)
-        self.records = saved_records(self.owner, scope, self.window["target_nav_date"], self.core / ".env")
+        records = saved_records(self.owner, scope, self.window["target_nav_date"], self.core / ".env")
+        self.records = self.rerun_records(records)
         return clock.isoformat(), self.owner, scope, self.window
+
+    def rerun_records(self, records):
+        from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+        marker_path = self.directory / INDEPENDENT_RERUN_TICKET
+        if not marker_path.is_file():
+            return records
+        marker = read(marker_path)
+        if (marker.get("mode") != "AUTHORIZED_INDEPENDENT_RERUN"
+                or Path(marker.get("run_dir", "")).resolve() != self.directory.resolve()):
+            raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
+        source = Path(marker["source_run_dir"])
+        receipt_path = source / "fund-business" / marker["fund_code"] / "business-status.json"
+        original_receipt = read(receipt_path) if receipt_path.is_file() else {}
+        original_releases = {
+            str(record_id).split(":", 1)[0]
+            for row in original_receipt.get("periods", []) for record_id in row.get("record_ids", [])
+        }
+        return [
+            row for row in records
+            if str(row.get("release_id") or row.get("releaseId") or row.get("id", "")).split(":", 1)[0]
+            not in original_releases
+        ]
 
     def guard(self, output, blocked_file):
         self.blocked_file = blocked_file
@@ -641,7 +767,8 @@ class LocalDailyBackend:
             )
             return any(
                 row["horizon"] == horizon
-                and row["status"] in {"SAVED_AND_READ_BACK", "CONDITIONAL_SAVED", "REVIEWED_ABSTAIN"}
+                and row["status"] in {"SAVED_AND_READ_BACK", "CONDITIONAL_SAVED", "ESTIMATED_SAVED",
+                                      "REVIEWED_ABSTAIN"}
                 for row in result["horizons"]
             )
 

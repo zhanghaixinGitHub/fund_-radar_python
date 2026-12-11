@@ -1,0 +1,157 @@
+{
+  "fundCode": "008888",
+  "releaseId": "99b9a9b9-f533-4079-9d76-6edc499202e0",
+  "sourceCutoff": "2026-12-08T00:30:00+08:00",
+  "holdingAsOf": "2026-09-30",
+  "coveragePct": "64.56",
+  "market": {
+    "status": "CONFIRMED",
+    "assessment": "五日和二十日偏弱。国证芯片与159995正式净值连续三日同向下跌。12月7日指数跌2.88%，30只样本27只跌。三只同指数ETF仍净增2.96亿份，承接尚未扩散到多数股票。12月14日调样后复核广度。现阶段暂缓加仓。",
+    "refs": [
+      "INDEX_1207",
+      "ETF_NAV_1207",
+      "STOCKS_1207",
+      "ETF_FLOWS_1207",
+      "CNI_CHANGES",
+      "announcement:howell-acquisition-buyback"
+    ]
+  },
+  "operations": {
+    "status": "NOT_CONFIRMED",
+    "assessment": "中微、海光与拓荆前三季现金承压，合计约18.05%。拓荆前十月已有约6.54亿元关联销售，暂无新增实收证明。新回购获批、2027年额度待股东会。源杰现金管理授权与17.44亿元实签订单的实际交付和回款是两件事，未见订单延期。豪威的并购问询影响估值，但披露前十里的回款进一步恶化或重要订单延期仍未证实。",
+    "refs": [
+      "CASHUP",
+      "CASHDOWN",
+      "DISCLOSURE_1207",
+      "announcement:piotech-buy",
+      "announcement:piotech-2027-related",
+      "announcement:yuan-order",
+      "announcement:yuan-cash-management",
+      "announcement:howell-acquisition-buyback"
+    ]
+  },
+  "companies": [
+    {
+      "stockCode": "688256.SH",
+      "name": "寒武纪",
+      "weightPct": "8.27",
+      "impact": "短期估值压力仍大，半年看算力收入实际兑现。",
+      "reason": "12月7日跌0.59%，前三季收入增长106.76%，滚动市盈率约151.59倍。按新增交付、毛利和实收复核，近期目录未见最新交付数字。",
+      "refs": [
+        "STOCKS_1207",
+        "VALUATION_1207",
+        "announcement:cambricon"
+      ]
+    },
+    {
+      "stockCode": "002371.SZ",
+      "name": "北方华创",
+      "weightPct": "8.10",
+      "impact": "股价随设备股走弱，现有经营现金提供缓冲。",
+      "reason": "12月7日跌2.71%。前三季经营现金净流入55.91亿元，毛利率约从41.41%降至39.44%。核新设备验收、毛利和现金是否同步。",
+      "refs": [
+        "STOCKS_1207",
+        "CASHUP",
+        "announcement:naura"
+      ]
+    },
+    {
+      "stockCode": "688012.SH",
+      "name": "中微公司",
+      "weightPct": "7.35",
+      "impact": "实际回购提供局部支撑，二十日仍受回款影响。",
+      "reason": "12月7日跌3.20%。累计回购约3.09亿元，前三季经营现金净流出约1.05亿元且存货上升。待设备验收及回款新披露。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:amec",
+        "CASHDOWN"
+      ]
+    },
+    {
+      "stockCode": "603986.SH",
+      "name": "兆易创新",
+      "weightPct": "7.32",
+      "impact": "短期拖累较大，半年仍有存储销售与现金支撑。",
+      "reason": "12月7日跌5.77%。11月已披露累计回购约1.95亿元，注销待后续。前三季经营现金净流入101.24亿元，复核存储价格、销量及应收。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:giga",
+        "CASHUP"
+      ]
+    },
+    {
+      "stockCode": "688008.SH",
+      "name": "澜起科技",
+      "weightPct": "7.26",
+      "impact": "五日仍受互连芯片估值拖累，旧回购缓冲有限。",
+      "reason": "12月7日跌5.77%。约5亿元激励回购已完成。拟注销约676万股属于另一批。等注销登记和互连芯片实际收款。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:montage"
+      ]
+    },
+    {
+      "stockCode": "688981.SH",
+      "name": "中芯国际",
+      "weightPct": "7.09",
+      "impact": "港股月报影响很小，半年看晶圆出货和现金。",
+      "reason": "12月7日A股跌1.52%。11月港股实发增加71,554股。前三季经营现金净流入286.25亿元，资本开支付现291.42亿元，等毛利和现金余量新披露。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:smic-month",
+        "CASHUP"
+      ]
+    },
+    {
+      "stockCode": "688041.SH",
+      "name": "海光信息",
+      "weightPct": "6.79",
+      "impact": "真金白银回购能缓冲单股，现金压力仍影响二十日。",
+      "reason": "12月7日跌3.11%，此前累计已回购约5亿元。前三季经营现金从同期净流入22.55亿元转为净流出24.43亿元。若收款和存货周转改善再重评。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:hygon",
+        "CASHDOWN"
+      ]
+    },
+    {
+      "stockCode": "688498.SH",
+      "name": "源杰科技",
+      "weightPct": "4.91",
+      "impact": "五日拖累明显，已签订单继续给中期提供条件支撑。",
+      "reason": "12月7日跌7.70%。5亿元理财额度从2027年1月12日生效。17.44亿元订单已签，实际交付、验收和回款仍待后续。扩产费用及理财资金实际占用按披露判断。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:yuan-cash-management",
+        "announcement:yuan-order",
+        "announcement:yuan-capex"
+      ]
+    },
+    {
+      "stockCode": "688072.SH",
+      "name": "拓荆科技",
+      "weightPct": "3.90",
+      "impact": "暂有局部价格支撑，二十日看验收与回款。",
+      "reason": "12月7日逆势涨1.98%，盘后披露新回购2亿至3亿元方案，尚待成交。前十月关联销售约6.54亿元已发生，2027年销售额度20.56亿元待审。12月10日说明会关注实收，激励归属后再核实际摊薄。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:piotech-buy",
+        "announcement:piotech-2027-related",
+        "announcement:piotech-incentives",
+        "announcement:piotech-meeting",
+        "CASHDOWN"
+      ]
+    },
+    {
+      "stockCode": "300604.SZ",
+      "name": "长川科技",
+      "weightPct": "3.56",
+      "impact": "短期相对抗跌，实际回购规模较小。",
+      "reason": "12月7日涨0.23%。截至上轮公告累计实付约3103万元、约占股本0.026%。继续核测试设备订单的验收和实收。",
+      "refs": [
+        "STOCKS_1207",
+        "announcement:chang"
+      ]
+    }
+  ]
+}

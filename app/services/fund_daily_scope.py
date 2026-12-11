@@ -1,11 +1,25 @@
 """定时任务按“我的持仓”的市值排名；批次开始后沿用当时的名单。"""
 
+import re
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import text
 
 TOP_HOLDINGS = "TOP_10_HOLDINGS_BY_MARKET_VALUE"
+SINGLE_HOLDING = "SINGLE_HOLDING"
+SINGLE_RUN_NAME = re.compile(r"daily-prediction-[0-9]{8}-fund-([0-9]{6})")
 LIMIT = 10
+
+
+def single_run_name(at, fund_code):
+    if not re.fullmatch(r"[0-9]{6}", fund_code):
+        raise ValueError("DAILY_FUND_CODE_INVALID")
+    return f"daily-prediction-{at:%Y%m%d}-fund-{fund_code}"
+
+
+def select_single_holding(fund_code, held_codes):
+    return {"policy": SINGLE_HOLDING, "fund_code": fund_code,
+            "ranked": [{"fund_code": fund_code}] if fund_code in held_codes else []}
 
 
 def rank_holdings(positions, held_codes):
@@ -49,6 +63,12 @@ def selected_codes(selection):
 def existing_scope(state, owner, held_codes):
     selection = state["scope_selection"]
     codes = selected_codes(selection)
+    if selection.get("policy") == SINGLE_HOLDING:
+        code = selection["fund_code"]
+        if (state["owner_user_id"] != owner or codes != state["scope"]
+                or codes != selected_codes(select_single_holding(code, held_codes))):
+            raise ValueError("DAILY_SINGLE_HOLDING_SCOPE_CHANGED")
+        return codes
     if (state["owner_user_id"] != owner or selection.get("policy") != TOP_HOLDINGS
             or codes != state["scope"] or len(codes) != len(set(codes)) or len(codes) > LIMIT):
         raise ValueError("DAILY_TOP_HOLDINGS_RECEIPT_MISMATCH")

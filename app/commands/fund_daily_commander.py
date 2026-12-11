@@ -19,6 +19,7 @@ def verify_live(directory, state, backend):
     from app.commands.fund_daily_check import assess, read_supplement_check
     from app.services.fund_daily_advice import read_saved_advice
     from app.services.fund_daily_commander import aggregate_business, business_result, identity
+    from app.services.fund_daily_scope import SINGLE_HOLDING
     from app.services.fund_materials_store import versioned_save
 
     original_storage = audit_supplement_originals(directory)
@@ -81,7 +82,10 @@ def verify_live(directory, state, backend):
     versioned_save(directory / "run.json", state)
     assert_daily_budget(directory, now())
     followthrough = backend.guard(directory / "commander-followthrough.json", None)
-    advice = read_saved_advice(owner, state.get("advice", {}), backend=backend)
+    selection = state.get("scope_selection") or {}
+    check_announcements = selection.get("policy") == SINGLE_HOLDING and scope == ["008888"]
+    advice_options = {"announcement_date": at[:10]} if check_announcements else {}
+    advice = read_saved_advice(owner, state.get("advice", {}), backend=backend, **advice_options)
     final_at, final_owner, final_scope, final_window = backend.context()
     if (final_owner != owner or set(final_scope) != set(scope) or final_window != window or final_at[:10] != at[:10]):
         raise ValueError("COMMANDER_LIVE_CONTEXT_CHANGED")
@@ -91,6 +95,24 @@ def verify_live(directory, state, backend):
     if history_errors:
         result["issues"].append("HISTORY_CHECK_RETRY")
         result["status"] = "INCOMPLETE"
+    specialized_checks_ok = True
+    if check_announcements:
+        from app.services.fund_material_news import current as current_news
+
+        news = current_news("008888")
+        check = {"news_checked_today": str(news.get("checkedAt") or "")[:10] == at[:10],
+                 "advice_has_current_company_evidence": any(
+                     row.get("announcement_evidence_current") for row in advice)}
+        result["announcement_check"] = check
+        body_ok = any(row.get("fund_code") == "008888" and row.get("advice_body_current") for row in advice)
+        result["advice_body_verified"] = body_ok
+        if not all(check.values()):
+            result["issues"].append("ANNOUNCEMENTS_NOT_VERIFIED")
+        if not body_ok:
+            result["issues"].append("ADVICE_BODY_NOT_VERIFIED")
+        specialized_checks_ok = all(check.values()) and body_ok
+        if not specialized_checks_ok:
+            result["status"] = "INCOMPLETE"
     c = Commander(directory, state, now())
     original_storage = audit_supplement_originals(directory)
     if original_storage["status"] != "PASSED":
@@ -100,7 +122,7 @@ def verify_live(directory, state, backend):
         commander_identity=c.binding,
         commander_fingerprint=c.snapshot(original_storage=original_storage)["verification_fingerprint"],
         original_storage=original_storage,
-        holdings_results_verified=set(results) == set(scope) and all(
+        holdings_results_verified=specialized_checks_ok and set(results) == set(scope) and all(
             row["rating_delivered"] and row["predictions_delivered"] and row["advice_delivered"]
             for row in results.values()
         ) and not any(issue in {"OWNER_MISMATCH", "SCOPE_RECEIPT_MISMATCH", "PREDICTION_WINDOW_CHANGED",

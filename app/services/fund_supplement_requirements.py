@@ -101,7 +101,9 @@ def checklist_requirements(code, profile):
                 RATING_WINDOW, "对齐日收益和合同基准，记录实测截止日及沿用或默认状态", dimension="efficiency"),
             row("rating_return", "评分", "同类收益排名 · 一年总收益及三年年化收益",
                 f"{own_nav}；按基金报告核同指数联接 C 类及主题比较组，再查正式净值与分红",
-                RATING_WINDOW, "同日起止，保存比较名单、实际收益、名次和样本数", dimension="return"),
+                 RATING_WINDOW,
+                 "分窗口核 C 份额、跟踪指数和净值历史是否完整。按评分规则确认主题组资格，保存实际收益、组别、名次和样本数",
+                 dimension="return"),
             row("rating_risk", "评分", "下跌风险 · 各合同基准和本基金三年最大跌幅",
                 f"{own_nav}；{benchmark_source}；中证指数 https://www.csindex.com.cn/",
                 RATING_WINDOW, "相同合同基准去重，核对各最大跌幅起止日", dimension="risk"),
@@ -128,8 +130,20 @@ def checklist_requirements(code, profile):
     )
     for horizon, period in zip(CYCLES, cycle_defaults, strict=True):
         detail = focus.get("cycles", {}).get(horizon) or period
+        source = market
+        verification = "对齐市场和基金估值日、公开时点、来源身份和持仓。留可验证的主要依据及反证"
+        if chip_rating and horizon == "T5_V1":
+            source += ("；深交所基金规模披露 https://www.szse.cn/，按 159995、159801、159813 分别查份额"
+                       f"；{SHARE_API} 交叉核对")
+            period = "取截点前最近已结束且已公开的多日量价和份额。按预测窗口评估截点前已公告的后续催化和反证"
+            verification = (
+                "核各 ETF 当时实际跟踪的指数、日期、份额单位和公开时间。"
+                "逐只记录日变化及同口径合计，区分净增放缓与净减。缺值或初步数据如实注明。结合板块广度和成交判断"
+            )
+        elif chip_rating and horizon == "T20_V1":
+            period = "回查截点前已经公开的经营事实，并判断已公告的后续验证事项是否落在正式或预计窗口内"
         rows.append(row("prediction_" + horizon.lower(), "四周期预测", f"{CYCLE_NAMES[horizon]} · {detail}",
-                        market, period, "对齐市场和基金估值日、公开时点、来源身份和持仓。留可验证的主要依据及反证",
+                         source, period, verification,
                         horizons=(horizon,)))
     rows.append(row(
         "prediction_exposure", "四周期预测", "最新公开投向、主要持仓或指数权重及代表范围",

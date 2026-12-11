@@ -69,6 +69,17 @@ def test_conditional_and_abstain_save_are_not_dated_direction_success():
     assert [r["counts_as_dated_forecast"] for r in result["horizons"]] == [True, False, False, False]
 
 
+def test_estimated_date_is_a_saved_direction_without_an_official_valuation_date():
+    estimate = record("T20_V1", record_kind="ESTIMATED_OUTLOOK", end_date=None,
+                      estimated_end_date="2027-01-04", ex_ante_eligible=False, decision="DOWN")
+    result = v2.verify_outputs("002112", WINDOW, [estimate], materials_input_hash="current-material")
+    period = next(row for row in result["horizons"] if row["horizon"] == "T20_V1")
+    assert period["status"] == "ESTIMATED_SAVED"
+    assert period["direction_available"] and period["review_complete"]
+    assert period["estimated_end_date"] == "2027-01-04"
+    assert not period["counts_as_dated_forecast"] and not period["eligible_for_accuracy"]
+
+
 def test_reviewed_source_block_is_kept_separate_from_economic_abstention():
     rows = [record(decision="ABSTAIN", source_decision="BLOCKED", source_reason="真实基准净值尚未披露")]
     result = v2.verify_outputs("002112", WINDOW, rows, materials_input_hash="current-material")

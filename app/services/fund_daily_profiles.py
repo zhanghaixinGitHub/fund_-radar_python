@@ -116,18 +116,22 @@ def confirmed_us_exception(code, day, contract):
 def _analysis_rule_lines(rules):
     rules = rules or {}
     predictions = rules.get("prediction") or {}
+    announcements = rules.get("announcements", ())
+    presentation = rules.get("presentation", ())
     pending_note = [] if complete_analysis_rules(rules) else [
         "", "本份额专属规则待补齐。未登记的部分先按下列通用规则及本份额已核实的资料执行。",
     ]
     return [
         *pending_note,
         "", "### 评分规则", "", *(f"- {rule}" for rule in (rules.get("rating") or GENERAL_RATING_RULES)),
+        *(["", "### 公告与动态规则", "", *(f"- {rule}" for rule in announcements)] if announcements else []),
         "", "### 四周期预测规则", "",
         f"- **跨年预计目标日**　{CROSS_YEAR_DATE_RULE}",
         *(f"- {rule}" for rule in rules.get("prediction_basis", ())),
         *(f"- **{label}**　{predictions.get(horizon) or GENERAL_PREDICTION_RULES[horizon]}"
           for horizon, label in HORIZON_LABELS.items()),
         "", "### 建议规则", "", *(f"- {rule}" for rule in (rules.get("advice") or GENERAL_ADVICE_RULES)),
+        *(["", "### 页面展示与验收", "", *(f"- {rule}" for rule in presentation)] if presentation else []),
     ]
 
 
@@ -139,7 +143,9 @@ def checklist_rule_block(rules):
         guidance = (
             "- 评分先锁定本 C 份额和最近完整评分月，分别记录五项输入、来源日期与取值状态。"
             "经理、稳定性和流动性资料继续用于核对产品事项和持有诊断。",
-            *guidance[1:],
+            guidance[1],
+            "- 建议按本人确认的偏好选周期，分别落实现有份额和新增投入的判断。"
+            "减仓条件按下方本基金规则逐条核对，已确认的亏损限制、用款和实际交易限制优先。",
         )
     return "\n".join(["", CHECKLIST_RULE_HEADING, "", *guidance, *_analysis_rule_lines(rules), ""])
 
@@ -373,6 +379,10 @@ def save_fund_checklist(
         document += checklist_rule_block(rules)
     if detailed and (appendix := round_appendix(folder, run_directory, code, day, window, pending_index)):
         document += "\n".join(appendix)
+    # 单基金试点的核验记录与批次状态一起显示，后续刷新清单时保留。
+    pilot_note = folder / f"{code}.pilot-note.md"
+    if pilot_note.is_file():
+        document = document.rstrip() + "\n\n" + pilot_note.read_text(encoding="utf-8").strip() + "\n"
     _publish(folder / f"{code}.md", document.encode("utf-8"), replace=True)
     if detailed:
         return sum(len(item_tasks) for rows in pending_index.values() for _, _, item_tasks, _ in rows)
@@ -384,6 +394,22 @@ def fund_checklist_directory(directory):
 
     root = directory if (directory / INDEPENDENT_RERUN_TICKET).is_file() else directory.parent
     return root / "fund-supplements"
+
+
+def read_checklist_profile(directory, code):
+    saved = read(directory / "fund-profiles.json")[code]
+    configured = {key: value for key, value in profiles().get(code, {}).items() if value is not None}
+    return holding_checklist_profile({**saved, **configured})
+
+
+def save_fund_receipts_checklist(directory, code, profile, window, day, rows):
+    """把已合并的逐项回执显示在开工清单上，保留证据链接和待补原因。"""
+    verified = {row["field"]: row for row in rows if row["status"] in VERIFIED_SOURCE_RESULTS}
+    tasks = [{**row, "source_review": row} for row in rows if row["status"] not in VERIFIED_SOURCE_RESULTS]
+    return save_fund_checklist(
+        fund_checklist_directory(directory), code, profile, window,
+        day, tasks, set(verified), verified=verified, run_directory=directory,
+    )
 
 
 def reset_fund_checklists(directory, records, window, day):

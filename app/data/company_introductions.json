@@ -1,0 +1,102 @@
+{
+  "688256.SH": {
+    "summary": "寒武纪研发人工智能芯片和配套软件，为云端服务器及靠近设备的本地计算提供算力。这些产品可以用来训练人工智能模型，也能运行训练好的模型。",
+    "sourceName": "寒武纪官网",
+    "sourceUrl": "https://www.cambricon.com/index.php?a=lists&c=index&catid=7&m=content"
+  },
+  "002371.SZ": {
+    "summary": "北方华创生产芯片制造设备，比如用来刻蚀芯片图案、在晶圆上形成薄膜的设备。公司也做真空及新能源装备和精密电子元器件。",
+    "sourceName": "北方华创官网",
+    "sourceUrl": "https://www.naura.com/about/"
+  },
+  "688012.SH": {
+    "summary": "中微公司做半导体制造设备。它的刻蚀设备帮助芯片厂在晶圆上加工微小图案，也提供制造薄膜、发光二极管和功率器件所用的设备。",
+    "sourceName": "中微公司 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-31/1225062431.PDF"
+  },
+  "603986.SH": {
+    "summary": "兆易创新设计和销售芯片，产品包括保存数据的存储芯片、控制设备运行的微控制器，以及传感器和模拟芯片。产品用在消费电子、工业设备和汽车等领域。",
+    "sourceName": "兆易创新 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-31/1225061352.PDF#page=109"
+  },
+  "688008.SH": {
+    "summary": "澜起科技设计服务器用的互连芯片，帮助内存、处理器和其他部件稳定传输数据。公司也提供津逮服务器平台，业务主要面向云计算和人工智能基础设施。",
+    "sourceName": "澜起科技官网",
+    "sourceUrl": "https://www.montage-tech.com/cn/About_Montage"
+  },
+  "688981.SH": {
+    "summary": "中芯国际主要做晶圆代工，也就是按客户的设计，把电路做在晶圆上，供后续切割和封装成芯片。",
+    "sourceName": "中芯国际 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-27/1225037057.PDF"
+  },
+  "688041.SH": {
+    "summary": "海光信息研发面向服务器和工作站的通用处理器，也做用于加速人工智能和科学计算的芯片。产品用在云计算、数据中心等场景。",
+    "sourceName": "海光信息 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-04-08/1225083088.PDF#page=13"
+  },
+  "688498.SH": {
+    "summary": "源杰科技设计和制造用于光通信的激光器芯片。这些芯片能发出用于传输数据的光，主要用在光纤接入、移动通信和数据中心。",
+    "sourceName": "源杰科技 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-25/1225028582.PDF"
+  },
+  "688072.SH": {
+    "summary": "拓荆科技做芯片制造设备，主要用于在晶圆上形成很薄的材料层。公司也提供把晶圆或芯片精密连接起来的设备，用于把多层电路集成到一起。",
+    "sourceName": "拓荆科技官网",
+    "sourceUrl": "https://piotech.cn/index.php/About/about"
+  },
+  "300604.SZ": {
+    "summary": "长川科技生产芯片测试设备。测试机用来检查芯片的电性能，分选机负责把芯片送去测试，再按测试结果分拣。",
+    "sourceName": "长川科技 2025 年年度报告摘要",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-04-25/1225193260.PDF#page=2"
+  },
+  "002281.SZ": {
+    "summary": "光迅科技做光通信芯片、器件和模块，帮助通信设备通过光纤发送和接收数据。产品用于电信网络、宽带接入和数据中心。",
+    "sourceName": "光迅科技 2025 年年度报告",
+    "sourceUrl": "https://www.accelink.com/upload/1/cms/20260427/1777270551534.pdf#page=14"
+  },
+  "002384.SZ": {
+    "summary": "东山精密生产电路板、精密零部件、显示模组和光模块。这些产品用在消费电子、汽车、通信设备和数据中心等领域。",
+    "sourceName": "东山精密官网",
+    "sourceUrl": "https://cn.dsbj.com/Cn/Index/pageView/catid/22.html"
+  },
+  "300308.SZ": {
+    "summary": "中际旭创主要做高速光模块。这类产品装在交换机等设备上，把电信号转成光信号并接收光信号，帮助云计算和人工智能数据中心高速传输数据。",
+    "sourceName": "中际旭创官网",
+    "sourceUrl": "https://hrzp.innolight.com/index.php/index/index/about.html"
+  },
+  "300394.SZ": {
+    "summary": "天孚通信为光模块和光纤通信设备提供光学零件和组件，也提供组装与测试服务。产品可用于数据中心、光纤通信和激光雷达等领域。",
+    "sourceName": "天孚通信官网",
+    "sourceUrl": "https://www.tfcsz.com/about.html"
+  },
+  "300502.SZ": {
+    "summary": "新易盛主要研发和生产高速光模块，帮助数据中心的服务器和交换机通过光纤传输数据。公司也为电信网络提供光通信产品。",
+    "sourceName": "新易盛 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-04-24/1225172598.PDF#page=12"
+  },
+  "300548.SZ": {
+    "summary": "长芯博创做光通信器件，产品包括光模块、光缆以及把光信号分到多根光纤的分路器。客户用这些产品建设宽带网络和连接数据中心设备。",
+    "sourceName": "长芯博创 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-28/1225045047.PDF#page=11"
+  },
+  "300570.SZ": {
+    "summary": "太辰光生产光纤连接器等器件，帮助数据中心和电信网络连接光纤、传输数据。公司也做用光纤感测环境变化的产品。",
+    "sourceName": "太辰光 2025 年年度报告",
+    "sourceUrl": "https://static.cninfo.com.cn/finalpage/2026-03-31/1225061015.PDF"
+  },
+  "300620.SZ": {
+    "summary": "光库科技做光纤器件和光通信器件。这些零件负责引导或控制光信号，用在工业光纤激光器、光纤网络和数据中心等设备里。",
+    "sourceName": "光库科技官网",
+    "sourceUrl": "https://www.afrlaser.com/"
+  },
+  "688167.SH": {
+    "summary": "炬光科技做激光光源以及用来调整光束的精密光学零件，也制造把这些零件组合起来的模块。产品服务于半导体加工、光通信和消费电子等领域。",
+    "sourceName": "炬光科技官网",
+    "sourceUrl": "https://focuslight.com/about/company/?lang=cn"
+  },
+  "688668.SH": {
+    "summary": "鼎通科技研发和制造高速通信连接器及其零件，也做新能源汽车连接器。前者帮助服务器和交换机传输信号，后者用于电池和汽车控制系统的电气连接。",
+    "sourceName": "鼎通科技官网",
+    "sourceUrl": "https://www.dingtong.net.cn/"
+  }
+}

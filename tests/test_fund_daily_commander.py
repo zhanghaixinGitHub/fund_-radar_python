@@ -191,6 +191,10 @@ def test_verified_reference_outputs_allow_finish_with_material_backlog(tmp_path)
     row["ratings"]["newRule"]["items"][0]["status"] = "PARTIAL"
     row["periods"][-1].update(status="CONDITIONAL_SAVED", counts_as_dated_forecast=False,
                               direction_available=True, record_ids=["half-year"])
+    next(p for p in row["periods"] if p["horizon"] == "T20_V1").update(
+        status="ESTIMATED_SAVED", counts_as_dated_forecast=False, direction_available=True,
+        record_ids=["twenty-day"], estimated_end_date="2027-01-04",
+    )
     row["advice"]["items"][0].update(status="QUALIFIED", advice_state="QUALIFIED",
                                      decision="REDUCE", missing=[],
                                      execution_constraints=["基准日正式净值用于到期核对预测。"])
@@ -205,6 +209,19 @@ def test_verified_reference_outputs_allow_finish_with_material_backlog(tmp_path)
     assert result["can_finish"]
     for output in ("rating", "predictions", "advice"):
         assert result[output + "_delivered"] == 1 and result[output + "_complete"] == 0
+
+
+def test_dimension_only_partial_rating_is_delivered_without_inventing_an_aggregate():
+    s = state(["000001"])
+    row = receipt(s, "000001")
+    row["ratings"]["readback"][0].update(
+        status="PARTIAL", score=None, partialScore=None,
+        scoreCoverage={"pointWeight": "35", "missingWeight": "65"},
+        dimensions=[{"name": "目标执行", "score": "75"}, {"name": "收益能力", "score": None}],
+    )
+    row["ratings"]["newRule"]["items"][0].update(status="PARTIAL", pointWeight="35")
+    result = business_result(row, s, "000001")
+    assert result["rating_delivered"] and not result["rating_complete"]
 
 
 def test_avoid_increasing_can_be_delivered_but_does_not_close_the_input_gaps():
@@ -238,12 +255,15 @@ def test_business_dependencies_do_not_block_entering_single_fund_business(tmp_pa
 
 def test_initialized_ledger_is_auditable_and_evidence_change_is_returned(tmp_path, monkeypatch):
     from app.commands import fund_daily_check
-    from app.services import material_content
+    from app.services import fund_daily_profiles, material_content
     from app.services.fund_daily_commander import initialize_material_ledger
 
     s = state(["000001"])
     task = {"fund_code": "000001", "field": "NAV", "required_date": "2026-11-23"}
     monkeypatch.setattr(fund_daily_check, "PROJECT", tmp_path)
+    checklists = tmp_path / "checklists"
+    monkeypatch.setattr(fund_daily_profiles, "fund_checklist_directory", lambda _: checklists)
+    versioned_save(tmp_path / "fund-profiles.json", {"000001": {"name": "测试基金", "template": "domestic"}})
     monkeypatch.setattr(material_content, "source_bytes", lambda path: (
         b"cached parsed text" if path.name == "official.json" else path.read_bytes()
     ))
@@ -265,6 +285,8 @@ def test_initialized_ledger_is_auditable_and_evidence_change_is_returned(tmp_pat
         "evidence_ref": str(proof), "evidence_sha256": sha256(proof.read_bytes()).hexdigest()}]}
     merge_worker_receipt(tmp_path, s, package, project=tmp_path)
     assert fund_daily_check.read_supplement_work(tmp_path, s, AT)["counts"] == {"NEW_VERIFIED": 1}
+    checklist = (checklists / "000001.md").read_text(encoding="utf-8")
+    assert "✅ **已核实** · 本轮补齐 · [核对依据](../official.json)" in checklist
     proof.write_text('{"nav": 9.9}', encoding="utf-8")
     assert fund_daily_check.read_supplement_work(tmp_path, s, AT)["counts"] == {"CONTINUE": 1}
 
@@ -440,18 +462,25 @@ def test_single_fund_business_only_publishes_a_valid_review(tmp_path, monkeypatc
     assert read(tmp_path / "fund-business/000001/business-status.json")["identity"]["scope"] == s["scope"]
 
 
-@pytest.mark.parametrize("advice_current", [True, False])
-@pytest.mark.parametrize("history_status", ["pending", "ready", "unavailable"])
+@pytest.mark.parametrize(("code", "advice_current", "history_status", "body_verified"), [
+    ("000001", current, history, None)
+    for current in (True, False) for history in ("pending", "ready", "unavailable")
+] + [("008888", True, "ready", valid) for valid in (True, False)])
 def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp_path, monkeypatch, advice_current,
-                                                                              history_status):
+                                                                              history_status, code, body_verified):
     from app.commands import fund_daily_check
     from app.commands import fund_daily_commander as command
     from app.services import fund_daily_advice
     from app.services.direction_1d_protocol import digest
     from app.services.fund_daily_commander import initialize_material_ledger
+    from app.services.fund_daily_scope import select_single_holding
+    from app.services import fund_material_news
 
-    s = state(["000001"])
+    s = state([code])
     s.update(scope_hash=digest(s["scope"]), workflow_version="HOLDINGS_END_TO_END_V1")
+    if code == "008888":
+        s["scope_selection"] = select_single_holding(code, [code])
+        monkeypatch.setattr(fund_material_news, "current", lambda _: {"checkedAt": AT.isoformat()})
     monkeypatch.setattr(fund_daily_check, "PROJECT", tmp_path)
     monkeypatch.setattr(command, "now", lambda: AT)
 
@@ -460,19 +489,19 @@ def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp
 
         def prepare(self, current):
             versioned_save(tmp_path / "supplement-catalog.json", {"job_id": "same-run", "window": s["window"],
-                "tasks": [{"fund_code": "000001", "field": "NAV", "required_date": "2026-11-23"}]})
+                "tasks": [{"fund_code": code, "field": "NAV", "required_date": "2026-11-23"}]})
 
     initialize_material_ledger(tmp_path, s, Supplements())
     proof = tmp_path / "official.json"
     proof.write_text('{"nav": 1.1}', encoding="utf-8")
-    merge_worker_receipt(tmp_path, s, {"identity": identity(s), "fund_code": "000001", "reviewed_by": "commander",
-        "items": [{"fund_code": "000001", "field": "NAV", "required_date": "2026-11-23", "status": "NEW_VERIFIED",
+    merge_worker_receipt(tmp_path, s, {"identity": identity(s), "fund_code": code, "reviewed_by": "commander",
+        "items": [{"fund_code": code, "field": "NAV", "required_date": "2026-11-23", "status": "NEW_VERIFIED",
                    "summary": "正式净值", "attempted_source": "官方", "attempted_at": AT.isoformat(),
                    "next_source": "版本变化后重查", "observations": {"nav": 1.1}, "evidence_ref": str(proof),
                    "evidence_sha256": sha256(proof.read_bytes()).hexdigest()}]}, project=tmp_path)
-    r = receipt(s, "000001")
+    r = receipt(s, code)
     r["ratings"]["readback"][0]["asOfDate"] = "2026-10-31"
-    versioned_save(tmp_path / "fund-business/000001/business-status.json", r)
+    versioned_save(tmp_path / f"fund-business/{code}/business-status.json", r)
     counts = dict(total=0, completed=0, checked=0, created=0, pending=0, failed=0, remaining=0)
 
     class LiveBackend:
@@ -502,16 +531,20 @@ def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp
                     "owner_user_id": "owner", "window": s["window"]}
 
     monkeypatch.setattr(fund_daily_advice, "read_saved_advice", lambda *a, **kw: [{
-        "fund_code": "000001", "read_back": True, "inputs_current": advice_current}])
+        "fund_code": code, "read_back": True, "inputs_current": advice_current,
+        "announcement_evidence_current": True, "advice_body_current": body_verified}])
     command.verify_live(tmp_path, s, LiveBackend())
     c = Commander(tmp_path, s, AT)
-    c.change("accept", code="000001")
+    c.change("accept", code=code)
     result = c.change("finish")
-    assert result["can_finish"] is advice_current
-    assert read(tmp_path / "run.json")["scope"] == ["000001"]
+    deliverable = advice_current and body_verified is not False
+    assert result["can_finish"] is deliverable
+    assert read(tmp_path / "run.json")["scope"] == [code]
     check = read(tmp_path / "commander-live-check.json")
-    assert check["holdings_results_verified"] is advice_current
-    assert (check["status"] == "SUCCEEDED") is (advice_current and history_status == "ready")
+    assert check["holdings_results_verified"] is deliverable
+    assert (check["status"] == "SUCCEEDED") is (deliverable and history_status == "ready")
     assert bool(check["history_retry"]) is (history_status == "unavailable")
     if not advice_current:
         assert "ADVICE_INPUTS_CHANGED_OR_UNVERIFIED" in check["issues"]
+    if body_verified is False:
+        assert "ADVICE_BODY_NOT_VERIFIED" in check["issues"]

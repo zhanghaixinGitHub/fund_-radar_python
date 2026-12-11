@@ -4,7 +4,8 @@ import importlib.util
 import json
 import sys
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -313,6 +314,41 @@ def test_history_keeps_dates_revisions_and_cursor_ties_without_private_archive(r
     assert all("archive" not in v and v["fundCode"] == "016008" for v in seen)
     with pytest.raises(ValueError):
         service.review_history("016008", before=at)
+
+
+def test_daily_history_compares_exact_official_nav_only_for_ended_forecasts():
+    period = {"horizonId": "T1", "kind": "DATED_ANALYSIS", "originallyForecast": True,
+              "baseNavDate": "2026-12-01", "startDate": "2026-12-03", "endDate": "2026-12-03",
+              "decision": "DOWN"}
+    clock = datetime.fromisoformat("2026-12-04T09:00:00+08:00")
+    published = "2026-12-02T00:47:20+08:00"
+    def history_period(**changes):
+        return service.public_view({"marketAsOf": "2026-12-02", "periods": [dict(period, **changes)]},
+                                   published, clock=clock)
+
+    match = history_period()
+    mismatch = history_period(decision="UP")
+    missing = history_period(startDate="2026-12-02", endDate="2026-12-02")
+    missing["marketAsOf"] = "2026-11-30"
+    hindsight = history_period(originallyForecast=False)
+    estimated = history_period(endDateBasis="ESTIMATED")
+    upcoming = history_period(startDate="2026-12-04", endDate="2026-12-04")
+    longer = history_period(horizonId="T5_V1")
+
+    def query(_, params):
+        assert params == {"code": "008888", "dates": [date(2026, 11, 30), date(2026, 12, 2), date(2026, 12, 3)],
+                          "today": date(2026, 12, 4)}
+        rows = [(date(2026, 12, 2), Decimal("1.6137")), (date(2026, 12, 3), Decimal("1.5885"))]
+        return SimpleNamespace(tuples=lambda: SimpleNamespace(all=lambda: rows))
+
+    service._attach_daily_history_outcomes(SimpleNamespace(execute=query), "008888",
+        [match, mismatch, missing, hindsight, estimated, upcoming, longer], clock)
+    assert match["periods"][0]["historyOutcome"] == {
+        "status": "CHECKED", "matches": True, "actualDirection": "DOWN", "navReturn": "-0.015616285555",
+    }
+    assert mismatch["periods"][0]["historyOutcome"]["matches"] is False
+    assert missing["periods"][0]["historyOutcome"] == {"status": "WAITING_NAV"}
+    assert all("historyOutcome" not in v["periods"][0] for v in (hindsight, estimated, upcoming, longer))
 
 
 def test_append_only_idempotence_and_per_fund_latest_keeps_other_funds(strict_trial, release_db):

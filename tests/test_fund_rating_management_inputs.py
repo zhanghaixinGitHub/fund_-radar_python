@@ -354,6 +354,30 @@ def test_partial_manager_event_requires_own_recomputed_dimension(monkeypatch, da
     assert _partial_manager_reviewed(bundle, item, sha) is (damage is None)
 
 
+@pytest.mark.parametrize("damage", [None, "unrelated_event", "source", "article", "interval"])
+def test_partial_contract_event_requires_segmented_execution_replay(monkeypatch, damage):
+    from app.services import fund_rating_reviewed_snapshot as snapshot
+    from app.services.fund_market_review import _partial_contract_reviewed
+
+    sha = "b" * 64
+    article = "AN202611301832175803"
+    item = {"entry": {"title": "某基金基金合同", "id": article}}
+    raw = {"sources": {sha: {}}, "selected_dimensions": ["efficiency"],
+           "execution_originals": {"contract_periods": [{"contract_ref": sha, "contract_article_id": article}]}}
+    bundle = {"active_r5_partial_calculation": {"inputs": raw}}
+    monkeypatch.setattr(snapshot, "validate_sources", lambda *_: None)
+    monkeypatch.setattr(snapshot, "calculate", lambda *_: {
+        "dimensions": {"execution": {"candidate": None if damage == "interval" else "75"}}
+    })
+    if damage == "unrelated_event":
+        item["entry"]["title"] = "基金暂停赎回公告"
+    elif damage == "source":
+        raw["sources"] = {}
+    elif damage == "article":
+        raw["execution_originals"]["contract_periods"][0]["contract_article_id"] = "AN202611301832175804"
+    assert _partial_contract_reviewed(bundle, item, sha) is (damage is None)
+
+
 @pytest.mark.parametrize("damage", [None, "other_product", "other_share", "other_trustee"])
 def test_common_manager_does_not_authorize_borrowing_another_fund_role(inputs, damage):
     raw, root, company = inputs

@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal as D
 
 from app.services.fund_rating_active_execution import _assets, _stocks, _section, MONEY
-from app.services.fund_rating_thematic_source import RawArchive, plain, require
+from app.services.fund_rating_thematic_source import RawArchive, iso, plain, require
 
 VERSION = "R5_002112_COMBINED_ISSUER_EXECUTION_ORIGINALS_V1"
 
@@ -66,26 +66,74 @@ def _bond_rows(body, full):
             for m in re.finditer(r"(?:^|\n)\s*\d+\s+(\d{6})\s+(.+?)\s+(" + MONEY + r")\s+[\d.]+", tail)]
 
 
+def _review_contracts(source, inputs):
+    spec = inputs["execution_originals"]
+    clauses = ["股票占基金资产的比例为0-95%", "不低于基金资产的5%",
+               "本基金持有一家公司发行的证券,其市值不超过基金资产净值的10%",
+               "到期日在一年以内的政府债券不低于基金资产净值的5%", "现金不包括结算备付金、存出保证金、应收申购款"]
+    periods = spec.get("contract_periods")
+    if not periods:
+        contract = plain(source.body(spec["contract_ref"]))
+        require(all(plain(x) in contract for x in clauses), "002112_EXEC_ACTUAL_CONTRACT")
+        require(source.sources[spec["contract_ref"]]["published_on"] <= spec["effective_from"]
+                and spec["effective_from"] <= "2023-09-30", "002112_EXEC_EFFECTIVE_CONTRACT")
+        effective = plain(source.body(spec["effective_notice_ref"]))
+        require(inputs["legal_name"] in effective and "上述修改自2021年7月2日起生效" in effective,
+                "002112_EXEC_EFFECTIVE_NOTICE")
+        return [], set(), spec["effective_from"]
+    require(isinstance(periods, list) and 2 <= len(periods) <= 8, "002112_EXEC_CONTRACT_PERIODS")
+    reviews, catalog_ids, previous = [], set(), None
+    report_dates = [*spec["quarters"], *spec["full_reports"]]
+    for period in periods:
+        start = iso(period["effective_from"])
+        require(previous is None or previous < start <= inputs["as_of_date"], "002112_EXEC_CONTRACT_PERIOD_ORDER")
+        previous = start
+        contract_ref, notice_ref = period["contract_ref"], period["effective_notice_ref"]
+        source.original(contract_ref)
+        source.original(notice_ref)
+        contract = plain(source.body(contract_ref))
+        effective = plain(source.body(notice_ref))
+        require(inputs["legal_name"] in contract[:20000] and inputs["legal_name"] in effective,
+                "002112_EXEC_CONTRACT_IDENTITY")
+        require(all(plain(x) in contract for x in clauses), "002112_EXEC_ACTUAL_CONTRACT")
+        require(source.sources[contract_ref]["published_on"] <= start, "002112_EXEC_EFFECTIVE_CONTRACT")
+        quote = plain(period["effective_notice_quote"])
+        parsed = date.fromisoformat(start)
+        date_forms = [start, f"{parsed.year}年{parsed.month}月{parsed.day}日",
+                      f"{parsed.year}年{parsed.month:02}月{parsed.day:02}日"]
+        require("生效" in quote and quote in effective and any(day in quote for day in date_forms),
+                "002112_EXEC_EFFECTIVE_NOTICE")
+        benchmark = plain(period["benchmark_quote"])
+        require("业绩比较基准" in benchmark and benchmark in contract, "002112_EXEC_BENCHMARK_QUOTE")
+        for key in ["contract_article_id", "notice_article_id"]:
+            article = period.get(key)
+            if article is not None:
+                require(isinstance(article, str) and re.fullmatch(r"AN\d{18}", article),
+                        "002112_EXEC_CONTRACT_ARTICLE")
+                catalog_ids.add(article)
+        reviews.append(dict(effective_from=start, contract_ref=contract_ref, effective_notice_ref=notice_ref,
+                            benchmark_quote=period["benchmark_quote"]))
+    require(periods[0]["effective_from"] <= min(report_dates) and previous <= inputs["as_of_date"],
+            "002112_EXEC_CONTRACT_COVERAGE")
+    return reviews, catalog_ids, periods[0]["effective_from"]
+
+
 def compile_observations(inputs, *, root):
     """数据未知返回具体事实缺口；不把未适配异常伪装成外部等待或正常75。"""
     spec = inputs["execution_originals"]
     require(spec.get("version") == VERSION and inputs["fund_code"] == "002112", "002112_EXEC_SCOPE")
     source = RawArchive(inputs, root)
-    contract = plain(source.body(spec["contract_ref"]))
-    clauses = ["股票占基金资产的比例为0-95%", "不低于基金资产的5%",
-               "本基金持有一家公司发行的证券,其市值不超过基金资产净值的10%",
-               "到期日在一年以内的政府债券不低于基金资产净值的5%", "现金不包括结算备付金、存出保证金、应收申购款"]
-    require(all(plain(x) in contract for x in clauses), "002112_EXEC_ACTUAL_CONTRACT")
-    require(source.sources[spec["contract_ref"]]["published_on"] <= spec["effective_from"]
-            and spec["effective_from"] <= "2023-09-30", "002112_EXEC_EFFECTIVE_CONTRACT")
-    effective = plain(source.body(spec["effective_notice_ref"]))
-    require(inputs["legal_name"] in effective and "上述修改自2021年7月2日起生效" in effective,
-            "002112_EXEC_EFFECTIVE_NOTICE")
+    contract_reviews, reviewed_articles, first_effective = _review_contracts(source, inputs)
+    seen_articles = set()
     for digest in inputs["current_catalog_refs"]:
         for row in source.json(digest)["Data"]:
-            if spec["effective_from"] < row["PUBLISHDATEDesc"][:10] <= inputs["as_of_date"]:
-                require(not ("基金合同" in row["TITLE"] and any(w in row["TITLE"] for w in ["修改", "修订", "变更"])),
-                        "002112_EXEC_NEW_CONTRACT_REVIEW_REQUIRED")
+            if first_effective < row["PUBLISHDATEDesc"][:10] <= inputs["as_of_date"]:
+                if row["ID"] in reviewed_articles:
+                    seen_articles.add(row["ID"])
+                changed = "基金合同" in row["TITLE"] and any(w in row["TITLE"] for w in ["修改", "修订", "变更"])
+                if changed:
+                    require(row["ID"] in reviewed_articles, "002112_EXEC_NEW_CONTRACT_REVIEW_REQUIRED")
+    require(reviewed_articles <= seen_articles, "002112_EXEC_CONTRACT_CATALOG_INCOMPLETE")
     # 目录由原真实目录推导，调用者不能挑删亏损季度或缺件全文。
     from app.services.fund_rating_active_execution import _catalog
     catalog_input = dict(inputs, catalog_refs=inputs["current_catalog_refs"], quarters=spec["quarters"], full_reports=spec["full_reports"])
@@ -189,9 +237,13 @@ def compile_observations(inputs, *, root):
         other = full_by_period[quarter["period"]]
         require(all(quarter[key] == other[key] for key in ["nav_cny", "stock_cny", "total_assets_cny"]), "002112_EXEC_CROSS_REPORT_CONFLICT")
     refs = sorted(source.used)
-    reason = "真实合同逐期配对，全部公开完整证券按法律发行人合并10%，本金/真实短期国债及非股下界逐期复算；季度只核公开截面，不认证未公开每日账簿。"
+    reason = ("分段核对真实合同、生效公告和各期业绩基准；全部公开完整证券按法律发行人合并10%，"
+              "本金/真实短期国债及非股下界逐期复算；季度只核公开截面，不认证未公开每日账簿。"
+              if contract_reviews else
+              "真实合同逐期配对，全部公开完整证券按法律发行人合并10%，本金/真实短期国债及非股下界逐期复算；季度只核公开截面，不认证未公开每日账簿。")
     observations = {} if missing else {key: dict(kind="state", state="NORMAL_PUBLIC_EXECUTION", reason=reason, source_refs=refs)
                                        for key in ["allocation", "mandate"]}
     return dict(version=VERSION, status="UNKNOWN" if missing else "COMPLETE", observations=observations,
                 rows=rows, missing=missing, used_source_refs=refs, normal_point_not_assumed=True,
+                contract_periods=contract_reviews,
                 public_observation_boundary="季度完整资产类别和前十股票；全文完整证券与本金；未披露每日及管理人全组合约束不宣称已证")

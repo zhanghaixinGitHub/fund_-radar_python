@@ -1,4 +1,4 @@
-"""唯一00:30任务使用的通用续办入口；每次推进同一期，不接受基金白名单或固定目标日。"""
+"""每日00:30任务的续办入口；每次推进同一期，单基金任务使用独立运行目录。"""
 
 import argparse
 import json
@@ -8,10 +8,11 @@ from pathlib import Path
 from sys import argv
 from time import monotonic, sleep
 
-from app.services.fund_daily_budget import assert_daily_budget
+from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET, assert_daily_budget
 from app.services.fund_daily_prediction import TERMINAL, DailyPredictionRun, supplement_run_id
 from app.services.fund_daily_profiles import fund_checklist_directory
 from app.services.fund_daily_runtime import PROJECT, LocalDailyBackend
+from app.services.fund_daily_scope import single_run_name
 from app.services.fund_exposure_common import now
 from app.services.material_content import material_read_cache
 
@@ -51,6 +52,7 @@ def main():
     # 不在每份快照中反复从数据库加载同文；写后读的新版本仍独立核验。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, help="恢复原运行时指定；首次自动使用北京时间当日独立目录")
+    parser.add_argument("--rerun-from", type=Path, help="人工重跑指定单基金原批次；结果写入新的独立目录")
     parser.add_argument("--reviews-file", type=Path, help="当前聊天实际阅读后的逐基金综合用途审阅映射")
     parser.add_argument("--blocked-file", type=Path, help="按基金/周期/目标绑定的真实外部阻断证据")
     parser.add_argument("--resume-batch", help="首次接管已经提交的纯资料jobId；后续一律使用台账内原jobId")
@@ -60,7 +62,9 @@ def main():
     parser.add_argument("--refresh-checklist", metavar="基金代码", help="只用本轮台账和最新档案重画指定基金的补数清单")
     parser.add_argument("--supplements-only", action="store_true", help="在已有运行中按原窗口逐项核查和补件")
     parser.add_argument("--initialize-only", action="store_true", help="初始化本轮持仓名单和清单后返回")
-    parser.add_argument("--top-holdings", action="store_true", help="定时批次首次初始化时，按持有金额取前十只")
+    scope_args = parser.add_mutually_exclusive_group()
+    scope_args.add_argument("--top-holdings", action="store_true", help="定时批次首次初始化时，按持有金额取前十只")
+    scope_args.add_argument("--single-fund", help="定时批次首次初始化时，只处理此正份额基金")
     args = parser.parse_args()
     if args.top_holdings and (not args.initialize_only or args.supplements_only or args.refresh_checklist
                               or args.resume_batch or args.resume_only):
@@ -68,8 +72,40 @@ def main():
     from app.services.prediction_trial_v2 import storage_check
 
     instant = now()
+    if args.single_fund and (not args.initialize_only or args.run_dir and not args.rerun_from
+                             or args.supplements_only or args.refresh_checklist or args.resume_batch
+                             or args.resume_only):
+        parser.error("单基金仅用于当天独立批次的初始化；续办直接指定已绑定目录")
+    rerun_source_state = None
+    if args.rerun_from:
+        from app.services.fund_exposure_common import read
+        from app.services.fund_materials_store import versioned_save
+
+        if not args.single_fund or not args.initialize_only or not args.run_dir:
+            parser.error("原批次重跑必须同时指定 --single-fund、--initialize-only、--run-dir 和 --rerun-from")
+        source = args.rerun_from.resolve()
+        directory = args.run_dir.resolve()
+        root = (PROJECT / ".local-runs").resolve()
+        if source.parent != root or directory.parent != root or source == directory:
+            parser.error("原批次和重跑目录必须是 .local-runs 下的不同独立目录")
+        if directory.exists():
+            parser.error("重跑目录必须全新，不能覆盖任何已有批次")
+        rerun_source_state = read(source / "run.json")
+        selection = rerun_source_state.get("scope_selection") or {}
+        deadline = rerun_source_state.get("window", {}).get("deadline_at")
+        if (selection.get("policy") != "SINGLE_HOLDING" or selection.get("fund_code") != args.single_fund
+                or rerun_source_state.get("checked_at", "")[:10] != instant.date().isoformat()):
+            parser.error("原批次与本次单基金、日期不一致")
+        if not deadline or instant >= datetime.fromisoformat(deadline):
+            parser.error("原预测窗口已结束，不能发起原批次重跑")
+        versioned_save(directory / INDEPENDENT_RERUN_TICKET, {
+            "mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(directory),
+            "armed_at": instant.isoformat(), "window_deadline_at": deadline,
+            "fund_code": args.single_fund, "source_run_dir": str(source),
+        })
     storage_check(instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
-    directory = args.run_dir or PROJECT / ".local-runs" / ("daily-prediction-" + now().strftime("%Y%m%d"))
+    name = single_run_name(instant, args.single_fund) if args.single_fund else f"daily-prediction-{instant:%Y%m%d}"
+    directory = args.run_dir or PROJECT / ".local-runs" / name
     if not args.refresh_checklist:
         assert_daily_budget(directory, now())
     if args.supplements_only:
@@ -104,10 +140,8 @@ def main():
         raise SystemExit(0 if supplement["status"] == "SUCCEEDED" else 2)
     if args.refresh_checklist:
         from app.services.fund_daily_profiles import (
-            VERIFIED_SOURCE_RESULTS,
-            holding_checklist_profile,
-            profiles,
-            save_fund_checklist,
+            read_checklist_profile,
+            save_fund_receipts_checklist,
             save_pending,
         )
         from app.services.fund_exposure_common import read
@@ -119,24 +153,19 @@ def main():
         code = args.refresh_checklist
         if code not in state["scope"]:
             parser.error("基金不在本轮持仓范围")
-        profile = read(directory / "fund-profiles.json")[code]
-        profile = holding_checklist_profile({
-            **profile, **{k: v for k, v in profiles().get(code, {}).items() if v is not None},
-        })
+        profile = read_checklist_profile(directory, code)
         ledger = directory / "supplement-funds" / (code + ".json")
         audit = read(ledger) if ledger.is_file() else {}
         if (audit and audit.get("job_id") == supplement_run_id(state)
                 and audit.get("day") == instant.date().isoformat() and audit.get("window") == state["window"]):
-            rows = audit["items"]
-            verified = {row["field"]: row for row in rows if row["status"] in VERIFIED_SOURCE_RESULTS}
-            tasks = [{**row, "source_review": row} for row in rows if row["status"] not in VERIFIED_SOURCE_RESULTS]
-            pending_count = save_fund_checklist(
-                fund_checklist_directory(directory), code, profile, state["window"],
-                audit["day"], tasks, set(verified), verified=verified, run_directory=directory,
+            pending_count = save_fund_receipts_checklist(
+                directory, code, profile, state["window"], audit["day"], audit["items"],
             )
         else:
             tasks = save_pending(directory, state, records={code: profile}, fund_code=code, aggregate=False)
-            pending_count = sum(not profile.get("cutoff_checklist") or row.get("use") != "预测结果核验" for row in tasks)
+            pending_count = sum(
+                not profile.get("cutoff_checklist") or row.get("use") != "预测结果核验" for row in tasks
+            )
         print(json.dumps({"fund_code": code, "pending_count": pending_count,
                           "checklist": str(fund_checklist_directory(directory) / f"{code}.md")}, ensure_ascii=False))
         return
@@ -161,7 +190,7 @@ def main():
     from app.services.fund_daily_services import ensure_services
 
     ensure_services(directory)
-    backend = LocalDailyBackend(directory, top_holdings=args.top_holdings)
+    backend = LocalDailyBackend(directory, top_holdings=args.top_holdings, single_fund=args.single_fund)
     if args.resume_batch and not (directory / "run.json").exists():
         # 接管也需真实核验纯资料模式与作业时间，不接受旧期作业冒充本次同步。
         from app.services.fund_materials_store import versioned_save
@@ -227,6 +256,13 @@ def main():
             pending_after=result.get("pending_funds"),
         )
         versioned_save(directory / "morning-resume.json", resume_receipt)
+    if rerun_source_state is not None:
+        rerun_state = read(directory / "run.json")
+        if (rerun_state.get("owner_user_id") != rerun_source_state["owner_user_id"]
+                or rerun_state.get("scope") != rerun_source_state["scope"]
+                or rerun_state.get("window") != rerun_source_state["window"]
+                or rerun_state.get("scope_selection") != rerun_source_state["scope_selection"]):
+            raise ValueError("DAILY_RERUN_ORIGINAL_CONTEXT_CHANGED")
     print(
         json.dumps(
             {
@@ -256,7 +292,8 @@ def main():
             ensure_ascii=False,
         )
     )
-    raise SystemExit(0 if result["status"] == "CLOSED" else 2)
+    raise SystemExit(0 if result["status"] in {"CLOSED", "NO_POSITIVE_POSITION"}
+                     or args.single_fund and result["status"] == "READY_FOR_DISPATCH" else 2)
 
 
 if __name__ == "__main__":

@@ -180,21 +180,22 @@ def record_event_review(
             )
         member = next((m for m in row["input_snapshot"]["members"] if m["fund_code"] == code), None) if row else None
         # 必须是包含该公告原文的新正式批次；不能用同基金旧评级代替。
-        # 管理变更可以在实际管理维度已重算后闭合；其他维度仍缺资料时
+        # 管理或合同变更须在实际受影响维度重算后闭合；其他维度仍缺资料时
         # 保留PARTIAL，不能为了完成事项复核强行要求生成八维总分。
         import json
 
         bundle = member.get("bundle", {}) if member else {}
-        partial_manager_reviewed = (
-            _partial_manager_reviewed(bundle, item, sha) if row and row["status"] == "PARTIAL" else False
+        partial_event_reviewed = (
+            (_partial_manager_reviewed(bundle, item, sha) or _partial_contract_reviewed(bundle, item, sha))
+            if row and row["status"] == "PARTIAL" else False
         )
         if (
             not row
-            or (row["status"] not in {"RATED", "SCORED"} and not partial_manager_reviewed)
+            or (row["status"] not in {"RATED", "SCORED"} and not partial_event_reviewed)
             or str(row["as_of_date"]) < item["entry"]["published"]
             or not member
             or (
-                not partial_manager_reviewed
+                not partial_event_reviewed
                 and sha not in json.dumps(
                     {
                         "sources": bundle.get("sources", []),
@@ -219,7 +220,7 @@ def _partial_manager_reviewed(bundle: dict, item: dict, sha: str) -> bool:
     """仅接受管理变更原文已进入新管理原始观察且该维确定的部分批次。
 
     费用等无关点值、只列摘要而未引用原文、区间管理分均不能解除任免复核。
-    其余事项仍走完整批次路径，不把局部重评推广为全维度复核完成。
+    合同事项由独立的分段执行复核处理，其余事项仍走完整批次路径。
     """
     if "基金经理变更" not in item.get("entry", {}).get("title", ""):
         return False
@@ -233,6 +234,24 @@ def _partial_manager_reviewed(bundle: dict, item: dict, sha: str) -> bool:
     validate_sources(bundle, now())
     result = calculate(bundle)
     return result["dimensions"]["management"]["candidate"] is not None
+
+
+def _partial_contract_reviewed(bundle: dict, item: dict, sha: str) -> bool:
+    """合同原文须进入分段执行原件，且目标执行维已重算；不能只附公告摘要。"""
+    if "基金合同" not in item.get("entry", {}).get("title", ""):
+        return False
+    raw = bundle.get("active_r5_partial_calculation", {}).get("inputs", {})
+    periods = raw.get("execution_originals", {}).get("contract_periods", [])
+    if not any(
+        period.get("contract_ref") == sha and period.get("contract_article_id") == item.get("entry", {}).get("id")
+        for period in periods
+    ) or sha not in raw.get("sources", {}) or "efficiency" not in raw.get("selected_dimensions", []):
+        return False
+    from app.services.fund_rating_reviewed_snapshot import calculate, validate_sources
+
+    validate_sources(bundle, now())
+    result = calculate(bundle)
+    return result["dimensions"]["execution"]["candidate"] is not None
 
 
 def approve_comprehensive(code: str, note: str, *, root=None, materials_path=None, resolutions=None):

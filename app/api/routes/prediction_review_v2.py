@@ -20,8 +20,8 @@ def read_review(fund_code: FundCode):
 
 
 @router.get("/funds/{fund_code}/review-v2/current-window")
-def read_current_forecast(fund_code: FundCode):
-    return current_forecast(fund_code)
+def read_current_forecast(fund_code: FundCode, include_advice: bool = False):
+    return current_forecast(fund_code, include_advice=include_advice)
 
 
 @router.get("/funds/{fund_code}/review-v2/history")

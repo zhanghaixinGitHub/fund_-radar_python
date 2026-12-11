@@ -19,9 +19,8 @@ logger = get_logger(__name__)
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """管理进程级资源的启停生命周期，不在启动阶段加载任何行情或外部数据。"""
     logger.info("main.lifespan >>> FastAPI AI service started")
-    # 净值补拉、002112 输入维护和资料补齐统一由同步中心手动触发。
-    # 启动服务不再创建自动取数线程，避免与每日一键同步重复执行。
-    logger.info("main.lifespan >>> 净值补拉、002112 输入维护和资料补齐仅手动触发，未启动定时采集")
+    # 每日批次按入选基金补拉净值；启动服务不另建重复取数线程。
+    logger.info("main.lifespan >>> 净值由每日批次按持仓补拉，服务启动不重复采集")
     try:
         yield
     finally:

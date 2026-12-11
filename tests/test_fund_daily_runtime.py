@@ -16,6 +16,50 @@ def legacy_policy_for_this_module(monkeypatch):
     monkeypatch.setattr("app.services.prediction_review_v2_publication.adoption_status", lambda: None)
 
 
+def test_notice_mirror_failure_needs_a_matching_reviewed_original(tmp_path, monkeypatch):
+    from app.services import original_downloads
+
+    backend = object.__new__(LocalDailyBackend)
+    backend.directory = tmp_path
+    request = "1" * 64
+    original = {"sha256": "2" * 64, "file": "raw/source.pdf", "byte_count": 400}
+    news = {"status": "PARTIAL_SUCCESS", "errors": [{"article_id": "latest-notice"}]}
+    review = {"decision": "NO_RATING_IMPACT", "request_hash": request, "sha256": original["sha256"]}
+    notice = {"observations": {"verified_notice_originals": {"latest-notice": review}}}
+    monkeypatch.setattr(original_downloads, "read_original_receipt", lambda *args: (b"", original))
+    assert not backend._notice_failures_reviewed(news, notice)
+    versioned_save(tmp_path / "supplement-original-receipts" / f"{request}.json", original)
+    assert backend._notice_failures_reviewed(news, notice)
+    assert not backend._notice_failures_reviewed(
+        {**news, "errors": [*news["errors"], {"article_id": "unreviewed-notice"}]}, notice
+    )
+    review["sha256"] = "3" * 64
+    assert not backend._notice_failures_reviewed(news, notice)
+
+
+def test_notice_mirror_failure_accepts_the_registered_manager_web_original(tmp_path, monkeypatch):
+    from app.services import original_downloads
+
+    backend = object.__new__(LocalDailyBackend)
+    backend.directory = tmp_path
+    request = "1" * 64
+    original = {"request_hash": request, "sha256": "2" * 64, "file": "raw/source.html", "byte_count": 400}
+    url = "https://www.chinaamc.com/c/2026-12-04/1020383.shtml"
+    review = {"decision": "NO_RATING_IMPACT", "request_hash": request, "sha256": original["sha256"],
+              "kind": "html", "url": url}
+    notice = {"observations": {"verified_notice_originals": {"latest-notice": review}}}
+    news = {"status": "PARTIAL_SUCCESS", "errors": [{"article_id": "latest-notice"}]}
+    versioned_save(tmp_path / "supplement-original-receipts" / f"{request}.json", original)
+    monkeypatch.setattr(original_downloads, "lookup_original",
+                        lambda source, kind, limit: (b"", original) if (source, kind) == (url, "html") else None)
+    assert backend._notice_failures_reviewed(news, notice)
+    review["url"] = "https://example.com/notice"
+    assert not backend._notice_failures_reviewed(news, notice)
+    review["url"] = url
+    review["request_hash"] = "3" * 64
+    assert not backend._notice_failures_reviewed(news, notice)
+
+
 def test_one_day_clock_skew_retries_same_owner_target_once_and_retains_first(tmp_path):
     """只恢复真实的新鲜度拒绝，不调整日期、容差、账号或预测内容。"""
     import json
@@ -190,6 +234,30 @@ def test_external_failure_reopens_when_real_input_changes(tmp_path, monkeypatch)
     assert json.loads(blocked.read_text(encoding="utf-8"))[0]["reason"] == "SOURCE_UNAVAILABLE"
 
 
+def test_authorized_independent_rerun_does_not_reuse_original_predictions(tmp_path):
+    from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+    backend = object.__new__(LocalDailyBackend)
+    backend.directory = tmp_path
+    original = [{"id": "original-prediction"}]
+    assert backend.rerun_records(original) is original
+    source = tmp_path.parent / "original"
+    versioned_save(source / "fund-business/002112/business-status.json", {
+        "periods": [{"record_ids": ["original-release:002112:T1"]}],
+    })
+    versioned_save(tmp_path / INDEPENDENT_RERUN_TICKET, {
+        "mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(tmp_path),
+        "fund_code": "002112", "source_run_dir": str(source),
+    })
+    records = [{"id": "original-release:002112:T1"}, {"id": "new-release:002112:T1"}]
+    assert backend.rerun_records(records) == [{"id": "new-release:002112:T1"}]
+    versioned_save(tmp_path / INDEPENDENT_RERUN_TICKET, {
+        "mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(tmp_path / "other"),
+    })
+    with pytest.raises(ValueError, match="DAILY_RERUN_BUDGET_BINDING_INVALID"):
+        backend.rerun_records(original)
+
+
 def test_run_mutex_is_shared_and_released(tmp_path, monkeypatch):
     from app.commands import fund_daily_prediction as command
 
@@ -314,3 +382,29 @@ def test_missing_port_is_a_successful_empty_probe_and_foreign_owner_still_reject
     )
     with pytest.raises(ValueError, match="PORT_OWNED_BY_OTHER_PROJECT"):
         services.owned_process(8000, Path("C:/expected"))
+
+
+def test_independent_rerun_directory_keeps_requested_single_fund_scope(tmp_path, monkeypatch):
+    from app.services import fund_daily_runtime as runtime
+
+    monkeypatch.setattr(runtime, "PROJECT", tmp_path)
+    account = tmp_path / ".local-runs/automation-owner/account.json"
+    account.parent.mkdir(parents=True)
+    account.write_text('{"owner_user_id": "bound-owner"}', encoding="utf-8")
+    monkeypatch.setattr(
+        "app.commands.fund_prediction_followthrough.owner_scope",
+        lambda settings, owner: ["002112", "000001"],
+    )
+    monkeypatch.setattr("app.commands.fund_prediction_followthrough.saved_records", lambda *args: [])
+    monkeypatch.setattr("app.services.fund_daily_prediction_v2.adoption", lambda: None)
+    monkeypatch.setattr(runtime, "now", lambda: datetime.fromisoformat("2026-12-09T14:30:00+08:00"))
+    directory = tmp_path / ".local-runs/independent-rerun-002112"
+    backend = LocalDailyBackend(directory, core=tmp_path, single_fund="002112")
+    monkeypatch.setattr(backend, "get", lambda url: {"status": "UP"})
+    try:
+        _, owner, scope, _ = backend.context()
+    finally:
+        backend.close()
+    assert owner == "bound-owner"
+    assert scope == ["002112"]
+    assert backend.scope_selection["fund_code"] == "002112"

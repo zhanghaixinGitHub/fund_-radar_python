@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from app.db.session import get_engine
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
+from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES
 from app.services.trading_calendar import load_current_calendar
 
 
@@ -79,6 +80,29 @@ REVISION_SQL = text("""
 """)
 
 
+OFFICIAL_REVISION_SQL = text("""
+    WITH requested AS (
+      SELECT * FROM jsonb_to_recordset(CAST(:queries AS jsonb))
+      AS q(key text, fund_code text, start_date date, end_date date, kind text)
+    )
+    SELECT q.key, n.version AS official_nav_version,
+      (n.ready AND s.enabled AND s.authorized_api_names ? 'fund_nav') AS official_ready,
+      jsonb_build_array(s.source_id,s.enabled,s.authorized_api_names,s.retention_days) AS official_source_version
+    FROM requested q
+    LEFT JOIN source_registry s ON s.source_code=:source
+    LEFT JOIN LATERAL (
+      SELECT md5(COALESCE(string_agg(jsonb_build_array(nav_date,unit_nav,accumulated_nav,
+                 ann_date,content_hash)::text, '|' ORDER BY nav_date),'')) AS version,
+        COALESCE(bool_or(nav_date=q.end_date AND unit_nav>0
+                 AND (ann_date IS NULL OR ann_date<=:today)),false) AS ready
+      FROM nav_daily WHERE fund_code=q.fund_code AND source_id=s.source_id
+        AND nav_date BETWEEN q.start_date AND q.end_date
+        AND (q.kind='SIMULATION' OR nav_date IN (q.start_date,q.end_date))
+    ) n ON true
+    ORDER BY q.key
+""")
+
+
 def revision_of(row: dict) -> str:
     """就绪状态也属于版本：未来公告到达可用日期时，未修改的净值仍能触发首次核对。"""
     value = {key: value for key, value in row.items() if key != "key"}
@@ -88,7 +112,7 @@ def revision_of(row: dict) -> str:
 def read_revisions(request: RevisionRequest) -> dict:
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     with get_engine().connect() as connection:
-        rows = (
+        rows = [dict(row) for row in (
             connection.execute(
                 REVISION_SQL,
                 {
@@ -99,7 +123,24 @@ def read_revisions(request: RevisionRequest) -> dict:
             )
             .mappings()
             .all()
-        )
+        )]
+        official_items = [q for q in request.items if q.fund_code in OFFICIAL_NAV_CODES]
+        if official_items:
+            official_rows = connection.execute(
+                OFFICIAL_REVISION_SQL,
+                {
+                    "queries": json.dumps([q.model_dump(mode="json") for q in official_items]),
+                    "source": DBFUND_SOURCE_CODE,
+                    "today": today,
+                },
+            ).mappings().all()
+            official_by_key = {row["key"]: dict(row) for row in official_rows}
+            for row in rows:
+                official = official_by_key.get(row["key"])
+                if official is not None:
+                    official_ready = bool(official.pop("official_ready"))
+                    row.update(official)
+                    row["ready"] = bool(row["ready"] or official_ready)
     return {
         "calendar_revision": load_current_calendar().content_hash,
         "items": [{"key": row["key"], "revision": revision_of(dict(row)), "ready": bool(row["ready"])} for row in rows],

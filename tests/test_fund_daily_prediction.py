@@ -562,7 +562,7 @@ def test_new_holding_gets_standard_checklist_with_own_profile_gap(tmp_path, monk
     assert "## 开工步骤" in doc and "## 完整取数清单" in doc
     assert "### 评分规则" in doc and "### 四周期预测规则" in doc and "### 建议规则" in doc
     assert "预测结果核验" not in doc and "## 本轮续办记录" not in doc
-    assert "□ 待核对" in doc and "✓ 已核实" not in doc
+    assert "□ 待核对" in doc and "✅ **已核实**" not in doc
     state = {"scope": [code], "window": run_window, "funds": {}}
     tasks = checklists.save_pending(run_dir, state, records=records, inventory=True)
     assert any(row["field"] == "fund_profile" and row["fund_code"] == code and row["required_date"] == day

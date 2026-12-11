@@ -263,6 +263,8 @@ def evaluate_trial(directory, reviews_file, *, holdings_provider=current_holding
     results = []
     for packet, r in validated:
         review = r.model_dump()
+        if r.estimated_target is None:
+            review.pop("estimated_target")
         identity = digest({"packet": digest(packet), "review": review, "policy": manifest["policy_hash"]})
         result_path = directory / "results" / r.fund_code / r.horizon / (identity + ".json")
         if physical_path(result_path).exists():

@@ -13,6 +13,7 @@ import httpx
 
 from app.services.direction_1d_protocol import ZONE, digest
 from app.services.fund_daily_budget import assert_daily_budget
+from app.services.fund_daily_scope import SINGLE_HOLDING
 from app.services.fund_exposure_common import now, read
 from app.services.fund_materials_store import versioned_save
 
@@ -82,9 +83,14 @@ class DailyPredictionRun:
                 raise ValueError("DAILY_RESUME_JOB_MISSING")
             state["supplement_run_id"] = str(uuid4())
         previous_scope = state.get("scope")
-        if selection := getattr(b, "scope_selection", None):
+        selection = getattr(b, "scope_selection", None)
+        if selection:
             state["scope_selection"] = selection
         state.update(checked_at=at, scope=scope, scope_hash=digest(scope), status="CHECKING")
+        if selection and selection["policy"] == SINGLE_HOLDING and not scope:
+            state["status"] = "NO_POSITIVE_POSITION"
+            versioned_save(self.path, state)
+            return state
         checklists = hasattr(b, "save_profiles")
         strict_supplements = checklists and hasattr(b, "supplements")
         supplements = None
@@ -105,6 +111,9 @@ class DailyPredictionRun:
         versioned_save(self.path, state)
         if initialize_only:
             # 总指挥先取得完整真实名单和今日清单，再逐只派工；不提前启动全持仓长命令。
+            if scope and hasattr(b, "refresh_scheduled_market"):
+                state["scheduled_market_refresh"] = b.refresh_scheduled_market(scope)
+                versioned_save(self.path, state)
             if strict_supplements:
                 from app.services.fund_daily_commander import initialize_material_ledger
 

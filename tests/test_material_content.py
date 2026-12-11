@@ -377,6 +377,8 @@ def test_snapshot_reads_database_when_json_cache_is_missing(tmp_path, repo, monk
     payload = {"fundCode": "000001", "reports": [], "documents": []}
     with using_repository(repo):
         save(path, payload)
+        # 旧快照已登记后才会缺少磁盘文件。日常保存已不再自动入库。
+        repo.ingest(path)
         path.unlink()
         fund_materials._snapshot.cache_clear()
         assert fund_materials.snapshot("000001") == payload

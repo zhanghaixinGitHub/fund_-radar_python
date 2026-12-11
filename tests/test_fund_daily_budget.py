@@ -2,7 +2,11 @@ from datetime import timedelta
 
 import pytest
 from app.services.fund_daily_budget import (
-    INDEPENDENT_RERUN_TICKET, DailyBudgetReached, assert_daily_budget, complete_round, round_progress,
+    INDEPENDENT_RERUN_TICKET,
+    DailyBudgetReached,
+    assert_daily_budget,
+    complete_round,
+    round_progress,
 )
 from app.services.fund_daily_commander import Commander
 from app.services.fund_daily_stop_gate import armed_ticket
@@ -61,6 +65,31 @@ def test_independent_rerun_keeps_old_budget_and_stops_at_earlier_cutoff(tmp_path
         assert_daily_budget(original["run_dir"], start)
     with pytest.raises(DailyBudgetReached, match="DAILY_RERUN_WINDOW_EXPIRED"):
         assert_daily_budget(replay, window_end)
+
+
+@pytest.mark.parametrize("code", ["008888", "002112"])
+def test_single_fund_requires_its_own_ticket_and_obeys_original_window(tmp_path, monkeypatch, code):
+    from app.services.fund_daily_scope import single_run_name
+
+    directory = tmp_path / single_run_name(AT, code)
+    monkeypatch.setattr("app.services.fund_daily_budget.GATE_ROOT", tmp_path)
+    _, original = prepare(tmp_path)
+    versioned_save(tmp_path / "armed.json", original)
+    with pytest.raises(ValueError, match="SINGLE_HOLDING_GATE_NOT_ACTIVE"):
+        assert_daily_budget(directory, AT)
+    ticket_path = tmp_path / "funds" / code / "armed.json"
+    ticket = armed_ticket(directory, {}, "single-fund-thread", AT, fund_code=code)
+    versioned_save(ticket_path, ticket)
+    cutoff = AT + timedelta(hours=2)
+    assert round_progress(ticket, AT)["max_runtime_minutes"] == 120
+    assert_daily_budget(original["run_dir"], cutoff)
+    assert_daily_budget(directory, cutoff - timedelta(microseconds=1))
+    with pytest.raises(DailyBudgetReached, match="本轮已达 120 分钟"):
+        assert_daily_budget(directory, cutoff)
+    end = AT + timedelta(hours=1)
+    versioned_save(directory / "run.json", {"window": {"deadline_at": end.isoformat()}})
+    with pytest.raises(DailyBudgetReached, match="SINGLE_HOLDING_WINDOW_EXPIRED"):
+        assert_daily_budget(directory, end)
 
 
 def test_rounds_can_continue_past_five_and_duplicate_record_does_not_increment(tmp_path):

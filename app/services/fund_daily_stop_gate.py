@@ -5,21 +5,43 @@ from pathlib import Path
 
 from app.services.fund_daily_budget import round_progress, runtime_deadline
 from app.services.fund_daily_commander import Commander, identity
+from app.services.fund_daily_scope import SINGLE_HOLDING, single_run_name
 from app.services.fund_exposure_common import read
 
 
-def armed_ticket(directory, state, thread_id, at, *, rerun=False):
-    name = "daily-prediction-" + at.strftime("%Y%m%d")
-    if rerun and state:
-        name += "-target-" + state["window"]["target_nav_date"].replace("-", "")
+def armed_ticket(directory, state, thread_id, at, *, rerun=False, fund_code=None):
+    from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+    independent = directory / INDEPENDENT_RERUN_TICKET
+    if independent.is_file():
+        marker = read(independent)
+        if (not fund_code or marker.get("mode") != "AUTHORIZED_INDEPENDENT_RERUN"
+                or marker.get("fund_code") != fund_code
+                or Path(marker.get("run_dir", "")).resolve() != directory.resolve()):
+            raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
+        name = directory.name
+    else:
+        name = single_run_name(at, fund_code) if fund_code else f"daily-prediction-{at:%Y%m%d}"
+        if rerun and state:
+            name += "-target-" + state["window"]["target_nav_date"].replace("-", "")
     if directory.name != name or (rerun and not state):
         raise ValueError("STOP_GATE_WRONG_DAY_DIRECTORY")
     if state and state.get("checked_at", "")[:10] != at.date().isoformat():
         raise ValueError("STOP_GATE_RUN_NOT_CURRENT_DAY")
-    return {"enabled": True, "thread_id": thread_id, "day": at.date().isoformat(),
+    if fund_code and state and not single_scope_matches(state, fund_code):
+        raise ValueError("STOP_GATE_SINGLE_HOLDING_SCOPE_MISMATCH")
+    return {**({"fund_code": fund_code} if fund_code else {}),
+            "enabled": True, "thread_id": thread_id, "day": at.date().isoformat(),
             "run_dir": str(directory), "armed_at": at.isoformat(), "mode": "HOLDING_RESULTS_REQUIRED",
             "completed_rounds": 0, "round_started_at": at.isoformat(),
             "identity": identity(state) if state else None}
+
+
+def single_scope_matches(state, fund_code):
+    selection = state.get("scope_selection") or {}
+    return (selection.get("policy") == SINGLE_HOLDING and selection.get("fund_code") == fund_code
+            and (state.get("scope") == [fund_code] or
+                 (state.get("scope") == [] and state.get("status") == "NO_POSITIVE_POSITION")))
 
 
 def allow_current_window_rerun(previous, current, at):
@@ -34,14 +56,44 @@ def allow_current_window_rerun(previous, current, at):
         raise ValueError("STOP_GATE_RERUN_REQUIRES_EXPIRED_ORIGINAL")
 
 
+def allow_independent_rerun(previous, current, at):
+    from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+    directory = Path(current["run_dir"])
+    marker = read(directory / INDEPENDENT_RERUN_TICKET)
+    source = Path(marker["source_run_dir"])
+    original = read(source / "run.json")
+    old_identity = previous.get("identity") or {}
+    new_identity = current.get("identity") or {}
+    source_identity = identity(original)
+    old_window = old_identity.get("window") or {}
+    new_window = new_identity.get("window") or {}
+    if (previous.get("thread_id") != current["thread_id"] or previous.get("day") != current["day"]
+            or previous.get("fund_code") != current.get("fund_code")
+            or (previous.get("source_run_dir") or previous.get("run_dir")) != marker["source_run_dir"]
+            or old_identity.get("owner_hash") != source_identity["owner_hash"]
+            or old_identity.get("scope") != source_identity["scope"]
+            or old_window != source_identity["window"]
+            or new_identity.get("owner_hash") != source_identity["owner_hash"]
+            or new_identity.get("scope") != source_identity["scope"]
+            or new_window != source_identity["window"]
+            or new_identity.get("job_id") == old_identity.get("job_id")
+            or at >= datetime.fromisoformat(new_window["deadline_at"])):
+        raise ValueError("DAILY_RERUN_ORIGINAL_IDENTITY_CHANGED")
+    return {**current, "independent_rerun": True, "source_run_dir": marker["source_run_dir"],
+            "previous_run_dir": previous["run_dir"]}
+
+
 def block(reason):
     return {"decision": "block", "reason": reason}
 
 
 def pause_for_time(ticket, at):
-    reason = "本轮已达到五小时上限。停止续办，本轮仍未验收完成，已保存的结果和原待办继续保留。"
+    budget = round_progress(ticket, at)
+    reason = (f"本轮已达到 {budget['max_runtime_minutes']} 分钟上限。"
+              "停止续办，本轮仍未验收完成，已保存的结果和原待办继续保留。")
     return {"continue": False, "stopReason": reason, "systemMessage": reason}, {
-        "status": "PAUSED_TIME_LIMIT", "accepted": False, "budget": round_progress(ticket, at)}
+        "status": "PAUSED_TIME_LIMIT", "accepted": False, "budget": budget}
 
 
 def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=None):
@@ -50,6 +102,7 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
             or payload.get("session_id") != ticket.get("thread_id")):
         return {}, {"status": "NOT_APPLICABLE"}
     directory = Path(ticket["run_dir"])
+    fund_code = ticket.get("fund_code")
     if ticket.get("day") != at.date().isoformat():
         # 日期、市场窗口属于业务边界；错过后暂停，绝不把当时未发布的预测记成成功。
         return {"continue": False, "stopReason": "原每日任务已跨日，保留未验收状态，请按原窗口报告未完成。"}, {
@@ -62,17 +115,26 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
     if not state:
         if timed_out:
             return pause_for_time(ticket, at)
+        if fund_code:
+            return block(f"本轮 {fund_code} 尚未初始化。载入 dev-env.ps1 后执行 "
+                         f"fund_daily_prediction --initialize-only --single-fund {fund_code}，"
+                         f"再按 {directory} 的待办续办。"), {
+                             "status": "BLOCKED_NOT_STARTED", "accepted": False}
         return block("本轮总指挥尚未完成初始化，不能收尾。先在原工作区载入dev-env.ps1，"
                      "使用fund_daily_prediction --initialize-only读取本人的真实持仓并生成今天完整清单，"
                      "随后按总指挥持久队列实际逐基金执行、复核、打回和续办。"), {
                          "status": "BLOCKED_NOT_STARTED", "accepted": False}
     if (state.get("checked_at", "")[:10] != ticket["day"]
+            or fund_code and not single_scope_matches(state, fund_code)
             or ticket.get("identity") and ticket["identity"] != identity(state)):
         if timed_out:
             return pause_for_time(ticket, at)
         return block("原运行的账号、完整持仓、日期或估值窗口与启动记录不符。核实并恢复原轮次，"
                      "不能缩小名单或换日期来通过结束检查。"), {
                          "status": "BLOCKED_IDENTITY_CHANGED", "accepted": False}
+    if fund_code and state["status"] == "NO_POSITIVE_POSITION":
+        return {}, {"status": "SKIPPED_NO_POSITIVE_POSITION", "accepted": False, "skipped": True,
+                    "identity": identity(state)}
     deadline_at = state["window"].get("deadline_at")
     window_end = datetime.fromisoformat(deadline_at) if deadline_at else None
     if window_end and at >= window_end and window_end < cutoff:
@@ -127,6 +189,14 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
         "不得只解释缺项或写一份未完成总结后再次结束，不得套用暂不判断或旧评分充数。"
         f"本轮时长上限截止于北京时间 {cutoff:%H:%M:%S}；到点保留缺口并停止续办。"
     )
+    announcement_check = snapshot.get("announcement_check")
+    if announcement_check and not all(announcement_check.values()):
+        reason = ("公告验收未通过。核对本日公告页快照和正式建议的当期重仓公司依据，再验收。" + reason)
+    if snapshot.get("advice_body_verified") is False:
+        fields = "当时建议、理由、改判条件、持仓重叠、前十大公司"
+        if fund_code != "008888":
+            fields += "和操作限制"
+        reason = f"建议正文验收未通过。核对正式保存的{fields}。" + reason
     # stop_hook_active=true仍按真实结果检查，不能把第二次想结束当成自动豁免。
     return block(reason), {"status": "BLOCKED_INCOMPLETE", "accepted": False, "counts": counts,
                            "next_action": snapshot.get("next_action"), "first": first}

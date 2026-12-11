@@ -14,7 +14,7 @@ from sqlalchemy import text
 from app.db.session import get_engine
 from app.services.daily_shared_inputs import FORMAT as SHARED_INPUT_FORMAT
 from app.services.daily_shared_inputs import shared_reads
-from app.services.direction_1d_protocol import ZONE, canonical, digest
+from app.services.direction_1d_protocol import ZONE, canonical, digest, label
 from app.services.fund_exposure_common import read
 from app.services.material_file_access import physical_path
 from app.services.material_packet_storage import FORMAT as TEXT_REFERENCE_FORMAT
@@ -120,6 +120,7 @@ def _public_period(row, assessment, original, source, reviewed_at):
     conditional = row["horizon"] == "M6_V1" and (
         period.get("end_date") is None or assessment.get("output_kind") == "CONDITIONAL_OUTLOOK"
     )
+    estimate = review.get("estimated_target") if assessment.get("output_kind") == "ESTIMATED_OUTLOOK" else None
     if conditional and period.get("end_date") is not None:
         raise ValueError("V2_PUBLICATION_CONDITIONAL_END_DATE_INVALID")
     nominal = period.get("nominal_end_date")
@@ -130,11 +131,12 @@ def _public_period(row, assessment, original, source, reviewed_at):
     result = {
         "horizonId": row["horizon"],
         "decision": decision,
-        "kind": "CONDITIONAL_OUTLOOK" if conditional else "DATED_ANALYSIS",
+        "kind": "ESTIMATED_OUTLOOK" if estimate else "CONDITIONAL_OUTLOOK" if conditional else "DATED_ANALYSIS",
         "confidence": "LOW",
         "baseNavDate": period["base_date"],
         "startDate": period["start_date"],
         "endDate": period.get("end_date"),
+        **({"estimatedEndDate": estimate["day"], "estimatedEndDateBasis": estimate["basis"]} if estimate else {}),
         "nominalEndDate": nominal,
         "endDateBasis": period.get("end_date_basis"),
         "outcomeRule": period.get("outcome_rule"),
@@ -503,7 +505,7 @@ def current_review(fund_code):
     return public_view(row["views"][fund_code], row["adopted_at"])
 
 
-def current_forecast(fund_code, *, clock=None):
+def current_forecast(fund_code, *, clock=None, include_advice=False):
     """趋势页读本期已发布的判断，未发布时只显示已核实的预计日期。"""
     from datetime import timedelta
 
@@ -527,6 +529,15 @@ def current_forecast(fund_code, *, clock=None):
         response["review"] = review
         response["window"].update(baseNavDate=first["baseNavDate"], targetNavDate=first["startDate"],
                                   calendarVersion=planning["calendar_version"])
+        if include_advice:
+            # 专项持有分析只随它实际核对过的预测版本提供。
+            path = PROJECT / "app" / "data" / "holding_advice_evidence" / f"{fund_code}.json"
+            if path.is_file():
+                evidence = json.loads(path.read_text(encoding="utf-8"))
+                if (evidence["fundCode"] == fund_code
+                        and evidence["releaseId"] == str(row["release_id"])
+                        and evidence["sourceCutoff"] == first["sourceCutoff"]):
+                    response["adviceEvidence"] = evidence
         return response
 
     from app.services.prediction_window_v2 import public_dates
@@ -538,6 +549,46 @@ def current_forecast(fund_code, *, clock=None):
 def read_review(fund_code):
     """供页面与新请求入口共用的正式读函数。"""
     return current_review(fund_code)
+
+
+def _attach_daily_history_outcomes(connection, fund_code, items, clock):
+    """只在历史页，用原定日期的正式单位净值对照事前方向。"""
+    candidates = []
+    for item in items:
+        for period in item["periods"]:
+            # marketAsOf 是原比较日。部分旧记录的 baseNavDate 曾改为出具时可见的净值日。
+            base = item.get("marketAsOf") or period.get("baseNavDate")
+            target = period.get("endDate")
+            if (
+                period["horizonId"] == "T1"
+                and period["kind"] == "RETROSPECTIVE"
+                and period.get("originallyForecast") is True
+                and period.get("decision") in {"UP", "DOWN", "FLAT"}
+                and not period.get("endDateBasis")
+                and base and target and target == period.get("startDate") and base < target
+                and _stamp(item["adoptedAt"]) < datetime.combine(date.fromisoformat(target), time(15), ZONE)
+            ):
+                candidates.append((period, date.fromisoformat(base), date.fromisoformat(target)))
+    if not candidates:
+        return
+    dates = sorted({day for _, base, target in candidates for day in (base, target)})
+    navs = dict(connection.execute(text("""
+        SELECT n.nav_date, n.unit_nav FROM nav_daily n JOIN source_registry s USING (source_id)
+        WHERE n.fund_code=:code AND n.nav_date=ANY(:dates) AND n.unit_nav > 0 AND n.unit_nav <> 'NaN'::numeric
+          AND n.ann_date <= :today AND s.source_code='TUSHARE_PRO_FUND' AND s.enabled
+          AND s.authorized_api_names ? 'fund_nav' AND s.retention_days > 0
+    """), {"code": fund_code, "dates": dates, "today": clock.date()}).tuples().all())
+    for period, base, target in candidates:
+        if base not in navs or target not in navs:
+            period["historyOutcome"] = {"status": "WAITING_NAV"}
+            continue
+        actual = label(navs[base], navs[target])
+        period["historyOutcome"] = {
+            "status": "CHECKED",
+            "actualDirection": actual["actual_direction"],
+            "navReturn": actual["nav_return"],
+            "matches": period["decision"] == actual["actual_direction"],
+        }
 
 
 def review_history(fund_code, *, before=None, before_id=None, limit=30):
@@ -555,6 +606,7 @@ def review_history(fund_code, *, before=None, before_id=None, limit=30):
         cursor = """ AND (views->:code->'periods'->0->>'startDate',adopted_at,release_id) <
           ((SELECT views->:code->'periods'->0->>'startDate' FROM prediction_review_v2_release
             WHERE release_id=:id AND adopted_at=:before AND views ? :code),:before,:id)"""
+    clock = datetime.now(ZONE)
     with get_engine().connect() as connection:
         if connection.scalar(text("SELECT to_regclass('prediction_review_v2_release')")) is None:
             return {"items": [], "nextCursor": None}
@@ -570,10 +622,11 @@ def review_history(fund_code, *, before=None, before_id=None, limit=30):
             .mappings()
             .all()
         )
-    items = [
-        dict(public_view(row["views"][fund_code], row["adopted_at"]), releaseId=str(row["release_id"]))
-        for row in rows[:limit]
-    ]
+        items = [
+            dict(public_view(row["views"][fund_code], row["adopted_at"], clock=clock), releaseId=str(row["release_id"]))
+            for row in rows[:limit]
+        ]
+        _attach_daily_history_outcomes(connection, fund_code, items, clock)
     last = rows[limit - 1] if len(rows) > limit else None
     return {
         "items": items,
@@ -829,9 +882,22 @@ def daily_records(owner, codes, target):
                 eligible = identity.get("ex_ante_eligible") is True and adopted_at < cutoff
                 # 区间结束后的旧结果可审计，但不再作为待生成的未来方向。
                 expired = db_clock >= cutoff
+                review = item["analysis"].get("review") or {}
+                estimated_end = (review.get("estimated_target") or {}).get("day")
+                estimated = (
+                    review.get("output_kind") == "ESTIMATED_OUTLOOK"
+                    and bool(estimated_end)
+                    and not identity.get("end_date")
+                    and row["decision"] in {"UP", "DOWN"}
+                    and adopted_at < cutoff
+                    and not expired
+                )
                 kind = (
-                    "CONDITIONAL_OUTLOOK"
-                    if row["horizon"] == "M6_V1" and not identity.get("end_date")
+                    "ESTIMATED_OUTLOOK"
+                    if estimated
+                    else "CONDITIONAL_OUTLOOK"
+                    if (row["horizon"] == "M6_V1" and not identity.get("end_date")
+                        and review.get("output_kind") != "ESTIMATED_OUTLOOK")
                     else "DATED_FORECAST"
                     if eligible and not expired
                     else "RETROSPECTIVE"
@@ -852,6 +918,7 @@ def daily_records(owner, codes, target):
                         "planning_target_date": identity.get("planning_target_date", identity["target_date"]),
                         "deadline_at": identity.get("deadline_at"),
                         "end_date": identity.get("end_date"),
+                        **({"estimated_end_date": estimated_end} if estimated else {}),
                         "owner_verified": True,
                         "snapshot_verified": identity.get("snapshot_verified") is True,
                         "materials_input_hash": identity.get("materials_input_hash"),

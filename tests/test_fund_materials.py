@@ -105,6 +105,23 @@ def test_integrity_failure_does_not_publish(data):
         fund_materials.overview("002112")
 
 
+def test_live_snapshot_reloads_after_replacement_with_old_database_metadata(data, monkeypatch):
+    from app.services import material_content
+
+    path = data / "002112.json"
+    replacement = data / "replacement.json"
+    original = fund_materials.read(path)
+    updated = {**original, "asOfDate": "2026-09-25"}
+    save(replacement, updated)
+    registered = SimpleNamespace(metadata=lambda *, path: SimpleNamespace(source_hash="a" * 64))
+    monkeypatch.setattr(material_content, "managed", lambda path: True)
+    monkeypatch.setattr(material_content, "repository", lambda: registered)
+
+    assert fund_materials.overview("002112")["asOfDate"] == "2026-09-24"
+    replacement.replace(path)
+    assert fund_materials.overview("002112")["asOfDate"] == "2026-09-25"
+
+
 def extraction():
     return {
         "rule_version": "ANNOUNCEMENT_FACTS_V1",
