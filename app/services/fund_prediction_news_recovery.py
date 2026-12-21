@@ -41,6 +41,13 @@ def refresh(material, *, root=None, checked_at=None):
             "raw_path": str((root / "news" / source["file"]).resolve()),
             "raw_sha256": source["sha256"],
         }
+        if (item.get("applicability_review") or {}).get("kind") == "JOINT_NOTICE_DIRECTORY_ONLY":
+            from app.services.fund_news_identity import checked_applicability
+
+            proof = checked_applicability(root / "news", code, entry, source)
+            if proof != item["applicability_review"]:
+                raise ValueError("CURRENT_NOTICE_SCOPE_CHANGED")
+            document["applicability_limits"] = proof
         if item.get("published_at"):
             document["published_at"] = item["published_at"]
         elif entry["published"] == str(checked_at.date()):

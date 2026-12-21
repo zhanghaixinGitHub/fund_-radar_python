@@ -20,6 +20,10 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.session import get_engine
 from app.integrations.tushare import (
+    _FUND_BASIC_DETAIL_FIELDS,
+    _FUND_DIVIDEND_FIELDS,
+    _FUND_MANAGER_FIELDS,
+    _FUND_NAV_FIELDS,
     TushareFundBasic,
     TushareFundClient,
     TushareFundCompany,
@@ -53,11 +57,31 @@ from app.repositories.fund_sync import (
     upsert_fund_share_snapshots_batch,
     upsert_nav_daily_batch,
 )
+from app.repositories.market_reference_sync import require_tushare_source_capabilities
 
 logger = get_logger(__name__)
 
 _MARKET_NAV_INCREMENTAL_LOCK_KEY = 7_089_123_006
 _MARKET_DETAIL_HISTORY_START_DATE = date(1990, 1, 1)
+_CATALOG_APIS = ("fund_company", "fund_basic")
+# 回执和实发请求共用字段定义，避免两处单独维护导致原件身份与实际字段不符。
+MARKET_PAGE_FIELDS = {
+    "fund_nav": _FUND_NAV_FIELDS, "fund_div": _FUND_DIVIDEND_FIELDS,
+    "fund_manager": _FUND_MANAGER_FIELDS, "fund_basic": _FUND_BASIC_DETAIL_FIELDS,
+}
+_SYNC_APIS = {
+    "CATALOG": _CATALOG_APIS,
+    "MARKET_CATALOG": _CATALOG_APIS,
+    "NAV_DAILY": ("fund_nav",),
+    "MARKET_NAV_HISTORY": ("fund_nav",),
+    "MARKET_NAV_INCREMENTAL": ("fund_nav",),
+    "MARKET_DETAIL": (*_CATALOG_APIS, "fund_nav", "fund_manager", "fund_share", "fund_div"),
+    "MARKET_DETAIL_PROFILE": _CATALOG_APIS,
+    "MARKET_DETAIL_NAV": ("fund_nav",),
+    "MARKET_DETAIL_MANAGER": ("fund_manager",),
+    "MARKET_DETAIL_SHARE": ("fund_share",),
+    "MARKET_DETAIL_DIVIDEND": ("fund_div",),
+}
 
 
 class TushareFundProvider(Protocol):
@@ -204,6 +228,42 @@ class TushareFundSyncService:
         """关闭本服务创建的外部 HTTP 客户端。"""
         if self._owns_provider and isinstance(self._provider, TushareFundClient):
             self._provider.close()
+
+    def read_market_page(self, api, params, *, rate, before_request):
+        """按原客户端的预算、重试和超时取一页。入库前由调用方合并核对所有原始响应。"""
+        fields = MARKET_PAGE_FIELDS[api]
+        provider = self._provider
+        if not isinstance(provider, TushareFundClient) or not 1 <= rate <= 200:
+            raise ValueError("INVALID_MARKET_PAGE_CLIENT")
+        responses = []
+
+        def capture(response):
+            raw = response.read()
+            received_at = datetime.now(UTC)
+            if len(raw) > 2_000_000 or provider._token.encode() in raw:
+                raise RuntimeError("MARKET_RAW_NOT_SAFE_TO_ARCHIVE")
+            responses.append((raw, response.status_code, received_at))
+
+        def guard(request):
+            before_request()
+
+        hooks = provider._client.event_hooks
+        rate_before = provider._request_rate_limit
+        provider._request_rate_limit = min(rate_before, rate)
+        hooks["request"].append(guard)
+        hooks["response"].append(capture)
+        try:
+            try:
+                provider._query(api, params=params, fields=fields)
+            except TushareIntegrationError:
+                # 仍保存供应商拒绝、限流及结构异常的原始回执，不能伪装成成功空表。
+                if not responses:
+                    raise
+            return responses[-1]
+        finally:
+            hooks["request"].remove(guard)
+            hooks["response"].remove(capture)
+            provider._request_rate_limit = rate_before
 
     def sync_catalog(self) -> SyncOutcome:
         """同步基金公司映射和基金目录，异常时记录失败运行并向调用方抛出。
@@ -558,13 +618,18 @@ class TushareFundSyncService:
                 records, invalid = normalize(values, code)
                 if invalid:
                     raise TushareIntegrationError(sync_type, "fund records contain invalid values")
+                if sync_type == "MARKET_DETAIL_DIVIDEND" and not records:
+                    # 事件接口没有返回记录，不能据此声称覆盖了整个持有期。
+                    issues.append(f"{code}/fund_div：空表，分红范围待核。")
+                    _report_market_detail_fund_progress(progress_reporter, index, code)
+                    continue
                 fund_stats = WriteStats()
                 # 一个基金所有分块属于同一事务；中途写入失败不得留下半份资料。
                 with Session(self._engine) as session, session.begin():
                     for batch in _chunked(tuple(records), self._batch_size):
                         fund_stats = fund_stats.combine(write(session, source_id=source_id, records=batch))
                     if sync_type == "MARKET_DETAIL_DIVIDEND":
-                        # 手动同步成功（包括明确无分红）才推进核验时刻，与分红写入同事务。
+                        # 有可核对的事件才推进核验时刻，与分红写入同事务。
                         # 模拟结算随后读取此证据，无需定时重复抓取；失败或回滚不推进水位。
                         session.execute(text("""
                             INSERT INTO simulation_market_refresh
@@ -895,6 +960,9 @@ class TushareFundSyncService:
                     source_code_by_fund_code[fund_code] = nav.ts_code
             unresolved = sorted(set(missing_fund_codes) - set(source_code_by_fund_code))
             if unresolved:
+                # 已有精确代码的净值同步无须 fund_basic，只有补查映射时才校验它。
+                with Session(self._engine) as session:
+                    self._require_apis(session, ("fund_basic",))
                 basics = self._provider.resolve_fund_basics_by_fund_codes(tuple(unresolved))
                 for basic in basics:
                     fund_code = _require_normalized_fund_code(basic.ts_code)
@@ -923,9 +991,18 @@ class TushareFundSyncService:
             raise MarketNavIncrementalPreconditionError("fund market source code mapping is not unique")
         return ts_codes
 
+    def _require_apis(self, session: Session, apis: tuple[str, ...]):
+        source = require_tushare_source_capabilities(session, apis)
+        if isinstance(self._provider, TushareFundClient):
+            self._provider._request_rate_limit = min(self._provider._request_rate_limit, source.rate_limit_per_minute)
+        return source
+
     def _start_run(self, *, sync_type: str, requested_nav_date: date | None) -> tuple[UUID, UUID]:
         with Session(self._engine) as session, session.begin():
-            source = ensure_tushare_source(session)
+            # 首次目录初始化可登记已核准的来源。日常增量、分红和备用补拉不能补建授权。
+            if sync_type in ("CATALOG", "MARKET_CATALOG"):
+                ensure_tushare_source(session)
+            source = self._require_apis(session, _SYNC_APIS[sync_type])
             run = create_sync_run(
                 session,
                 source_id=source.source_id,

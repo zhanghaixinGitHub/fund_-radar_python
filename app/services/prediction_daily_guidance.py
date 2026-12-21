@@ -1,9 +1,14 @@
 """每日执行的审阅指引：约束实际分析过程，不自动决定方向或改变严格规则。"""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, time
 
-VERSION = "DAILY_V2_DIRECTION_AND_EVIDENCE_20261204"
-CUTOFF_GUIDANCE_VERSIONS = frozenset({VERSION, "DAILY_V2_DIRECTION_AND_EVIDENCE_20261201"})
+from app.services.direction_1d_protocol import ZONE
+
+VERSION = "DAILY_V2_DIRECTION_AND_EVIDENCE_20261217"
+CUTOFF_GUIDANCE_VERSIONS = frozenset({
+    VERSION, "DAILY_V2_DIRECTION_AND_EVIDENCE_20261204", "DAILY_V2_DIRECTION_AND_EVIDENCE_20261201",
+})
+FUND_SCHEDULE_START = date(2026, 12, 17)
 DOCUMENT = "docs_zhx/implementation/daily-prediction-review-guidance-2026-11-16.md"
 CROSS_YEAR_DATE_RULE = (
     "一日、五日、二十日和半年只要跨年，先查本份额适用的官方估值日历。"
@@ -15,10 +20,24 @@ CROSS_YEAR_DATE_RULE = (
 )
 
 
-def daily_information_cutoff(window, captured_at):
-    """每日批次按北京时间 00:30 固定信息范围，提前冻结时只到实际冻结时刻。"""
-    scheduled_at = datetime.fromisoformat(window["window_open_at"]) + timedelta(minutes=30)
-    return min(scheduled_at, captured_at)
+def scheduled_information_time(day, fund_code=None):
+    """按原批次的北京时间日期生效，旧批次续办和重跑不扩大信息范围。"""
+    return time(7) if fund_code == "017437" and day >= FUND_SCHEDULE_START else time(0, 30)
+
+
+def scheduled_information_cutoff(window, fund_code=None):
+    opened = datetime.fromisoformat(window["window_open_at"])
+    if opened.tzinfo is None:
+        raise ValueError("DAILY_WINDOW_TIMEZONE_REQUIRED")
+    day = opened.astimezone(ZONE).date()
+    return datetime.combine(day, scheduled_information_time(day, fund_code), ZONE)
+
+
+def daily_information_cutoff(window, captured_at, fund_code=None):
+    """提前冻结的资料不纳入尚未发生的事实，延迟启动不放宽计划截点。"""
+    if captured_at.tzinfo is None:
+        raise ValueError("DAILY_CAPTURE_TIMEZONE_REQUIRED")
+    return min(scheduled_information_cutoff(window, fund_code), captured_at.astimezone(ZONE))
 
 
 def review_guidance():
@@ -31,7 +50,8 @@ def review_guidance():
             "current_window": "北京时间零点切换，四周期通常从本基金下一个已核实估值日开始，前一估值日为基准。"
             "五日、二十日到第5、第20个估值日，半年从基准日加六个自然月。"
             "比较基准日用于到期验收；以信息截点前最后一个已完成的适用交易时段及已公开消息判断。"
-            "每日任务以北京时间00:30为信息截点；后续查到的资料应能证明当时已可见。"
+            "以本轮冻结的 information_cutoff 为准。北京时间默认 00:30，017437 自 2026-12-17 起为 07:00。"
+            "后续查到的资料应能证明当时已可见。"
             "尚未发生的同日白天行情是未来风险；基准日净值留到验收，保留真实比较日期。",
             "evidence": "按用途补原文，保留公开时间、取得时间、版本和引文。"
             "已成交和已结算按事实，正式公告按实际披露阶段，初步数据按参考，未证实传闻不作主依据。"
@@ -49,6 +69,10 @@ def review_guidance():
             "半年估计订单到交付、利润和收款的路径，按持仓权重与当前定价比较，以未来披露验证。"
             "逐周期独立取舍，不把单日涨跌乘期限或复制方向。",
             "cross_year_dates": CROSS_YEAR_DATE_RULE,
+            "fund_analysis": "002112、008888、017437 自 2026-12-17 按本轮四项专项清单执行。"
+            "用 app.commands.fund_daily_analysis 读冻结输入。按 docs_zhx/implementation/daily-analysis-2026-12-16.md "
+            "在各周期填写 fund_analysis，复用同一版计算，分别说明方向影响。"
+            "已发生事实缺口逐项关联 EVIDENCE_GAP，未来风险另列。盘中快照仅用于风险提示。",
             "conditional": "半年列基准、有利、不利三情景及失效条件；官方终点未核可作条件展望。",
             "publication": "本轮完成sources、prepare、实际撰写、evaluate、reviewed-trial-ref和正式发布读回。"
             "禁止按基金代码套用旧结论，不用旧116项核对、草稿或资料冻结冒充新增预测。",

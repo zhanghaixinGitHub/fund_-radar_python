@@ -1,24 +1,30 @@
-"""每日00:30任务的续办入口；每次推进同一期，单基金任务使用独立运行目录。"""
+"""每日任务的续办入口；每次推进同一期，单基金任务使用独立运行目录。"""
 
 import argparse
 import json
-from contextlib import contextmanager
+import re
+import sys
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
-from sys import argv
 from time import monotonic, sleep
 
-from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET, assert_daily_budget
+from app.services.fund_daily_budget import (
+    INDEPENDENT_RERUN_TICKET,
+    assert_daily_budget,
+    check_rerun_source,
+    initializing_rerun,
+)
 from app.services.fund_daily_prediction import TERMINAL, DailyPredictionRun, supplement_run_id
 from app.services.fund_daily_profiles import fund_checklist_directory
 from app.services.fund_daily_runtime import PROJECT, LocalDailyBackend
-from app.services.fund_daily_scope import single_run_name
+from app.services.fund_daily_scope import SINGLE_RUN_NAME, check_scheduled_runner, single_run_name
 from app.services.fund_exposure_common import now
 from app.services.material_content import material_read_cache
 
 
 @contextmanager
-def run_lock(path=None, *, wait=False):
+def run_lock(path=None, *, wait=False, init_wait_seconds=0, check_wait=None):
     """默认非阻塞获取共享业务锁；短提交可等待当前写入退出。"""
     import msvcrt
 
@@ -28,11 +34,24 @@ def run_lock(path=None, *, wait=False):
         if stream.tell() == 0:
             stream.write(b"0")
             stream.flush()
-        stream.seek(0)
-        try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
-        except OSError:
-            raise ValueError("DAILY_PREDICTION_RUN_ALREADY_ACTIVE") from None
+        # 只重试尚未拿到的锁。初始化等待和普通短写入等待各自生效。
+        deadline = monotonic() + (init_wait_seconds or (30 if wait else 0))
+        while True:
+            stream.seek(0)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                # Windows 竞争同一字节锁时既可能给 PermissionError，也可能给
+                # EDEADLK（Resource deadlock avoided）。两者都是暂时性占用，
+                # 等待模式必须在原任务时限内重试，不能把它误判为业务失败。
+                if not isinstance(error, PermissionError) and error.errno != 36:
+                    raise
+                if monotonic() >= deadline:
+                    raise ValueError("DAILY_PREDICTION_RUN_ALREADY_ACTIVE") from None
+                if check_wait is not None:
+                    check_wait()
+                sleep(0.5)
         try:
             yield
         finally:
@@ -44,6 +63,48 @@ def fund_execution_lock(directory, code):
     if not code or len(code) != 6 or not code.isascii() or not code.isdecimal():
         raise ValueError("DAILY_FUND_CODE_INVALID")
     return run_lock(directory / "fund-business" / code / "execution.lock")
+
+
+@contextmanager
+def command_locks(args, instant):
+    """同批次与同基金全程互斥，跨基金只在共用业务阶段互斥。"""
+    if args.single_fund and not args.rerun_from:
+        directory = PROJECT / ".local-runs" / single_run_name(instant, args.single_fund)
+    else:
+        directory = args.run_dir.resolve() if args.run_dir else None
+    single = SINGLE_RUN_NAME.fullmatch(directory.name) if directory else None
+    if not single or args.rerun_from or directory.parent != (PROJECT / ".local-runs").resolve():
+        # 独立人工重跑需要先核原目录、写新票据，保留原有串行边界。
+        with run_lock(wait=bool(args.refresh_checklist), init_wait_seconds=90 if args.single_fund else 0):
+            yield None
+        return
+
+    def guard():
+        assert_daily_budget(directory, now())
+
+    guard()
+    with (run_lock(directory / "commander-control.lock"),
+          fund_execution_lock(directory, single[1]), ExitStack() as writes):
+        timing = {"wait_seconds": 0.0}
+
+        def acquire():
+            started = monotonic()
+            writes.enter_context(run_lock(wait=bool(args.refresh_checklist),
+                                          init_wait_seconds=90 if args.single_fund else 0, check_wait=guard))
+            timing["wait_seconds"] += monotonic() - started
+            guard()
+
+        @contextmanager
+        def market_slot(*, reacquire=True):
+            # 净值和分红同步器本身持数据库逐基金锁。只松开公共锁，原目录的两个锁保留。
+            writes.close()
+            guard()
+            yield timing
+            if reacquire:
+                acquire()
+
+        acquire()
+        yield market_slot if args.single_fund else None
 
 
 @material_read_cache
@@ -66,16 +127,46 @@ def main():
     scope_args.add_argument("--top-holdings", action="store_true", help="定时批次首次初始化时，按持有金额取前十只")
     scope_args.add_argument("--single-fund", help="定时批次首次初始化时，只处理此正份额基金")
     args = parser.parse_args()
+    check_scheduled_runner(args.single_fund)
     if args.top_holdings and (not args.initialize_only or args.supplements_only or args.refresh_checklist
                               or args.resume_batch or args.resume_only):
         parser.error("前十名单只在定时批次初始化时生成；续办直接读取原名单")
-    from app.services.prediction_trial_v2 import storage_check
-
     instant = now()
     if args.single_fund and (not args.initialize_only or args.run_dir and not args.rerun_from
                              or args.supplements_only or args.refresh_checklist or args.resume_batch
                              or args.resume_only):
         parser.error("单基金仅用于当天独立批次的初始化；续办直接指定已绑定目录")
+    with initializing_rerun() if args.rerun_from else nullcontext():
+        with command_locks(args, instant) as market_slot:
+            initialized = _run(parser, args, instant, market_slot)
+            if initialized and market_slot:
+                from app.services.fund_daily_discovery import collect
+
+                # 目录访问仍不占公共锁，但避免原轮另一进程同时采集或重新初始化。
+                with market_slot(reacquire=False):
+                    collect(*initialized)
+                    _auto_receipts(*initialized)
+                return
+        if initialized:
+            from app.services.fund_daily_discovery import collect
+
+            collect(*initialized)
+            _auto_receipts(*initialized)
+
+
+def _auto_receipts(directory, state):
+    if not isinstance(state, dict):
+        return
+    if state.get("scope") == ["008888"]:
+        from app.services.fund_008888_auto_receipts import publish
+
+        publish(directory, state)
+    _emit(directory, state)
+
+
+def _run(parser, args, instant, market_slot):
+    from app.services.prediction_trial_v2 import storage_check
+
     rerun_source_state = None
     if args.rerun_from:
         from app.services.fund_exposure_common import read
@@ -98,16 +189,41 @@ def main():
             parser.error("原批次与本次单基金、日期不一致")
         if not deadline or instant >= datetime.fromisoformat(deadline):
             parser.error("原预测窗口已结束，不能发起原批次重跑")
+        thread_id = check_rerun_source(args.single_fund, source, instant)
+        storage_check(instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
         versioned_save(directory / INDEPENDENT_RERUN_TICKET, {
             "mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(directory),
+            "thread_id": thread_id,
             "armed_at": instant.isoformat(), "window_deadline_at": deadline,
             "fund_code": args.single_fund, "source_run_dir": str(source),
         })
     storage_check(instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat())
     name = single_run_name(instant, args.single_fund) if args.single_fund else f"daily-prediction-{instant:%Y%m%d}"
     directory = args.run_dir or PROJECT / ".local-runs" / name
-    if not args.refresh_checklist:
-        assert_daily_budget(directory, now())
+    assert_daily_budget(directory, now())
+    if args.initialize_only and args.single_fund and not (directory / "run.json").is_file():
+        from app.services.fund_daily_guard import summary
+
+        info = summary(directory, at=now())
+        if info.get("stop_new_work") or info.get("supplement_closed"):
+            print(json.dumps({"guard": info, "accepted": False}, ensure_ascii=False))
+            raise SystemExit(2)
+    # 原轮续办、成批补件和重复初始化不能绕过单基金派工额度。清单转写只整理已收资料。
+    if not args.refresh_checklist and (directory / "run.json").is_file():
+        from app.services.fund_daily_guard import before_work, summary
+
+        if summary(directory):
+            if args.initialize_only:
+                parser.exit(2, "本轮已有初始化记录，仅按原票据绑定和核对，不重新采集。\n")
+            from app.services.fund_daily_commander import Commander
+            from app.services.fund_exposure_common import read
+
+            snapshot = Commander(directory, read(directory / "run.json"), now()).snapshot()
+            info = before_work(directory.resolve(), now(), "supplement" if args.supplements_only else "resume",
+                               snapshot)
+            if info.get("stop_new_work") or info.get("supplement_closed"):
+                print(json.dumps({"guard": info, "accepted": False}, ensure_ascii=False))
+                raise SystemExit(2)
     if args.supplements_only:
         from app.services.fund_daily_services import ensure_services
         from app.services.fund_daily_supplements import record_supplement_summary
@@ -133,6 +249,7 @@ def main():
             current = {**state, "checked_at": at}
             options = {"recover_materials": backend.recover_materials} if direct else {}
             supplement = backend.supplements(current, backend.save_profiles(scope)).process(current, **options)
+            assert_daily_budget(directory, now())
             record_supplement_summary(directory, current, supplement)
         finally:
             backend.close()
@@ -156,6 +273,7 @@ def main():
         profile = read_checklist_profile(directory, code)
         ledger = directory / "supplement-funds" / (code + ".json")
         audit = read(ledger) if ledger.is_file() else {}
+        assert_daily_budget(directory, now())
         if (audit and audit.get("job_id") == supplement_run_id(state)
                 and audit.get("day") == instant.date().isoformat() and audit.get("window") == state["window"]):
             pending_count = save_fund_receipts_checklist(
@@ -186,6 +304,7 @@ def main():
             "reviewed_before": original.get("reviewed_period_count"),
             "pending_before": original.get("pending_funds"),
         }
+        assert_daily_budget(directory, now())
         versioned_save(directory / "morning-resume.json", resume_receipt)
     from app.services.fund_daily_services import ensure_services
 
@@ -207,6 +326,7 @@ def main():
                 or datetime.fromisoformat(started).astimezone(ZONE).date().isoformat() != current["target_nav_date"]
             ):
                 raise ValueError("RESUME_BATCH_WRONG_PREDICTION_WINDOW")
+        assert_daily_budget(directory, now())
         versioned_save(
             directory / "run.json",
             {
@@ -228,6 +348,8 @@ def main():
         }
         if args.initialize_only:
             inputs["initialize_only"] = True
+            if market_slot:
+                inputs["market_slot"] = market_slot
         result = runner.advance(**inputs)
         if result["status"] == "WAITING_MATERIALS":
             print(json.dumps({"status": result["status"], "job_id": result["batch"]["job_id"]}), flush=True)
@@ -255,6 +377,7 @@ def main():
             reviewed_after=result.get("reviewed_period_count"),
             pending_after=result.get("pending_funds"),
         )
+        assert_daily_budget(directory, now())
         versioned_save(directory / "morning-resume.json", resume_receipt)
     if rerun_source_state is not None:
         rerun_state = read(directory / "run.json")
@@ -263,6 +386,14 @@ def main():
                 or rerun_state.get("window") != rerun_source_state["window"]
                 or rerun_state.get("scope_selection") != rerun_source_state["scope_selection"]):
             raise ValueError("DAILY_RERUN_ORIGINAL_CONTEXT_CHANGED")
+    if args.initialize_only and args.single_fund and result["status"] == "READY_FOR_DISPATCH":
+        return directory, result
+    _emit(directory, result)
+    raise SystemExit(0 if result["status"] in {"CLOSED", "NO_POSITIVE_POSITION"} else 2)
+
+
+def _emit(directory, result):
+    """派工前先保存同轮自动核查，再输出最新统计，避免误报尚未签收的数量。"""
     print(
         json.dumps(
             {
@@ -292,11 +423,32 @@ def main():
             ensure_ascii=False,
         )
     )
-    raise SystemExit(0 if result["status"] in {"CLOSED", "NO_POSITIVE_POSITION"}
-                     or args.single_fund and result["status"] == "READY_FOR_DISPATCH" else 2)
+
+
+def _startup_failure(error):
+    """仅交回可定位的项目代码位置和原因码，绝不回显异常正文、命令参数或凭据。"""
+    failure = {"error": "DAILY_START_PREDICTION_FAILED", "before_new_work": "STOP",
+               "exception": type(error).__name__}
+    if isinstance(error, (ValueError, RuntimeError)) and re.fullmatch(
+            r"(?:F03|DAILY|READY|NAV|RATING|MARKET|EXPOSURE)_[A-Z0-9_]{1,80}", str(error)):
+        failure["cause"] = str(error)
+    trace = error.__traceback__
+    while trace:
+        frame = trace.tb_frame
+        name = Path(frame.f_code.co_filename).name
+        if (frame.f_globals.get("__name__", "").startswith(("app.commands.", "app.services.", "__main__"))
+                and re.fullmatch(r"[a-z0-9_]+\.py", name)
+                and frame.f_code.co_name not in {"require", "_require", "guard"}):
+            failure["location"] = f"{name}:{trace.tb_lineno}"
+        trace = trace.tb_next
+    return failure
 
 
 if __name__ == "__main__":
-    refresh = any(arg.split("=", 1)[0] == "--refresh-checklist" for arg in argv[1:])
-    with run_lock(wait=refresh):
+    try:
         main()
+    except Exception as exc:
+        if "--initialize-only" not in sys.argv or "--single-fund" not in sys.argv:
+            raise
+        print(json.dumps(_startup_failure(exc)), flush=True)
+        raise SystemExit(1) from None

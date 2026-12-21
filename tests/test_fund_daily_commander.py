@@ -465,7 +465,7 @@ def test_single_fund_business_only_publishes_a_valid_review(tmp_path, monkeypatc
 @pytest.mark.parametrize(("code", "advice_current", "history_status", "body_verified"), [
     ("000001", current, history, None)
     for current in (True, False) for history in ("pending", "ready", "unavailable")
-] + [("008888", True, "ready", valid) for valid in (True, False)])
+] + [(fund, True, "ready", valid) for fund in ("008888", "002112") for valid in (True, False)])
 def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp_path, monkeypatch, advice_current,
                                                                               history_status, code, body_verified):
     from app.commands import fund_daily_check
@@ -478,7 +478,7 @@ def test_live_verification_reads_current_business_and_rejects_changed_advice(tmp
 
     s = state([code])
     s.update(scope_hash=digest(s["scope"]), workflow_version="HOLDINGS_END_TO_END_V1")
-    if code == "008888":
+    if code in {"008888", "002112"}:
         s["scope_selection"] = select_single_holding(code, [code])
         monkeypatch.setattr(fund_material_news, "current", lambda _: {"checkedAt": AT.isoformat()})
     monkeypatch.setattr(fund_daily_check, "PROJECT", tmp_path)

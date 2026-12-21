@@ -14,7 +14,8 @@ def disclosure_directory(code):
 
 
 def nav_sources(code):
-    return f"{NAV_API}，查询 `{code}.OF`；核对本份额正式净值历史 https://fundf10.eastmoney.com/jjjz_{code}.html 及管理人披露"
+    return (f"{NAV_API}，查询 `{code}.OF`；核对本份额正式净值历史 "
+            f"https://fundf10.eastmoney.com/jjjz_{code}.html 及管理人披露")
 
 
 def section_for(use):
@@ -34,7 +35,7 @@ def complete_analysis_rules(rules):
                 and all((rules.get("prediction") or {}).get(horizon) for horizon in CYCLES))
 
 
-def checklist_requirements(code, profile):
+def checklist_requirements(code, profile, *, window=None):
     """共用项目复用同一规则；资产、合同基准和周期资料取自该基金档案。"""
     focus = profile.get("supplement_focus", {})
     directory = disclosure_directory(code)
@@ -66,7 +67,8 @@ def checklist_requirements(code, profile):
             "核对回撤起止、交易日缺口及异常跳点；按基金类型核大小盘、行业、币种、利率或信用暴露",
             dimension="risk"),
         row("rating_execution", "评分", "目标执行 · 生效合同、资产比例明细、实际跟踪或策略执行记录",
-            f"{profile.get('contract_source') or '在基金公告目录查本份额基金合同及修订公告'}；{report}；{benchmark_source}",
+            f"{profile.get('contract_source') or '在基金公告目录查本份额基金合同及修订公告'}；"
+            f"{report}；{benchmark_source}",
             RATING_WINDOW, "核对合同基准及生效段，按产品适用口径核跟踪误差、比例门槛或实际策略执行",
             dimension="efficiency"),
         row("rating_stability", "评分", "业绩稳定性 · 月末与滚动区间回报、基准及正式比较组",
@@ -102,7 +104,8 @@ def checklist_requirements(code, profile):
             row("rating_return", "评分", "同类收益排名 · 一年总收益及三年年化收益",
                 f"{own_nav}；按基金报告核同指数联接 C 类及主题比较组，再查正式净值与分红",
                  RATING_WINDOW,
-                 "分窗口核 C 份额、跟踪指数和净值历史是否完整。按评分规则确认主题组资格，保存实际收益、组别、名次和样本数",
+                 "分窗口核 C 份额、跟踪指数和净值历史是否完整。按评分规则确认主题组资格，"
+                 "保存实际收益、组别、名次和样本数",
                  dimension="return"),
             row("rating_risk", "评分", "下跌风险 · 各合同基准和本基金三年最大跌幅",
                 f"{own_nav}；{benchmark_source}；中证指数 https://www.csindex.com.cn/",
@@ -167,7 +170,8 @@ def checklist_requirements(code, profile):
         rows.append(row(
             "prediction_overseas_alignment", "四周期预测",
             "境外市场实际交易日、收市时点、估值折算汇率和已披露对冲",
-            f"{market}；{profile.get('contract_source') or directory}；{FX_SOURCE}；跨币种按基金合同列明渠道向管理人或托管人核对",
+            f"{market}；{profile.get('contract_source') or directory}；{FX_SOURCE}；"
+            "跨币种按基金合同列明渠道向管理人或托管人核对",
             "基准及目标的本份额估值日，匹配境外市场当地交易日和对应汇率",
             "区分两地假日、提前收市、已经发生的境外行情、汇率及未知对冲比例",
             horizons=CYCLES,
@@ -206,4 +210,10 @@ def checklist_requirements(code, profile):
             "verification": "核对所需日期、基金或证券身份、数据口径与原件，缺项保留待核",
             **requirement,
         })
+    if profile.get("cutoff_checklist"):
+        from app.services.fund_daily_discovery import discovery_requirements
+        from app.services.fund_daily_topics import requirements
+
+        rows.extend(requirements(code, window))
+        rows.extend(discovery_requirements(code))
     return rows

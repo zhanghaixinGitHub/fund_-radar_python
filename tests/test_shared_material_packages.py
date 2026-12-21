@@ -1,6 +1,7 @@
 import pytest
 from app.core.config import get_settings
 from app.services import daily_shared_inputs as shared
+from app.services import fund_materials_store as materials
 from app.services import shared_material_packages as packages
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import read, save
@@ -9,6 +10,7 @@ from app.services.fund_materials_store import versioned_save
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(materials, "PROJECT", tmp_path)
     monkeypatch.setattr(shared, "STORE_ROOT", tmp_path / "objects")
     return tmp_path
 
@@ -24,7 +26,12 @@ def _bundle():
 
 
 def _archive(path, data):
-    return path.parent / "versions" / (digest({"source_file": path.name, "value": data}) + ".json")
+    record = {"source_file": path.name, "value": data}
+    archive = path.parent / "versions" / (digest(record) + ".json")
+    if len(str(archive.resolve())) > 210:
+        record["source_path"] = str(path.resolve())
+        return materials.PROJECT / ".local-runs/material-version-archives" / (digest(record) + ".json")
+    return archive
 
 
 def test_archive_and_current_use_one_version_and_only_add_changed_objects(store):

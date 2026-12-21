@@ -67,11 +67,12 @@ def test_independent_rerun_keeps_old_budget_and_stops_at_earlier_cutoff(tmp_path
         assert_daily_budget(replay, window_end)
 
 
-@pytest.mark.parametrize("code", ["008888", "002112"])
+@pytest.mark.parametrize("code", ["008888", "002112", "017437"])
 def test_single_fund_requires_its_own_ticket_and_obeys_original_window(tmp_path, monkeypatch, code):
     from app.services.fund_daily_scope import single_run_name
 
     directory = tmp_path / single_run_name(AT, code)
+    monkeypatch.setenv("CODEX_THREAD_ID", "single-fund-thread")
     monkeypatch.setattr("app.services.fund_daily_budget.GATE_ROOT", tmp_path)
     _, original = prepare(tmp_path)
     versioned_save(tmp_path / "armed.json", original)

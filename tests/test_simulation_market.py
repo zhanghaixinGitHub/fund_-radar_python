@@ -161,6 +161,34 @@ def test_open_product_scope_does_not_admit_demo_prices():
     assert unsupported_reason(fund) == "尚无可核验的同源单位净值。"
 
 
+@pytest.mark.parametrize("code,nav,admitted", [
+    ("002112", "2.6889", True), ("002112", "0", False), ("008888", "1.52", False), ("017437", "1.82", False),
+])
+def test_publisher_eligibility_is_limited_to_approved_share(code, nav, admitted):
+    fund = SimpleNamespace(fund_code=code, data_source="DBFUND_OFFICIAL_NAV", unit_nav=Decimal(nav))
+    assert (unsupported_reason(fund) is None) == admitted
+
+
+@pytest.mark.parametrize("status,count", [("FAILED", 0), ("PARTIAL_SUCCESS", 2), ("SUCCEEDED", 0)])
+def test_returned_failure_never_advances_dividend_time(monkeypatch, status, count):
+    from app.services import simulation_market as service
+
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.execute.return_value.scalar.return_value = None
+    session.scalar.side_effect = ["008888.OF", date(2026, 12, 15)]
+    monkeypatch.setattr(service, "Session", lambda _engine: session)
+    monkeypatch.setattr(service, "get_engine", lambda: None)
+    sync = MagicMock()
+    sync.sync_market_nav_history.return_value = SimpleNamespace(status="SUCCEEDED")
+    sync.sync_market_dividends.return_value = SimpleNamespace(status=status, fetched_count=count)
+    monkeypatch.setattr(service, "TushareFundSyncService", lambda: sync)
+    service._refresh_one("008888")
+    commands = [str(call.args[0]) for call in session.execute.call_args_list]
+    assert "FAILED" in commands[-1]
+    assert all("dividends_verified_at" not in q for q in commands)
+
+
 @pytest.mark.parametrize("ts_code", ["018853.OF", "510050.SH", "159915.SZ"])
 def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(monkeypatch, ts_code):
     """放开场内外类型后，两种资料都必须进入刷新流程；测试不请求真实供应商。"""
@@ -173,6 +201,8 @@ def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(mon
     monkeypatch.setattr(service, "Session", lambda _engine: session)
     monkeypatch.setattr(service, "get_engine", lambda: None)
     sync = MagicMock()
+    sync.sync_market_nav_history.return_value = SimpleNamespace(status="SUCCEEDED")
+    sync.sync_market_dividends.return_value = SimpleNamespace(status="SUCCEEDED", fetched_count=1)
     monkeypatch.setattr(service, "TushareFundSyncService", lambda: sync)
 
     service._refresh_one(ts_code.split(".")[0])
@@ -181,7 +211,9 @@ def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(mon
     assert sync.sync_market_nav_history.call_args.args == ((ts_code,),)
     sync.sync_market_dividends.assert_called_once_with((ts_code,))
     sync.close.assert_called_once()
-    assert any("SUCCEEDED" in str(call.args[0]) for call in session.execute.call_args_list)
+    # 同步器已经在写入分红的同一事务内登记核验时间，外层不能重复推进。
+    assert not any("FAILED" in str(call.args[0]) or "dividends_verified_at" in str(call.args[0])
+                   for call in session.execute.call_args_list)
 
 
 def test_scheduled_market_refresh_uses_scoped_codes_and_saves_nav_readback(tmp_path, monkeypatch):
@@ -196,6 +228,7 @@ def test_scheduled_market_refresh_uses_scoped_codes_and_saves_nav_readback(tmp_p
         refresh_status="SUCCEEDED",
         refresh_message=None,
         source="DBFUND_OFFICIAL_NAV+TUSHARE_PRO_FUND",
+        dividends_verified_at=datetime.fromisoformat("2026-12-08T00:30:00+08:00"),
         navs=[SimpleNamespace(nav_date=date(2026, 12, 4)), SimpleNamespace(nav_date=date(2026, 12, 7))],
     )
     monkeypatch.setattr(service, "read_market", lambda *args: market)
@@ -212,6 +245,8 @@ def test_scheduled_market_refresh_uses_scoped_codes_and_saves_nav_readback(tmp_p
         "status": "SUCCEEDED",
         "source": "DBFUND_OFFICIAL_NAV+TUSHARE_PRO_FUND",
         "latest_nav_date": "2026-12-07",
+        "dividends_verified_at": "2026-12-08T00:30:00+08:00",
+        "read_back_at": "2026-12-08T00:30:00+08:00",
         "nav_dates": ["2026-12-04", "2026-12-07"],
         "message": None,
     }]

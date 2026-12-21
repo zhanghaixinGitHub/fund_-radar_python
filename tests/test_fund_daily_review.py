@@ -48,6 +48,13 @@ def test_prepare_then_evaluate_actual_file_and_only_then_link_for_publication(tm
     Path(result["reviews_file"]).write_text("actual-reviewed-input")
     final = prepare_daily_review(tmp_path, packet)
     assert read(reference)["trial_directory"] == final["trial_directory"]
+    from app.services import fund_materials_store
+
+    assert fund_materials_store.PROJECT.is_relative_to(tmp_path.parent)
+    archive = fund_materials_store.PROJECT / ".local-runs/material-version-archives"
+    # 审阅目录含 64 位版本号，Windows 下经常触发短路径留档。
+    if archive.exists():
+        assert any(str(tmp_path) in read(p).get("source_path", "") for p in archive.glob("*.json"))
     # 同材料晚到净值改变，必须产生新的准备输入，不能沿用缺净值的旧包。
     versioned_save(path, {**request, "nav_input_hash": "nav-2"})
     changed = prepare_daily_review(tmp_path, packet)

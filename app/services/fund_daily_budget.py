@@ -1,16 +1,20 @@
 """限制每日任务的运行时间，记录已经完成的全持仓复核。"""
 
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.services.direction_1d_protocol import digest
-from app.services.fund_daily_scope import SINGLE_RUN_NAME
+from app.services.fund_daily_scope import SINGLE_RUN_NAME, check_scheduled_runner
 from app.services.fund_exposure_common import PROJECT, read
 
 MAX_RUNTIME_MINUTES = 300
-FUND_RUNTIME_MINUTES = {"008888": 120, "002112": 120}
+FUND_RUNTIME_MINUTES = {"008888": 120, "002112": 120, "017437": 120}
 GATE_ROOT = PROJECT / ".local-runs/daily-recovery"
 INDEPENDENT_RERUN_TICKET = "independent-rerun-budget.json"
+_initializing_rerun = ContextVar("initializing_daily_rerun", default=False)
 
 
 class DailyBudgetReached(Exception):
@@ -33,38 +37,115 @@ def runtime_deadline(ticket):
 
 
 def assert_runtime(ticket, at):
+    if at < runtime_start(ticket):
+        raise ValueError("DAILY_CLOCK_BEFORE_ORIGINAL_START")
     if at >= runtime_deadline(ticket):
         raise DailyBudgetReached(
             f"DAILY_TIME_LIMIT_PAUSED_NOT_ACCEPTED：本轮已达 {runtime_minutes(ticket)} 分钟，保留原待办。"
         )
 
 
+def _require_session(ticket):
+    if not ticket.get("thread_id") or ticket["thread_id"] != os.environ.get("CODEX_THREAD_ID"):
+        raise ValueError("DAILY_SINGLE_HOLDING_ORIGINAL_THREAD_REQUIRED")
+
+
+def check_rerun_source(code, source, at):
+    """只有原会话里已暂停的批次可进入独立重跑的首次初始化。"""
+    from app.services.fund_daily_commander import identity
+
+    ticket = read(GATE_ROOT / "funds" / code / "armed.json")
+    _require_session(ticket)
+    if (ticket.get("fund_code") != code or ticket.get("day") != at.date().isoformat()
+            or ticket.get("enabled") or ticket.get("pause_status") not in {"PAUSED_TIME_LIMIT", "PAUSED_ROUND_LIMIT"}
+            or (ticket.get("source_run_dir") or ticket.get("run_dir")) != str(source)):
+        raise ValueError("DAILY_RERUN_REQUIRES_PAUSED_ORIGINAL")
+    original = identity(read(Path(source) / "run.json"))
+    bound = ticket.get("identity") or {}
+    if any(original[key] != bound.get(key) for key in ("owner_hash", "scope", "window", "day")):
+        raise ValueError("DAILY_RERUN_ORIGINAL_IDENTITY_CHANGED")
+    return ticket["thread_id"]
+
+
+@contextmanager
+def initializing_rerun():
+    # 授权的重跑先初始化、后 DailyArm。仅本次初始化命令允许以原会话的暂停票据开工。
+    token = _initializing_rerun.set(True)
+    try:
+        yield
+    finally:
+        _initializing_rerun.reset(token)
+
+
+def _check_binding(directory, at, code):
+    check_scheduled_runner(code)
+    path = GATE_ROOT / "funds" / code / "armed.json"
+    ticket = read(path) if path.is_file() else {}
+    if (ticket.get("run_dir") != str(directory) or ticket.get("fund_code") != code
+            or ticket.get("day") != at.date().isoformat() or ticket.get("enabled") is not True):
+        raise ValueError("DAILY_SINGLE_HOLDING_GATE_NOT_ACTIVE")
+    _require_session(ticket)
+    assert_runtime(ticket, at)
+    marker_path = path.with_name("active-session.json")
+    if marker_path.is_file():
+        marker = read(marker_path)
+        if any(marker.get(key) != ticket.get(key) for key in ("fund_code", "thread_id", "day", "enabled", "armed_at")):
+            raise ValueError("DAILY_SINGLE_HOLDING_SESSION_MARKER_CHANGED")
+    state_path = directory / "run.json"
+    binding = ticket.get("identity")
+    if state_path.is_file():
+        state = read(state_path)
+        deadline = state["window"].get("deadline_at")
+        if not deadline:
+            raise ValueError("DAILY_SINGLE_HOLDING_WINDOW_DEADLINE_REQUIRED")
+        if at >= datetime.fromisoformat(deadline):
+            raise DailyBudgetReached("DAILY_SINGLE_HOLDING_WINDOW_EXPIRED：已到原预测窗口截止，保留原待办。")
+        from app.services.fund_daily_commander import identity
+        from app.services.fund_daily_stop_gate import single_scope_matches
+
+        if (not single_scope_matches(state, code) or state.get("checked_at", "")[:10] != ticket["day"]
+                or binding and binding != identity(state)):
+            raise ValueError("DAILY_SINGLE_HOLDING_ORIGINAL_IDENTITY_CHANGED")
+    elif binding:
+        raise ValueError("DAILY_SINGLE_HOLDING_ORIGINAL_STATE_MISSING")
+    return ticket
+
+
 def assert_daily_budget(directory, at):
     directory = Path(directory).resolve()
     single_run = SINGLE_RUN_NAME.fullmatch(directory.name)
     if single_run:
-        path = GATE_ROOT / "funds" / single_run[1] / "armed.json"
-        ticket = read(path) if path.is_file() else {}
-        if (ticket.get("run_dir") != str(directory) or ticket.get("fund_code") != single_run[1]
-                or ticket.get("day") != at.date().isoformat() or not ticket.get("enabled")):
-            raise ValueError("DAILY_SINGLE_HOLDING_GATE_NOT_ACTIVE")
-        assert_runtime(ticket, at)
-        state_path = directory / "run.json"
-        if state_path.is_file():
-            deadline = read(state_path)["window"].get("deadline_at")
-            if deadline and at >= datetime.fromisoformat(deadline):
-                raise DailyBudgetReached("DAILY_SINGLE_HOLDING_WINDOW_EXPIRED：已到原预测窗口截止，保留原待办。")
+        _check_binding(directory, at, single_run[1])
         return
     independent = directory / INDEPENDENT_RERUN_TICKET
     if independent.is_file():
         ticket = read(independent)
+        check_scheduled_runner(ticket.get("fund_code"))
         if (Path(ticket["run_dir"]).resolve() != directory
                 or ticket.get("mode") != "AUTHORIZED_INDEPENDENT_RERUN"):
             raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
         assert_runtime(ticket, at)
         if at >= datetime.fromisoformat(ticket["window_deadline_at"]):
             raise DailyBudgetReached("DAILY_RERUN_WINDOW_EXPIRED：补跑已到原预测窗口截止，保留原待办。")
+        if code := ticket.get("fund_code"):
+            if _initializing_rerun.get():
+                _require_session(ticket)
+                check_rerun_source(code, ticket["source_run_dir"], at)
+            else:
+                binding = _check_binding(directory, at, code)
+                if (not binding.get("independent_rerun") or binding["armed_at"] != ticket["armed_at"]
+                        or binding.get("source_run_dir") != ticket.get("source_run_dir")
+                        or ticket.get("thread_id", binding["thread_id"]) != binding["thread_id"]):
+                    raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
+        elif (directory / "run.json").is_file():
+            if (read(directory / "run.json").get("scope_selection") or {}).get("policy") == "SINGLE_HOLDING":
+                raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
         return
+    # 不能移除单基金重跑票据或换目录名后落入不受单基金时限约束的旧总任务通道。
+    state_path = directory / "run.json"
+    if directory.parent == PROJECT / ".local-runs" and state_path.is_file():
+        if (read(state_path).get("scope_selection") or {}).get("policy") == "SINGLE_HOLDING":
+            raise ValueError("DAILY_SINGLE_HOLDING_GATE_NOT_ACTIVE")
     path = GATE_ROOT / "armed.json"
     if not path.is_file():
         return

@@ -85,7 +85,7 @@ def test_internal_fund_list_and_detail_accept_service_token(monkeypatch) -> None
     monkeypatch.setattr(
         funds,
         "list_funds",
-        lambda _keyword, _fund_type, _page_size, _cursor, _page: InternalFundPage(
+        lambda _keyword, _fund_type, _page_size, _cursor, _page, *, fund_codes: InternalFundPage(
             items=(summary,), next_cursor=None, page=None, page_size=2, total_count=1, total_pages=1
         ),
     )
@@ -211,13 +211,14 @@ def test_internal_fund_list_uses_page_mode_and_rejects_cursor_conflict(monkeypat
     monkeypatch.setattr(
         funds,
         "list_funds",
-        lambda keyword, fund_type, page_size, cursor, page: received.append(
+        lambda keyword, fund_type, page_size, cursor, page, *, fund_codes: received.append(
             {
                 "keyword": keyword,
                 "fund_type": fund_type,
                 "page_size": page_size,
                 "cursor": cursor,
                 "page": page,
+                "fund_codes": fund_codes,
             }
         )
         or InternalFundPage(items=(), page=3, page_size=10, total_count=43, total_pages=5),
@@ -236,8 +237,8 @@ def test_internal_fund_list_uses_page_mode_and_rejects_cursor_conflict(monkeypat
     assert page_response.json()["total_count"] == 43
     assert page_response.json()["total_pages"] == 5
     assert received == [
-        {"keyword": None, "fund_type": None, "page_size": 10, "cursor": None, "page": None},
-        {"keyword": None, "fund_type": "BOND", "page_size": 10, "cursor": None, "page": 3},
+        {"keyword": None, "fund_type": None, "page_size": 10, "cursor": None, "page": None, "fund_codes": None},
+        {"keyword": None, "fund_type": "BOND", "page_size": 10, "cursor": None, "page": 3, "fund_codes": None},
     ]
     assert conflict_response.status_code == 422
     assert conflict_response.json()["detail"]["code"] == "PAGINATION_MODE_CONFLICT"

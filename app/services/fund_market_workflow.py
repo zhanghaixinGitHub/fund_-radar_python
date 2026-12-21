@@ -10,6 +10,18 @@ from app.services.fund_market_preparation import MarketFundPreparation, market_s
 logger = get_logger(__name__)
 
 
+def rating_message(result, pending_events):
+    """流程找到已有分数不等于实测完整，延期的更新类别也不是缺少的原始资料数。"""
+    rule = result.get("newRule") or {}
+    items = rule.get("items") or []
+    measured = sum((item.get("ratingCoverage") or {}).get("kind") == "完整分" for item in items)
+    estimated = sum((item.get("ratingCoverage") or {}).get("kind") == "估算分" for item in items)
+    coverage = f"其中已核完整分 {measured} 只，估算分 {estimated} 只。" if measured or estimated else ""
+    return (f"月度评分已有结果 {result['rated']} 只。{coverage}"
+            f"本月已有结果的类别 {len(result.get('alreadyCurrent', []))} 个，"
+            f"延期更新 {len(result.get('deferred', []))} 类，{len(pending_events)} 只基金有事项待复核。")
+
+
 class MarketSyncWorkflow:
     """生命周期限定为一个批次；来源失败不影响其他基金采集，也不复用上次就绪标志。"""
 
@@ -182,8 +194,5 @@ class MarketSyncWorkflow:
             "created": result["newRule"]["published"] if result.get("newRule") else result["rated"],
             "skipped": result["notRated"],
             "review_required": pending_events,
-            "message": (
-                f"月度评分：完整{result['rated']}只，{len(result.get('alreadyCurrent', []))}类本月已有结果；"
-                f"{len(deferred)}类资料待补充，{len(pending_events)}只基金有事项待复核"
-            ),
+            "message": rating_message(result, pending_events),
         }

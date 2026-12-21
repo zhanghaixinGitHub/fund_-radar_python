@@ -250,7 +250,7 @@ def freeze_request(folder, owner, code, horizon, window, handoff, *, nav_input_h
     }
 
 
-def import_reviewed_trial(folder, owner, code, horizon, window, materials_input_hash):
+def import_reviewed_trial(folder, owner, code, horizon, window, materials_input_hash, *, daily_directory=None):
     """发布已有的完整第二版严格审阅；普通 review.json 不构成发布凭据。"""
     from app.services.fund_prediction_snapshot_compat import materials_input_identity
     from app.services.prediction_review_v2_publication import publish_trial
@@ -278,6 +278,11 @@ def import_reviewed_trial(folder, owner, code, horizon, window, materials_input_
                 raise ValueError("V2_DAILY_TRIAL_MATERIALS_CHANGED")
             if materials_input_identity(material) != materials_input_hash:
                 raise ValueError("V2_DAILY_TRIAL_MATERIALS_CHANGED")
-    result = publish_trial(directory, adopt=True)
+    result = publish_trial(directory, adopt=True, daily_directory=daily_directory)
+    if daily_directory is not None:
+        from app.services.fund_daily_budget import assert_daily_budget
+        from app.services.fund_exposure_common import now
+
+        assert_daily_budget(daily_directory, now())
     versioned_save(Path(folder) / "v2-import-receipt.json", result)
     return result

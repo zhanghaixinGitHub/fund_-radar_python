@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from datetime import date, datetime, time
@@ -15,6 +16,7 @@ from app.db.session import get_engine
 from app.services.daily_shared_inputs import FORMAT as SHARED_INPUT_FORMAT
 from app.services.daily_shared_inputs import shared_reads
 from app.services.direction_1d_protocol import ZONE, canonical, digest, label
+from app.services.fund_daily_analysis import analysis_pass
 from app.services.fund_exposure_common import read
 from app.services.material_file_access import physical_path
 from app.services.material_packet_storage import FORMAT as TEXT_REFERENCE_FORMAT
@@ -162,6 +164,20 @@ def _public_period(row, assessment, original, source, reviewed_at):
     return result
 
 
+def _check_raw_receipts(verification, cache):
+    for receipt in verification.get("raw_receipt_checks", []):
+        path = Path(receipt["path"]).resolve()
+        if not path.is_relative_to(SOURCE_ROOT.resolve()):
+            raise ValueError("V2_PUBLICATION_RECEIPT_PATH_INVALID")
+        if receipt["scheme"] == "PAYLOAD":
+            actual = digest(_load(path, cache))
+        else:
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != receipt["hash"]:
+            raise ValueError("V2_PUBLICATION_RAW_RECEIPT_CHANGED")
+
+
 def prepare_release(ledger_path: Path, *, holdings=None, clock=None):
     """复用已验收的研究，不生成新方向；把本机依据封入可审计正式档案。"""
     clock = clock or datetime.now(ZONE)
@@ -209,17 +225,7 @@ def prepare_release(ledger_path: Path, *, holdings=None, clock=None):
     if set(originals) != {(r["fund_code"], r["horizon"]) for r in rows}:
         raise ValueError("V2_PUBLICATION_ORIGINAL_CASE_SET_MISMATCH")
     # 原件和引文的深验收已经留档；这里逐一重核其内容摘要，防止验收后被替换。
-    for receipt in verification.get("raw_receipt_checks", []):
-        path = Path(receipt["path"]).resolve()
-        if not path.is_relative_to(SOURCE_ROOT.resolve()):
-            raise ValueError("V2_PUBLICATION_RECEIPT_PATH_INVALID")
-        actual = (
-            digest(_load(path, cache))
-            if receipt["scheme"] == "PAYLOAD"
-            else hashlib.sha256(path.read_bytes()).hexdigest()
-        )
-        if actual != receipt["hash"]:
-            raise ValueError("V2_PUBLICATION_RAW_RECEIPT_CHANGED")
+    _check_raw_receipts(verification, cache)
     views, cases, packets = {}, [], {}
     for row in rows:
         if row["decision"] not in {"UP", "DOWN", "ABSTAIN"} or row["confidence"] != "LOW":
@@ -350,9 +356,48 @@ def _check_live_reference_nav(connection, cases):
             raise ValueError("V2_PUBLICATION_REFERENCE_NAV_CHANGED")
 
 
-def _publish(prepared, *, adopt=False, expected_current=None):
+def _verify_sources(archive):
+    """提交新发布前重开引用文件及底层对象。读取历史发布无需原工作目录。"""
+    receipts = archive.get("source_receipts")
+    if not receipts:
+        raise ValueError("V2_PUBLICATION_SOURCE_RECEIPTS_REQUIRED")
+    strict = archive.get("publication_type") == "STRICT_V2_TRIAL"
+    manifest_verified = False
+    with shared_reads(fresh=True):
+        # 旧研究台账的原件字节回执在 verification 下，并不一定出现在 JSON 文件清单中。
+        _check_raw_receipts(archive.get("ledger", {}).get("verification", {}), {})
+        for receipt in receipts:
+            cache = {}
+            path = Path(receipt["path"]).resolve()
+            value = _load(path, cache)
+            if cache[str(path)][1] != receipt["file_sha256"] or digest(value) != receipt["payload_hash"]:
+                raise ValueError("V2_PUBLICATION_SOURCE_CHANGED_BEFORE_COMMIT")
+            if strict and path.name == "manifest.json" and receipt["payload_hash"] == digest(archive["manifest"]):
+                manifest_verified = True
+                for entry in value["selection"]:
+                    code = entry["fund_code"]
+                    packet = _load(path.parent / "inputs" / (code + ".json"), {})
+                    if digest(packet) != entry["packet_hash"]:
+                        raise ValueError("V2_PUBLICATION_TRIAL_INPUT_CHANGED")
+                    for period in packet["periods"].values():
+                        source = period.get("source_path")
+                        if source and digest(_load(source, {})) != period["source_hash"]:
+                            raise ValueError("V2_PUBLICATION_PERIOD_SOURCE_CHANGED")
+    if strict and not manifest_verified:
+        raise ValueError("V2_PUBLICATION_MANIFEST_CHANGED")
+
+
+def _publish(prepared, *, adopt=False, expected_current=None, daily_directory=None):
     if not adopt:
         return {"status": "PREVIEW", **{k: prepared[k] for k in ("version", "policyHash", "contentHash", "summary")}}
+
+    def check_daily_gate():
+        if daily_directory is not None:
+            from app.services.fund_daily_budget import assert_daily_budget
+
+            assert_daily_budget(daily_directory, datetime.now(ZONE))
+
+    check_daily_gate()
     storage_check(
         prepared["archive"].get("ledger", {}).get("created_at") or prepared["archive"]["manifest"]["captured_at"]
     )
@@ -365,6 +410,7 @@ def _publish(prepared, *, adopt=False, expected_current=None):
         from app.services.prediction_release_evidence import ReleaseEvidence
 
         connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('prediction_review_v2_release'))"))
+        check_daily_gate()
         for code, expected in (expected_current or {}).items():
             active = _active(connection, code)
             if active is None or str(active["release_id"]) != expected:
@@ -380,11 +426,14 @@ def _publish(prepared, *, adopt=False, expected_current=None):
         )
         if stored is None:
             archive = prepared["archive"]
-            if connection.scalar(text("SELECT to_regclass('prediction_release_evidence')")) is not None:
+            # 回切只影响新写，已有引用仍按原版本读。默认沿用现有共享路径。
+            if (os.getenv("FUND_RELEASE_SHARED_WRITES", "1") == "1"
+                    and connection.scalar(text("SELECT to_regclass('prediction_release_evidence')")) is not None):
                 archive = evidence.write_archive(archive)
             archive_json, views_json = canonical(archive), canonical(prepared["views"])
             # 大资料拆分和写证据可能跨过截止时间。正式行入库前再用数据库时钟校验。
             _check_live_reference_nav(connection, prepared["archive"]["cases"])
+            check_daily_gate()
             stored = connection.execute(
                 text("""INSERT INTO prediction_review_v2_release
               (release_id,version,policy_hash,content_hash,archive,views)
@@ -400,16 +449,27 @@ def _publish(prepared, *, adopt=False, expected_current=None):
                 },
             ).mappings().first()
             if stored is None:
-                stored = connection.execute(
-                    text("SELECT * FROM prediction_review_v2_release WHERE content_hash=:hash"),
-                    {"hash": prepared["contentHash"]},
-                ).mappings().one()
+                # 非协作写入者抢先发布时，不允许留下无引用的证据对象。
+                raise ValueError("V2_PUBLICATION_CONCURRENT_INSERT_RETRY")
         restored = evidence.read_archive(stored["archive"])
         if digest(restored) != prepared["contentHash"] or stored["views"] != prepared["views"]:
             raise ValueError("V2_PUBLICATION_DATABASE_READBACK_MISMATCH")
+        # 读回期间到点或原票据变更也要回滚，同一事务内的证据与正式结果一起撤回。
+        check_daily_gate()
+        if (stored["version"] != VERSION or stored["policy_hash"] != prepared["policyHash"]
+                or restored.get("version", VERSION) != VERSION
+                or restored.get("policy_hash", prepared["policyHash"]) != prepared["policyHash"]):
+            raise ValueError("V2_PUBLICATION_STORED_VERSION_MISMATCH")
+        reused = stored["release_id"] != release_id
+        storage = evidence.receipt(stored["archive"], restored, stored["views"], reused=reused)
+        if not reused:
+            _verify_sources(restored)
+            _check_live_reference_nav(connection, prepared["archive"]["cases"])
+        check_daily_gate()
     # 先提交并读回正式结果，再完成同一期的新请求；重复采用也可补完先前中断的进度。
     from app.services.prediction_review_v2_requests import complete_from_release
 
+    check_daily_gate()
     complete_from_release(prepared, stored["release_id"], stored["adopted_at"])
     return {
         "status": "ADOPTED",
@@ -418,7 +478,8 @@ def _publish(prepared, *, adopt=False, expected_current=None):
         "adoptedAt": stored["adopted_at"].isoformat(),
         "policyHash": prepared["policyHash"],
         "contentHash": prepared["contentHash"],
-        "reused": stored["release_id"] != release_id,
+        "reused": reused,
+        "storage": storage,
         "summary": prepared["summary"],
     }
 
@@ -635,6 +696,7 @@ def review_history(fund_code, *, before=None, before_id=None, limit=30):
 
 
 @shared_reads()
+@analysis_pass()
 def prepare_trial_release(directory: Path, *, holdings=None, clock=None):
     """任意当前持仓的严格第二版审阅结果，重新验收后封包；不重新生成观点。"""
     from app.services.fund_prediction_snapshot_compat import materials_input_identity
@@ -828,8 +890,33 @@ def prepare_trial_release(directory: Path, *, holdings=None, clock=None):
     }
 
 
-def publish_trial(directory: Path, *, adopt=False):
+def publish_trial(directory: Path, *, adopt=False, daily_directory=None):
     """只有完成严格审阅的目录可发布；显式采用仍保留当时的真实窗口。"""
+    if adopt:
+        from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET, assert_daily_budget
+        from app.services.fund_daily_scope import SINGLE_RUN_NAME
+
+        # 命令行也可直接发布试算。按真实路径查找单基金原目录；外部试算由调用方传入原目录。
+        root = SOURCE_ROOT.resolve()
+        trial = Path(directory).resolve()
+        if trial != root and trial.is_relative_to(root):
+            parent = root / trial.relative_to(root).parts[0]
+            if (SINGLE_RUN_NAME.fullmatch(parent.name) or (parent / INDEPENDENT_RERUN_TICKET).is_file()
+                    or (parent / "run.json").is_file() and
+                    (read(parent / "run.json").get("scope_selection") or {}).get("policy") == "SINGLE_HOLDING"):
+                if daily_directory is not None and Path(daily_directory).resolve() != parent:
+                    raise ValueError("V2_PUBLICATION_DAILY_DIRECTORY_MISMATCH")
+                daily_directory = parent
+        if daily_directory is not None:
+            assert_daily_budget(daily_directory, datetime.now(ZONE))
+            prepared = prepare_trial_release(directory)
+            state = read(Path(daily_directory) / "run.json")
+            if not set(prepared["views"]) <= set(state["scope"]):
+                raise ValueError("V2_PUBLICATION_DAILY_SCOPE_MISMATCH")
+            from app.services.fund_daily_analysis import before_adoption
+
+            before_adoption(Path(daily_directory), state, prepared)
+            return _publish(prepared, adopt=True, daily_directory=daily_directory)
     return _publish(prepare_trial_release(directory), adopt=adopt)
 
 
@@ -865,7 +952,7 @@ def daily_records(owner, codes, target):
             from app.services.fund_prediction_nav_identity import nav_identity
 
             packet = stored["archive"].get("source_packets", {}).get(code, {})
-            frozen = evidence.read_packet(packet).get("canonical_json")
+            frozen = evidence.read_packet(packet, archive=stored["archive"]).get("canonical_json")
             frozen_nav = json.loads(frozen).get("data", {}).get("nav", []) if frozen else None
             for item in stored["archive"]["cases"]:
                 row, identity = item["case"], item.get("workflow_identity", {})

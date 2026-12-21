@@ -46,7 +46,7 @@ def item_date(value):
     return str(value or "")[:10]
 
 
-def record_supplement_summary(directory, state, result):
+def record_supplement_summary(directory, state, result, *, preserve_status=False):
     """独立补件只更新原作业的补件部分和原工作单。"""
     state["supplements"] = result
     if state.get("supplement_run_id"):
@@ -54,7 +54,7 @@ def record_supplement_summary(directory, state, result):
             "mode": "FUND_CHECKLIST", "job_id": result["job_id"], "terminal": True, "status": result["status"],
         }
         versioned_save(directory / "materials-status.json", state["materials_terminal"])
-    if result.get("unattempted_item_count"):
+    if result.get("unattempted_item_count") and not preserve_status:
         state["status"] = "SUPPLEMENT_EXECUTION_INCOMPLETE"
     versioned_save(directory / "run.json", state)
     path = directory / "work-items.json"
@@ -107,7 +107,8 @@ def funding_evidence(owner, at):
             review_day = funding["confirmed_at"].astimezone(ZONE).date() + timedelta(days=int(interval))
             details["review_due"] = review_day.isoformat()
             if int(interval) < 1 or review_day <= at.astimezone(ZONE).date():
-                return pending("ACCESS_REQUIRED", source, "当前资金安排已到复查日或复查周期无效。", details, next_source)
+                return pending("ACCESS_REQUIRED", source, "当前资金安排已到复查日或复查周期无效。",
+                    details, next_source)
         if (all(n.is_finite() for n in (amount, affordable, loss)) and amount >= 0 and affordable >= 0
                 and 0 <= loss <= 100 and (amount == 0 or use_day)
                 and preference in {"SHORT", "BALANCED", "LONG"}):
@@ -119,8 +120,26 @@ def funding_evidence(owner, at):
 
 
 class DailySupplements:
-    def __init__(self, directory, state, profiles):
+    quote_consumer = None
+
+    def __init__(self, directory, state, profiles, *, quote_consumer=None, preparation=None):
         self.root, self.window, self.profiles = directory, state["window"], profiles
+        if "008888" in state["scope"] and not profiles.get("008888", {}).get("market_portfolio"):
+            from app.services import fund_008888_daily_scope as chip
+
+            if chip.active("008888", self.window):
+                cutoff = chip.scheduled_information_cutoff(self.window, "008888")
+                self.profiles = {**profiles, "008888": chip.freeze(directory, profiles["008888"], cutoff)}
+        self.discovery_state = state
+        self.preparation = preparation
+        if preparation is not None:
+            preparation.bind(state)
+            quote_consumer = preparation.sources or quote_consumer
+        elif "f03_preparation" in state or "research_runtime" in state:
+            raise ValueError("F03_PREPARATION_NOT_CONFIGURED")
+        self.quote_consumer = quote_consumer
+        if quote_consumer is not None:
+            self._quote_binding = self._quote_identity(state)
         self.day = item_date(state["checked_at"])
         self.scope = state["scope"]
         self.job = supplement_run_id(state)
@@ -171,6 +190,20 @@ class DailySupplements:
 
     def prepare(self, state):
         self.remember(save_pending(self.root, state, records=self.profiles, inventory=True))
+        if hasattr(getattr(self, "preparation", None), "additional_tasks"):
+            checks = self.preparation.additional_tasks(self.profiles)
+            self._dated_checks = {task_key(task) for task in checks}
+            ordered = {}
+            for task in checks:
+                code, field, day = task_key(task)
+                generic = self.tasks.pop((code, field, None), {}) if day and field != "VALUATION_CALENDAR" else {}
+                self.remember([{"affects": ["T1", "T5_V1", "T20_V1", "M6_V1"],
+                                "attempt": 0, "retry_at": None,
+                                "next_source": "核对本轮已公开的正式来源、原件和实际交易日。",
+                                **generic, **self.tasks.get((code, field, day), {}), **task}])
+                ordered[code, field, day] = self.tasks[code, field, day]
+            # 同一批的估值映射先查规则和对应收盘，再处理同日净值。
+            self.tasks = {**ordered, **self.tasks}
         self.check_storage()
         value = {"window": self.window, "job_id": self.job, "tasks": list(self.tasks.values())}
         if not self.catalog_path.is_file() or read(self.catalog_path) != value:
@@ -213,7 +246,39 @@ class DailySupplements:
             return None
         return {k: doc.get(k) for k in ("id", "url", "raw_path", "raw_sha256", "published_date", "available_at")}
 
+    @staticmethod
+    def _quote_identity(state):
+        return digest([state.get("owner_user_id"), state["scope"], supplement_run_id(state), state["window"]])
+
+    def _indexed_quote(self, key):
+        if self.quote_consumer is None or not self.quote_consumer.supports(key[0], key[1]):
+            return False
+        # 原估值日历总项仍核整份合同。新增按日映射不代替整份日历检查。
+        return key[1] != "VALUATION_CALENDAR" or key in getattr(self, "_dated_checks", {key})
+
+    def _consume_quote(self, task):
+        from app.services.fund_evidence_index import Scope
+        from app.services.prediction_daily_guidance import scheduled_information_cutoff
+
+        code = task["fund_code"]
+        state = self.discovery_state
+        try:
+            if (not state.get("owner_user_id") or not self.job or self.scope != [code]
+                    or state.get("scope_hash", digest([code])) != digest([code])
+                    or self._quote_identity(state) != self._quote_binding):
+                raise ValueError("F02_QUOTE_BATCH")
+            cutoff = scheduled_information_cutoff(self.window, code)
+            scope = Scope(digest(state["owner_user_id"]), code, self.job, cutoff.isoformat())
+            return self.quote_consumer.consume(task, scope=scope)
+        except (ArithmeticError, KeyError, TypeError, ValueError, FileNotFoundError) as error:
+            # 失败时保留原待办。不得继续用未核授权或未经本基金查变的材料候选放行。
+            denied = str(error) in {"F02_PERMISSION", "F02_PERMISSION_TIME", "F02_ACCESS_DOMAIN"}
+            return pending("ACCESS_REQUIRED" if denied else "REVIEW_REQUIRED", "本基金资料原件及查变回执",
+                           "未核实本轮权限、原件版本、关联或截点前公开依据，保留待复核。")
+
     def previous_proof(self, key):
+        if self._indexed_quote(key):
+            return None
         receipt = self.previous.get(key, {})
         if receipt.get("status") not in VERIFIED_SOURCE_RESULTS or not receipt.get("evidence_ref"):
             return None
@@ -236,22 +301,27 @@ class DailySupplements:
     def request_json(self, url, params):
         key = (url, tuple(sorted(params.items())))
         if key not in self.requests:
-            at = now().isoformat()
+            started = now()
             try:
                 with httpx.Client(timeout=httpx.Timeout(10, connect=4), trust_env=False) as client:
                     response = client.get(url, params=params, headers={
                         "User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/",
                     })
+                received = now()
                 response.raise_for_status()
+                if received < started:
+                    raise ValueError("PUBLIC_DATA_CLOCK_REVERSED")
                 if len(response.content) > 1_000_000:
                     raise ValueError("PUBLIC_DATA_RESPONSE_TOO_LARGE")
                 data = response.json()
             except (httpx.HTTPError, ValueError) as error:
-                self.requests[key] = (None, {"at": at, "error": type(error).__name__})
+                self.requests[key] = (None, {"at": now().isoformat(), "request_started_at": started.isoformat(),
+                                             "error": type(error).__name__})
             else:
                 sha, path = blob(response.content, "json")
                 self.requests[key] = (data, {
-                    "at": at, "raw_path": str(ROOT / path), "sha256": sha, "params": params,
+                    "at": received.isoformat(), "request_started_at": started.isoformat(),
+                    "raw_path": str(ROOT / path), "sha256": sha, "params": params,
                     "http_status": response.status_code,
                 })
         return self.requests[key]
@@ -309,7 +379,7 @@ class DailySupplements:
             values = {}
             for table_row in soup.find_all("tr"):
                 cells = [cell.get_text(" ", strip=True) for cell in table_row.find_all(["th", "td"], recursive=False)]
-                for label, value in zip(cells[::2], cells[1::2]):
+                for label, value in zip(cells[::2], cells[1::2], strict=False):
                     if label in labels and value:
                         values.setdefault(label, set()).add(value)
             sha, path = blob(response.content, "html")
@@ -473,7 +543,8 @@ class DailySupplements:
                 gaps.append(name)
         proof = {"date_pair": [base, day], "time_cst": stamp, "matched": groups, "originals": evidence}
         if gaps:
-            return pending("REVIEW_REQUIRED", CFETS_BOND_QUOTES, f"两日同一时点已查询，仍缺 {', '.join(gaps)} 同券。", proof)
+            return pending("REVIEW_REQUIRED", CFETS_BOND_QUOTES,
+                f"两日同一时点已查询，仍缺 {', '.join(gaps)} 同券。", proof)
         return verified(CFETS_BOND_QUOTES, f"已取得 {base} 与 {day} 同为 {stamp} 的四类现券，同券逐一对照。",
                         proof, new=day == self.day)
 
@@ -489,7 +560,8 @@ class DailySupplements:
                            {"receipt": raw, "validation": str(error)[:110]})
         proof = {"observed_at": observed, "rates": rates, "original": raw}
         if not rates:
-            return pending("TEMPORARY_FAILURE", CFETS_REPO_TRADES, "当天页面没有披露可核的实际加权利率和平均期限。", proof)
+            return pending("TEMPORARY_FAILURE", CFETS_REPO_TRADES,
+                "当天页面没有披露可核的实际加权利率和平均期限。", proof)
         n = sum(row["covers_month_start"] for row in rates.values())
         return verified(CFETS_REPO_TRADES,
                         f"已核 {day} 的 {len(rates)} 个成交产品及实际平均期限，其中 {n} 个期限覆盖下月初。",
@@ -510,7 +582,8 @@ class DailySupplements:
         def announcement_date(url):
             parsed = urlsplit(url)
             match = publication_path.fullmatch(parsed.path)
-            if parsed.scheme != "https" or parsed.netloc != "www.pbc.gov.cn" or not match or parsed.query or parsed.fragment:
+            if (parsed.scheme != "https" or parsed.netloc != "www.pbc.gov.cn"
+                    or not match or parsed.query or parsed.fragment):
                 return None
             return date.fromisoformat(match[1])
 
@@ -568,14 +641,16 @@ class DailySupplements:
                         lambda url=url: bounded_get(client, url, 1_000_000, headers={"User-Agent": "Mozilla/5.0"}),
                         validate=extract_operations,
                     )
-                    raw[published.isoformat()] = {"sha256": proof["sha256"], "path": str(ROOT / proof["file"]), "url": url}
+                    raw[published.isoformat()] = {"sha256": proof["sha256"], "path": str(ROOT / proof["file"]),
+                        "url": url}
                     for amount, term in extract_operations(content):
                         if term == "隔夜":
                             maturity = next((d for d in sessions if d > published), None)
                         else:
                             maturity = published + timedelta(days=int(term[:-2]))
                         legs.append({"published": published.isoformat(), "term": term,
-                                     "amount": int(amount.replace(",", "")), "maturity": maturity.isoformat() if maturity else None})
+                                     "amount": int(amount.replace(",", "")),
+                                         "maturity": maturity.isoformat() if maturity else None})
         except (httpx.HTTPError, ValueError, TypeError) as error:
             return pending("TEMPORARY_FAILURE", source, "已查对应央行原公告，部分条目未能通过原件验收。",
                            {"directory": directory_proof, "originals": raw, "reason": type(error).__name__})
@@ -584,8 +659,10 @@ class DailySupplements:
                            {"directory": directory_proof, "originals": raw, "legs": legs})
         supplied = sum(row["amount"] for row in legs if row["published"] == day)
         expired = sum(row["amount"] for row in legs if row["maturity"] == day)
-        return verified(source, f"逐笔核实 {day} 逆回购投放 {supplied} 亿元、到期 {expired} 亿元，同口径净额 {supplied-expired} 亿元。",
-                        {"directory": directory_proof, "originals": raw, "operations": legs, "supplied": supplied, "expired": expired,
+        return verified(source,
+            f"逐笔核实 {day} 逆回购投放 {supplied} 亿元、到期 {expired} 亿元，同口径净额 {supplied-expired} 亿元。",
+                        {"directory": directory_proof, "originals": raw, "operations": legs,
+                            "supplied": supplied, "expired": expired,
                          "net": supplied-expired, "unit": "CNY_100M", "scope": "短期逆回购"})
 
     def provider_response(self, api, symbol, params, fields):
@@ -672,7 +749,8 @@ class DailySupplements:
         if gaps:
             return pending("REVIEW_REQUIRED", source, f"{symbol} {day} 已按本条查询。{'；'.join(gaps)}。",
                            evidence, task.get("next_source"))
-        label = {"gold_etf_base_shares": "份额变动", "gold_etf_base_premium": "场内折溢价"}.get(key, "份额、净值、场内行情及当期跟踪偏离")
+        label = {"gold_etf_base_shares": "份额变动", "gold_etf_base_premium": "场内折溢价"}.get(
+            key, "份额、净值、场内行情及当期跟踪偏离")
         return verified(source, f"{symbol} {day} 对应日期的{label}已核实。", evidence)
 
     def target_tracking(self, code, target, symbol, prior, raw_day, published):
@@ -818,7 +896,8 @@ class DailySupplements:
         if not ("Date update 13/11/2026" in text and "28/2026/QH16" in text and
                 "VSDC will be closed on Tuesday, 24/11/2026" in text):
             return pending("REVIEW_REQUIRED", source, "越南结算机构原公告中休市范围或日期未通过核验。", proof)
-        return verified(source, "已核对 008764 的正式公告及越南结算机构原文。11 月 24 日暂停申赎和定投，11 月 25 日恢复。",
+        return verified(source,
+            "已核对 008764 的正式公告及越南结算机构原文。11 月 24 日暂停申赎和定投，11 月 25 日恢复。",
                         proof)
 
     def confirm_report(self, code, latest, source, evidence, client):
@@ -835,7 +914,8 @@ class DailySupplements:
                             {**evidence, "report_id": entries[0]["id"]})
         with execution_lock() as locked:
             if not locked:
-                return pending("REVIEW_REQUIRED", source["url"], "原文已取得，持仓维护正忙，下次继续解析和正式读回。", evidence)
+                return pending("REVIEW_REQUIRED", source["url"],
+                    "原文已取得，持仓维护正忙，下次继续解析和正式读回。", evidence)
             report, issues = parse_report(
                 client, client.root, {"fund_code": code, "fund_name": self.profiles[code]["name"]}, latest, source,
             )
@@ -879,9 +959,11 @@ class DailySupplements:
         else:
             if not verified_domestic_window(profile, material, docs, self.window):
                 return None
-            if evidence.get("policy") == "CN_GOLD_ETF_NAV_WINDOW_V1" and not verified_gold_valuation_days(material, docs):
+            if (evidence.get("policy") == "CN_GOLD_ETF_NAV_WINDOW_V1"
+                    and not verified_gold_valuation_days(material, docs)):
                 return None
-            refs = [evidence.get("prospectus_ref") or evidence.get("valuation_contract_ref"), evidence.get("report_ref")]
+            refs = [evidence.get("prospectus_ref") or evidence.get("valuation_contract_ref"),
+                evidence.get("report_ref")]
         originals = [self.document(docs.get(ref)) for ref in refs if ref]
         return ({"materials": item["materials_path"], "calendar": evidence, "originals": originals}
                 if originals and all(originals) else None)
@@ -894,8 +976,12 @@ class DailySupplements:
         root = workflow_root()
         path = root / "news/funds" / (code + ".json")
         news = read(path) if path.is_file() else {}
+        scope = getattr(getattr(self, "preparation", None), "scope", None)
+        cutoff = datetime.fromisoformat(scope.cutoff).astimezone(ZONE) if scope else None
         fresh = (news.get("fund_code") == code and news.get("status") == "SUCCEEDED" and news.get("catalog_complete")
-                 and news.get("coverage", {}).get("end", "") >= self.day)
+                 and news.get("coverage", {}).get("end", "") >= self.day
+                 and (cutoff is None or (news.get("started_at")
+                                         and datetime.fromisoformat(news["started_at"]) >= cutoff)))
         if not fresh:
             preparation = MarketFundPreparation(root=root)
             try:
@@ -907,7 +993,7 @@ class DailySupplements:
             if read(path).get("fund_code") != code:
                 raise ValueError("DAILY_SUPPLEMENT_NOTICE_FUND_MISMATCH")
         candidate = {"fund_code": code, "documents": [], "source_manifest": {}, "comprehensive_coverage": {}}
-        receipt = refresh(candidate, root=root, checked_at=now())
+        receipt = refresh(candidate, root=root, checked_at=cutoff or now())
         if receipt["publication_time_required"]:
             return pending("REVIEW_REQUIRED", "本基金公告目录", "有同日公告的实际披露时间仍需核验。", receipt)
         coverage = candidate["source_manifest"]["current_notice_check"]["coverage"]
@@ -916,6 +1002,8 @@ class DailySupplements:
 
     def acquire(self, task, item, material, docs, quotes, support, *, reuse_only=False):
         code, field, day = task_key(task)
+        if self._indexed_quote((code, field, day)):
+            return self._consume_quote(task)
         base = self.window["base_nav_date"]
         manifest = material.get("source_manifest", {})
         notice = manifest.get("current_notice_check", {})
@@ -966,27 +1054,68 @@ class DailySupplements:
             return self.target_market(task, code, day, support["calendar"][0], support["published"].get(code))
         if task.get("collection") == "上金所现货收盘" and day:
             return self.gold_close(code, day, material)
+        prepared = support.get("rating_inputs", {}).get(code) if field.startswith("rating_") else None
+        if prepared is not None:
+            if prepared.get("error") or prepared.get("required_date") != day:
+                return pending("REVIEW_REQUIRED", "本轮锁定的评分原件", "资料日期、份额或原件核验未通过，保留本项。",
+                               {"validation": prepared.get("error", "RATING_MONTH")})
+            rating_record = prepared.get("record")
+            if code == "008888" and field == "rating_return" and (
+                prepared.get("plan", {}).get("maintenance", {}).get("return_basis") == "REPLAY_ADJUSTED_NAV"
+            ):
+                from app.services import fund_rating_adjusted_return as returns
+
+                source = "Tushare 本期同指数联接 C 类复权净值"
+                try:
+                    proof = prepared["plan"]["maintenance"]["checks"]["adjusted_return"]
+                    if not self.preparation or not self.preparation.scope or day != proof["as_of"]:
+                        raise ValueError("MISSING_SCOPE")
+                    reader = getattr(self.preparation, "bound_rating_options", None)
+                    options = (reader(self.discovery_state, code) if reader
+                               else self.discovery_state["f03_rating"][code])
+                    result = returns.replay(self.preparation.scope, options, proof)
+                except returns.FAILURES as exc:
+                    return pending("REVIEW_REQUIRED", source, "复权收益原件、授权或比较组有变化，保留本项。",
+                                   {"validation": type(exc).__name__})
+                return verified(source, "已按三只同类份额复算一年和三年年化收益排名。现金分配另核，未发布总分。",
+                                result)
+            if prepared.get("plan", {}).get("maintenance", {}).get("worklist"):
+                from app.services.fund_f03_rating import rating_gaps
+
+                details = rating_gaps(prepared, field, day)
+                if details.get("restricted"):
+                    return pending("ACCESS_REQUIRED", "本月评分原件及用途许可",
+                                   "本项仍有资料缺少适用许可。已保留可复算部分及逐项缺口，未采用受限原件。",
+                                   details, "取得有效许可或独立授权来源后重新核对。当前版本不反复取件。")
+        elif field.startswith("rating_"):
+            rating_record = support.get("published", {}).get(code)
         if field in {"rating_cost", "rating_management"} and day:
             from app.services.fund_daily_rating_sources import fees_from_originals, fund_manager_originals
 
             lookup = fees_from_originals if field == "rating_cost" else fund_manager_originals
             try:
-                proof = lookup(support["published"].get(code), code, day)
+                proof = lookup(rating_record, code, day)
             except (ValueError, KeyError, TypeError, FileNotFoundError) as error:
                 return pending("REVIEW_REQUIRED", "本基金评分所用原件",
                                f"已读取与所需评分月匹配的原件，专项核验未通过（{type(error).__name__}）。",
                                {"validation": str(error)[:160]})
             if proof:
                 label = "产品资料概要、招募说明书及费率" if field == "rating_cost" else "经理任职与管理依据"
-                return verified("正式评分绑定的已校验原件", f"{code} 的 {proof['as_of']} {label}已逐项复核。", proof)
+                return verified("本份额评分月已校验原件", f"{code} 的 {proof['as_of']} {label}已逐项复核。", proof)
         if field in {"rating_return", "rating_risk", "rating_stability"} and day:
-            result = self.rating_history(code, day, field, support["published"].get(code))
+            result = self.rating_history(code, day, field, rating_record)
             if result:
                 return result
         if field in {"rating_holdings", "rating_liquidity", "rating_execution", "rating_product_detail"} and day:
-            result = self.rating_portfolio(code, day, field, support["published"].get(code))
+            result = self.rating_portfolio(code, day, field, rating_record)
             if result:
                 return result
+        if prepared is not None and not reuse_only:
+            from app.services.fund_f03_rating import rating_gaps
+
+            return pending("REVIEW_REQUIRED", "本份额当月原始资料清单",
+                           "已拆出所需原始资料，仍缺可独立复算的同月原件或专项核验。",
+                           rating_gaps(prepared, field, day), task.get("next_source"))
         check_key = task.get("check_key")
         if check_key == "gold_real_yield_latest":
             return self.gold_real_yield()
@@ -994,6 +1123,17 @@ class DailySupplements:
             field = {"advice_quality": "advice_rating", "advice_current_predictions": "advice_predictions"}.get(
                 check_key, check_key
             )
+        overseas_market = code == "017437" and (field == "FX" or field.startswith("CLOSE:"))
+        if not reuse_only and task.get("information_cutoff") and (field.startswith("discovery_") or overseas_market):
+            from app.services.fund_daily_commander import identity
+            from app.services.fund_daily_discovery import review_hints
+
+            key = ("discovery", code, task["information_cutoff"])
+            if key not in self.requests:
+                self.requests[key] = review_hints(self.root, code, identity(self.discovery_state))
+            hint = self.requests[key].get(field)
+            if hint and hint["observations"]["cutoff"] == task["information_cutoff"]:
+                return hint
         if field.startswith("CLOSE:"):
             symbol = field.split(":", 1)[1]
             quote = quotes.get(symbol, {})
@@ -1008,7 +1148,8 @@ class DailySupplements:
             if reuse_only:
                 return None
             attempts = [
-                row for kind in ("market_attempts", "company_attempts", "hk_attempts", "overseas_attempts", "bond_attempts")
+                row for kind in ("market_attempts", "company_attempts", "hk_attempts",
+                    "overseas_attempts", "bond_attempts")
                 for row in item.get(kind, []) if isinstance(row, dict) and
                 (row.get("code") or row.get("security")) == symbol
             ]
@@ -1022,7 +1163,8 @@ class DailySupplements:
             proof = self.document(docs.get(entry.get("source_ref") or "report:" + code))
             if (proof and report.get("id") and report["id"] == item.get("latest_report", {}).get("id")
                     and report.get("publishedDate") == proof["published_date"]):
-                return verified(proof["url"], f"本份额最新披露报告期 {report['endDate']}，已核报告原件和持仓版本。", proof)
+                return verified(proof["url"],
+                    f"本份额最新披露报告期 {report['endDate']}，已核报告原件和持仓版本。", proof)
             return None if reuse_only else self.latest_report(code)
         if field.startswith("TARGET:") and day == base:
             target = field.split(":", 1)[1]
@@ -1052,6 +1194,9 @@ class DailySupplements:
                         new=row["status"] == "PUBLISHED",
                     )
         if field == "NOTICES" and day == base:
+            # 原资料包的观察时间不能代替当轮目录查变。仍由直接补件入口执行一次。
+            if getattr(getattr(self, "preparation", None), "scope", None) and not reuse_only and support.get("direct"):
+                return self.fund_notices(code)
             refs = notice.get("source_refs", [])
             originals = [self.document(docs.get(ref)) for ref in refs]
             if (notice.get("status") == "SUCCEEDED" and notice.get("coverage", {}).get("end", "") >= self.day
@@ -1111,11 +1256,13 @@ class DailySupplements:
                                 {"report_id": advice["report_id"], "readback": str(self.root / "advice-status.json")})
             return pending("REVIEW_REQUIRED", "本轮正式建议及依赖读回",
                            "本日正式读回未验证此项依赖；所需期次、持有期限或资金状态仍需核查。",
-                           {"report_id": advice.get("report_id"), "dependencies": advice.get("pending_dependencies", []),
+                           {"report_id": advice.get("report_id"),
+                               "dependencies": advice.get("pending_dependencies", []),
                             "missing": advice.get("missing", [])})
         # 无安全自动取件路由时明确保留人工取证，不能将一次本地核对写成外部查询失败。
         old = self.previous.get(task_key(task), {})
-        if old.get("status") in {"MISMATCH", "TEMPORARY_FAILURE", "NOT_PUBLISHED", "ADDRESS_CHANGED", "ACCESS_REQUIRED"}:
+        if old.get("status") in {"MISMATCH", "TEMPORARY_FAILURE", "NOT_PUBLISHED",
+            "ADDRESS_CHANGED", "ACCESS_REQUIRED"}:
             return old
         relevant = {
             "materials": item.get("materials_path"),
@@ -1135,7 +1282,7 @@ class DailySupplements:
     def rating_history(self, code, day, field, record):
         from app.services.fund_daily_rating_sources import performance_originals
 
-        key = ("rating-history", code, day)
+        key = ("rating-history", code, day, (record or {}).get("raw_input_id") or (record or {}).get("batch_id"))
         if key not in self.requests:
             try:
                 self.requests[key] = performance_originals(record, code, day)
@@ -1144,7 +1291,7 @@ class DailySupplements:
         evidence = self.requests[key]
         if not evidence:
             return None
-        source = "本份额正式评分绑定的授权原始净值和合同基准资料"
+        source = "本份额评分月的授权原始净值和合同基准资料"
         if evidence.get("validation_failure"):
             return pending("REVIEW_REQUIRED", source, "已回查正式原件，净值或基准没有通过所需期次校验。", evidence)
         if evidence["official_comparison"] and evidence.get("peer_count") == 0 and field == "rating_stability":
@@ -1160,7 +1307,7 @@ class DailySupplements:
     def rating_portfolio(self, code, day, field, record):
         from app.services.fund_daily_rating_sources import portfolio_originals
 
-        key = ("rating-portfolio", code, day)
+        key = ("rating-portfolio", code, day, (record or {}).get("raw_input_id") or (record or {}).get("batch_id"))
         if key not in self.requests:
             try:
                 self.requests[key] = portfolio_originals(record, code, day)
@@ -1169,11 +1316,12 @@ class DailySupplements:
         evidence = self.requests[key]
         if not evidence:
             return None
-        source = "本份额正式评分绑定的定期报告原件"
+        source = "本份额评分月的定期报告原件"
         if evidence.get("validation_failure"):
             return pending("REVIEW_REQUIRED", source, "已回查评分绑定报告，报告身份、期间或原件校验未通过。", evidence)
         observations = [
-            label for item, label in (("asset_balances", "账面资产和净资产"), ("share_flows", "本份额申购、赎回和期末份额"),
+            label for item, label in (("asset_balances", "账面资产和净资产"),
+                ("share_flows", "本份额申购、赎回和期末份额"),
                                       ("stock_holdings", "本基金股票明细"), ("stock_risk_budget", "目标基金穿透持仓"),
                                       ("execution_snapshot", "该报告期的实际合同配置核对值"))
             if evidence.get(item) is not None
@@ -1187,12 +1335,18 @@ class DailySupplements:
         found = "已提取该期报告中的" + "、".join(observations) if observations else "已核到该期原报告"
         return pending("REVIEW_REQUIRED", source, f"{found}。{gaps[field]}。", evidence)
 
-    def recover_candidate(self, state, code, item, tasks, material, docs, quotes, support, recover, publish_prepared):
+    def recover_candidate(self, state, code, item, tasks, material, docs, quotes, support, recover, publish_prepared,
+                          *, collection_end=None):
         """验证已有证据，再针对缺项调用能补齐该项的入口。"""
         fields = {"MATERIALS", "NOTICES", "VALUATION_CALENDAR", "FX", "FX:VND/USD"}
         missing = set()
         for key, task in tasks:
+            if collection_end and now() >= collection_end:
+                return
             field = key[1]
+            if self._indexed_quote(key):
+                # 只在最终组装本基金回执时核一次，不能让旧综合包覆盖本次结果。
+                continue
             if task.get("collection") in {"登记指数日线", "目标基金指定日行情"}:
                 continue
             if field not in fields | {"NAV"} and not field.startswith(("TARGET:", "CLOSE:")):
@@ -1209,20 +1363,23 @@ class DailySupplements:
                         if (result.get("observations") or {}).get("report_id") != report["id"]:
                             missing.add(field)
             except FUND_INPUT_ERRORS as error:
-                result = pending("REVIEW_REQUIRED", "本基金资料来源", f"取件失败，需复核来源（{type(error).__name__}）。")
+                result = pending("REVIEW_REQUIRED", "本基金资料来源",
+                    f"取件失败，需复核来源（{type(error).__name__}）。")
                 if field not in {"NAV", "MATERIALS", "NOTICES"}:
                     result = None
             if result:
                 self.results[key] = result
                 continue
             if field in {"MATERIALS", "NOTICES"}:
+                if collection_end and now() >= collection_end:
+                    return
                 try:
                     self.results[key] = self.acquire(task, item, material, docs, quotes, support)
                 except FUND_INPUT_ERRORS as error:
                     self.results[key] = pending("REVIEW_REQUIRED", "本基金资料来源",
                                                 f"取件失败，需复核来源（{type(error).__name__}）。")
             missing.add(field)
-        if not missing or not material or publish_prepared:
+        if not missing or not material or publish_prepared or (collection_end and now() >= collection_end):
             return
         try:
             item.update(recover(code, self.root / "funds" / code, self.window, missing_fields=missing))
@@ -1231,15 +1388,20 @@ class DailySupplements:
             record_fund_failure(state, item, code, error)
 
     def process(self, state, *, refresh_dependents=False, recover_materials=None, publish_prepared=False):
+        from app.services.fund_daily_guard import collection_deadline
         from app.services.fund_daily_profiles import fund_checklist_directory
-        from app.services.fund_daily_rating_sources import published_inputs
+        from app.services.fund_daily_rating_sources import supplement_inputs
 
+        if self.quote_consumer is not None and self._quote_identity(state) != self._quote_binding:
+            raise ValueError("F02_QUOTE_BATCH")
         assert_daily_budget(self.root, now())
+        collection_end = collection_deadline(self.root, self.window)
         direct = bool(state.get("supplement_run_id"))
         self.prepare(state)
+        rating_inputs, published = supplement_inputs(state, self.scope, getattr(self, "preparation", None))
         support = {
             "calendar": calendar(),
-            "published": published_inputs(self.scope) if state.get("owner_user_id") else {},
+            "rating_inputs": rating_inputs, "published": published,
             "funding": funding_evidence(state["owner_user_id"], now()) if state.get("owner_user_id") else None,
             "advice": {row["fund_code"]: row for row in (state.get("advice") or {}).get("items", [])},
             "monthly": {row["fund_code"]: row for row in (state.get("monthly_compilation") or {}).get("items", [])},
@@ -1281,7 +1443,8 @@ class DailySupplements:
             fund_rows, verified_rows, remaining = [], {}, []
             if proof_path.is_file():
                 saved = read(proof_path)
-                if saved.get("day") == self.day and saved.get("job_id") == self.job and saved.get("window") == self.window:
+                if (saved.get("day") == self.day and saved.get("job_id") == self.job
+                        and saved.get("window") == self.window):
                     for row in saved["items"]:
                         key = task_key(row)
                         old = self.previous.get(key, {})
@@ -1293,7 +1456,7 @@ class DailySupplements:
                     self.remember(save_pending(self.root, state, records=self.profiles, fund_code=code, inventory=True))
                     tasks_by_fund[code] = [(k, t) for k, t in self.tasks.items() if k[0] == code]
                 self.recover_candidate(state, code, item, tasks_by_fund[code], material, docs, quotes, support,
-                                       recover_materials, publish_prepared)
+                                       recover_materials, publish_prepared, collection_end=collection_end)
                 if item.get("materials_path"):
                     material = read(Path(item["materials_path"]))
                     if material.get("fund_code") != code:
@@ -1302,13 +1465,34 @@ class DailySupplements:
                     quotes = {row["code"]: row.get("quote") or {} for row in material.get("companies", [])}
                     quotes.update(material.get("market", {}))
                     item["materials_checklist_day"] = self.day
+            scope_review = scoped = False
+            if code == "008888":
+                from app.services import fund_008888_daily_scope as chip
+
+                scoped = chip.active(code, self.window)
+                if scoped:
+                    _, scope_review = chip.assess(self.profiles[code], self.window, material, item)
             for key, task in tasks_by_fund[code]:
                 previous = self.previous_proof(key)
                 recheck = refresh_dependents and key[1].startswith(("advice_", "rating_", "outcome_"))
-                if direct and key in self.results and not recheck:
+                check_report = scoped and key[1] in {"MATERIALS", "TARGET:159995"}
+                if code == "008888" and self.previous.get(key, {}).get("auto_receipt"):
+                    result = self.previous[key]
+                elif (code == "008888" and state.get("chip_rating_receipt")
+                        and key[1] in state["chip_rating_receipt"]["fields"] and key in self.previous):
+                    result = self.previous[key]
+                elif check_report and scope_review:
+                    result = {}
+                elif direct and key in self.results and not recheck and not self._indexed_quote(key):
                     result = self.results[key]
                 elif previous and not recheck:
                     result = previous
+                elif collection_end and now() >= collection_end:
+                    # 本项开始前已到点。保存先前已收回执，其余保留未尝试，不中断整批写回。
+                    result = self.results.get(key) or self.previous.get(key) or {
+                        **pending("NOT_ATTEMPTED", "未开始取件", "本轮补件时限已到，保留原待办。"),
+                        "attempted_at": "",
+                    }
                 else:
                     try:
                         result = self.acquire(task, item, material, docs, quotes, support)
@@ -1318,6 +1502,16 @@ class DailySupplements:
                                          "重新核对该来源的响应、份额及口径后继续取件。")
                     if material_failure and result["status"] == "REVIEW_REQUIRED":
                         result = {**result, "summary": result["summary"] + f" 当前原件核对失败：{material_failure}。"}
+                if check_report:
+                    report_code = code if key[1] == "MATERIALS" else "159995"
+                    reported = (result.get("observations") or {}).get("report_id")
+                    bound = self.profiles[code]["market_portfolio"]["reports"].get(report_code, {})
+                    if scope_review or (reported and reported != bound.get("id")):
+                        scope_review = True
+                        task = {**task, "disclosure_scope_review": True}
+                        result = pending("REVIEW_REQUIRED", "本轮冻结名单与两份披露原件", chip.REVIEW,
+                                         {"gap_effect": "BLOCK", "disclosure_scope_review": True,
+                                          "observed_report": reported, "frozen_report": bound.get("id")})
                 self.results[key] = result
                 row = {
                     "attempted_at": now().isoformat(), **result,
@@ -1333,16 +1527,26 @@ class DailySupplements:
                     remaining.append({**task, "source_review": row, "next_source": row["next_source"],
                                       "item_alignment_status": row["status"], "item_alignment_note": row["summary"]})
             self.check_storage()
+            if code == "008888" and state.get("chip_auto_receipts"):
+                from app.services.fund_008888_auto_receipts import audit as audit_auto
+
+                audit_auto(self.root, state, fund_rows)
+            if code == "008888" and state.get("chip_rating_receipt"):
+                from app.services.fund_008888_formal_rating import audit
+
+                audit(self.root, state, fund_rows)
             versioned_save(proof_path, {
                 "fund_code": code, "day": self.day, "window": self.window, "job_id": self.job, "items": fund_rows,
             })
             save_fund_checklist(fund_checklist_directory(self.root), code, self.profiles[code], self.window,
-                                self.day, remaining, set(verified_rows), verified=verified_rows, run_directory=self.root)
+                                self.day, remaining, set(verified_rows), verified=verified_rows,
+                                    run_directory=self.root)
             completed.extend(fund_rows)
             waiting.extend(remaining)
             counts[code] = dict(Counter(row["status"] for row in fund_rows))
         self.check_storage()
-        versioned_save(self.catalog_path, {"window": self.window, "job_id": self.job, "tasks": list(self.tasks.values())})
+        versioned_save(self.catalog_path,
+            {"window": self.window, "job_id": self.job, "tasks": list(self.tasks.values())})
         combined = {**self.previous, **{task_key(row): row for row in completed}}
         save_listing(self.source_path, {**self.window_fields(), "job_id": self.job, "items": list(combined.values())})
         save_listing(self.queue_path, {

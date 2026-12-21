@@ -48,7 +48,7 @@ def refresh(material, base, *, provider=None, symbols=None):
             continue
         if symbols is None and previous.get("date") == base:
             continue
-        if re.fullmatch(r"0\d{5}\.(SH|CSI)|H\d{5}\.CSI", code):
+        if code == "980017.SZ" or re.fullmatch(r"0\d{5}\.(SH|CSI)|H\d{5}\.CSI", code):
             api = "index_daily"
         elif re.fullmatch(r"[15]\d{5}\.(SH|SZ)", code):
             api = "fund_daily"

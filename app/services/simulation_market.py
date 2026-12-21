@@ -14,7 +14,7 @@ from app.models.fund import FundDividend, FundShareClass, NavDaily, SourceRegist
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
 from app.schemas.simulation_market import SimulationDividend, SimulationMarket, SimulationNav
 from app.services.fund_catalog_read import get_fund
-from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES, sync_official_nav
+from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES, _official_grant, sync_official_nav
 from app.services.tushare_fund_sync import TushareFundSyncService
 
 logger = get_logger(__name__)
@@ -27,7 +27,10 @@ def unsupported_reason(fund) -> str | None:
     类型、场内外、存续状态和资料同步状态不再决定模拟资格；这些属性不能
     代表真实渠道是否允许交易。保留同源正净值校验，防止用演示值或零值算份额。
     """
-    if fund.data_source != TUSHARE_SOURCE_CODE or not fund.unit_nav or fund.unit_nav <= 0:
+    approved_source = fund.data_source == TUSHARE_SOURCE_CODE or (
+        fund.data_source == DBFUND_SOURCE_CODE and getattr(fund, "fund_code", None) in OFFICIAL_NAV_CODES
+    )
+    if not approved_source or not fund.unit_nav or fund.unit_nav <= 0:
         return "尚无可核验的同源单位净值。"
     return None
 
@@ -50,7 +53,7 @@ def merge_nav_sources(rows):
 
 
 @observe_market_read
-def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | None:
+def read_market(fund_code: str, start: date, end: date, settlement: bool = False) -> SimulationMarket | None:
     """查询来源原值及版本，不把旧缓存、演示行情或全市场同步状态作为结算凭证。"""
     with market_stage("fund_detail"):
         fund = get_fund(fund_code)
@@ -67,6 +70,8 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
             )
             source_codes = {TUSHARE_SOURCE_CODE}
             if fund_code in OFFICIAL_NAV_CODES:
+                # 目录详情可选中管理人原值。读取时复核授权，仍由下方合并逻辑拦截同日冲突。
+                _official_grant(session)
                 source_codes.add(DBFUND_SOURCE_CODE)
             sources = dict(
                 session.execute(
@@ -114,6 +119,11 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
             )
         if len(dividends) > 1000:
             raise ValueError("分红记录超过核验上限，需要分页核验后才能结算。")
+        coverage = None
+        if settlement:
+            from app.services.simulation_dividend_coverage import for_market
+
+            coverage = for_market(session, fund_code, navs, dividends, state)
         return SimulationMarket(
             fund_code=fund_code,
             fund_name=fund.fund_name,
@@ -143,8 +153,9 @@ def read_market(fund_code: str, start: date, end: date) -> SimulationMarket | No
                 for d in dividends
             ),
             dividends_verified_at=state["dividends_verified_at"] if state else None,
-            refresh_status=state["status"] if state else "NOT_SYNCED",
-            refresh_message=state["message"] if state else "等待后台核验分红资料。",
+            refresh_status="INTERVAL_VERIFIED" if coverage else state["status"] if state else "NOT_SYNCED",
+            refresh_message=coverage["basis"] if coverage else state["message"] if state else "等待后台核验分红资料。",
+            dividend_coverage=coverage,
         )
 
 
@@ -226,16 +237,11 @@ def _refresh_one(code: str) -> None:
                 sync_official_nav(code, start, now.date())
             except Exception:
                 logger.exception("simulation_market.refresh_market >>> official NAV failed, fund_code=%s", code)
-        service.sync_market_nav_history((ts_code,), start_date=start, end_date=now.date())
-        service.sync_market_dividends((ts_code,))
-        with Session(get_engine()) as session, session.begin():
-            session.execute(
-                text("""
-                UPDATE simulation_market_refresh SET status='SUCCEEDED',dividends_verified_at=:now,
-                    message=NULL WHERE fund_code=:code
-            """),
-                {"code": code, "now": datetime.now(SHANGHAI)},
-            )
+        nav = service.sync_market_nav_history((ts_code,), start_date=start, end_date=now.date())
+        dividend = service.sync_market_dividends((ts_code,))
+        # 供应端逐基金失败也可能正常返回。分红时间仅由实际写入事件的同一事务推进。
+        if nav.status != "SUCCEEDED" or dividend.status != "SUCCEEDED" or not dividend.fetched_count:
+            raise ValueError("SIMULATION_MARKET_INCOMPLETE")
     except Exception:
         logger.exception("simulation_market.refresh_market >>> refresh failed, fund_code=%s", code)
         with Session(get_engine()) as session, session.begin():

@@ -140,6 +140,20 @@ class EstimatedTarget(Strict):
     evidence: Quote
 
 
+class TopicAssessment(Strict):
+    status: Literal["VERIFIED", "LIMITED"]
+    refs: list[Identifier]
+    effect: Explanation
+
+
+class FundAnalysis(Strict):
+    basis_hash: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    inputs: dict | None = None
+    confidence: Literal["LOW", "MEDIUM", "HIGH"]
+    topics: dict[str, TopicAssessment]
+    gap_cases: dict[str, int]
+
+
 class Review(Strict):
     version: Identifier
     policy_hash: Identifier
@@ -169,6 +183,7 @@ class Review(Strict):
     cross_horizon: Explanation
     limitations: list[Explanation] = Field(min_length=1)
     period_assessment: PeriodAssessment
+    fund_analysis: FundAnalysis | None = None
 
 
 TYPE_MARKERS = {
@@ -250,6 +265,20 @@ def validate_review_v2(packet, data, value, *, at=None):
     information_cutoff = datetime.fromisoformat(explicit_cutoff) if explicit_cutoff else source_cutoff
     if information_cutoff.tzinfo is None or information_cutoff > source_cutoff:
         raise ValueError("V2_INFORMATION_CUTOFF_INVALID")
+    if early:
+        from app.services.fund_daily_evidence import strict_daily_evidence, validate_reading_evidence
+        from app.services.prediction_daily_guidance import daily_information_cutoff
+
+        # 按原窗口启用，避免删改输入中的截点绕过核验。历史冻结材料仍走原规则。
+        planning = data.get("planning_window") or data["window"]
+        if strict_daily_evidence(r.fund_code, captured, window=planning):
+            from app.services.fund_daily_quality import check_forecast_inputs
+
+            expected_cutoff = daily_information_cutoff(planning, source_cutoff, r.fund_code)
+            if not explicit_cutoff or information_cutoff != expected_cutoff:
+                raise ValueError("V2_INFORMATION_CUTOFF_INVALID")
+            validate_reading_evidence(data, r.reading, information_cutoff)
+            check_forecast_inputs(data, r, information_cutoff)
     information_day = information_cutoff.astimezone(ZONE).date()
     source_day = source_cutoff.astimezone(ZONE).date()
     documents = {doc["id"]: doc for doc in data.get("documents", [])}
@@ -585,6 +614,10 @@ def validate_review_v2(packet, data, value, *, at=None):
     text_fields = [r.summary, r.tradeoff, r.sensitivity, *r.change_conditions]
     if any(re.search(r"必涨|必跌|稳赚|保证收益|胜率\s*\d|上涨概率\s*\d", s) for s in text_fields):
         raise ValueError("V2_UNSUPPORTED_PROMISE")
+    if early and r.decision in {"UP", "DOWN"} and strict_daily_evidence(r.fund_code, captured, window=planning):
+        from app.services.fund_daily_analysis import validate_period
+
+        validate_period(data, r)
     return r
 
 
@@ -594,6 +627,8 @@ def validate_cross_horizons(reviews):
     for r in reviews:
         by_code.setdefault(r.fund_code, []).append(r)
     for rows in by_code.values():
+        if len({r.fund_analysis.basis_hash for r in rows if r.fund_analysis is not None}) > 1:
+            raise ValueError("DAILY_ANALYSIS_DIFFERS_BETWEEN_PERIODS")
         if len({digest(r.classification.model_dump()) for r in rows}) != 1:
             raise ValueError("V2_CLASSIFICATION_CHANGED_BETWEEN_HORIZONS")
         assessments = [

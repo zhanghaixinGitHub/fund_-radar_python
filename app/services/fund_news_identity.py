@@ -255,6 +255,26 @@ def _november_valuation_background(code, product, proof, document, body, title, 
     )
 
 
+def _huaxia_hk_valuation(code, product, proof, document, body, title, manager, quotes):
+    """逐篇复核的港股估值例外，只证明管理人规则，不能据此认定联接基金持仓。"""
+    clause = "对旗下证券投资基金(ETF除外)持有的“微创机器人-B(证券代码:2252.HK)”按照14.42港元/股进行估值"
+    report = (proof or {}).get("quote", "")
+    return bool(
+        code == "008888"
+        and product == "华夏国证半导体芯片交易型开放式指数证券投资基金发起式联接基金"
+        and manager == "华夏基金管理有限公司"
+        and _compact(title) == manager + "关于旗下证券投资基金估值调整情况的公告"
+        and document and document.get("kind") == "REPORT"
+        and manager in _compact(document["body"])
+        and product in _compact(report) and re.search(r"(?<!\d)008888(?!\d)", report)
+        and all(term in _compact(body) for term in (
+            "经与基金托管人协商一致", "自2026年12月2日起", clause,
+            "待上述股票复牌且其交易体现活跃市场交易特征后,将恢复采用当日收盘价格", "二○二六年十二月三日",
+        ))
+        and any(clause in _compact(q) for q in quotes)
+    )
+
+
 def _trade_state_table_matches(code, product, proof, document, body, title, manager):
     """有限核验交易状态表同一产品的A/C跨行代码，只证明公告适用身份。
 
@@ -520,6 +540,9 @@ def _validate(root, code, entry, source, value):
             _report_conditional_valuation(code, product, proof, document, body, entry["title"], manager)
             or _november_valuation_background(code, product, proof, document, body, entry["title"], manager)
         ) and any("指数收益法" in _compact(q) and "旗下" in _compact(q) for q in value["quotes"])
+        report_proven = report_proven or _huaxia_hk_valuation(
+            code, product, proof, document, body, entry["title"], manager, value["quotes"]
+        )
         if (
             value.get("does_not_confirm_current_portfolio_application") is not True
             or not report_proven
@@ -778,7 +801,9 @@ def checked_applicability(root, code, entry, source):
     """采集器只消费核验通过且仍匹配本正文的复核，缺回执仍按原身份规则拒绝。"""
     path = Path(root) / "identity-reviews" / code / (source["sha256"] + ".json")
     if not path.exists():
-        return None
+        from app.services.fund_stage4_notices import reviewed_scope
+
+        return reviewed_scope(Path(root), code, entry, source, profile=_profile, clock=now)
     value = _validate(Path(root), code, entry, source, read(path))
     if entry.get("catalog_source"):
         _catalog(Path(root), code, entry, entry["catalog_source"])

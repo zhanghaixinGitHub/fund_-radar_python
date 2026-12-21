@@ -1,4 +1,4 @@
-"""真实提取、事务读回、无原件复算和清理门槛的隔离回归。"""
+"""真实提取、事务读回、无原件复算和强制保留的隔离回归。"""
 
 import hashlib
 import json
@@ -7,6 +7,8 @@ import zlib
 
 import pytest
 from app.models.material_content import MaterialContent, MaterialLocation, MaterialPageRepresentation
+from app.services import material_content as materials
+from app.services import material_packet_storage
 from app.services.material_content import (
     MaterialRepository,
     content_digest,
@@ -17,6 +19,7 @@ from app.services.material_content import (
     source_bytes,
     source_exists,
     using_repository,
+    validate_completeness,
 )
 from sqlalchemy import create_engine, update
 
@@ -70,12 +73,28 @@ def repo(tmp_path, monkeypatch):
 
     disk = tmp_path.parent / (tmp_path.name + "-external")
     disk.mkdir()
+    monkeypatch.setattr(materials, "PROJECT", tmp_path)
+    monkeypatch.setattr(material_packet_storage, "PROJECT", tmp_path)
     monkeypatch.setattr(archive, "get_settings", lambda: SimpleNamespace(fund_source_archive_root=str(disk)))
     engine = create_engine(f"sqlite:///{tmp_path / 'material.db'}")
     MaterialContent.__table__.create(engine)
     MaterialLocation.__table__.create(engine)
     MaterialPageRepresentation.__table__.create(engine)
-    return MaterialRepository(engine)
+    repository = MaterialRepository(engine)
+    try:
+        with using_repository(repository):
+            yield repository
+    finally:
+        engine.dispose()
+
+
+def assert_retained(path, repo, verification, *, root=None):
+    """旧凭据、非采集路径和新版本一律不能触发旧清理入口。"""
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="MATERIAL_SPACE_OPTIMIZATION_RETIRED"):
+        delete_verified(path, root=root or path.parent, verification=verification, repo=repo)
+    assert path.read_bytes() == before
+    assert not list(path.parent.glob(".material-delete-*.tmp"))
 
 
 def test_indexed_run_file_refreshes_database_and_cached_read_after_save(tmp_path, repo, monkeypatch):
@@ -112,7 +131,7 @@ def test_unindexed_temporary_run_file_is_not_automatically_imported(tmp_path, re
         assert repo.metadata(path=path) is None
 
 
-def test_pdf_database_pages_match_both_original_parsers_and_survive_removal(tmp_path, repo):
+def test_pdf_database_pages_match_both_original_parsers_with_no_local_copy(tmp_path, repo):
     raw = pdf_bytes()
     path = tmp_path / "original.pdf"
     path.write_bytes(raw)
@@ -125,18 +144,20 @@ def test_pdf_database_pages_match_both_original_parsers_and_survive_removal(tmp_
     assert bytes(stored) == b""  # 数据库绝不保存或重新生成原 PDF。
     assert len(stored) == len(raw)
     with using_repository(repo):
-        # 先验证当前计算实际使用的页面，并把它需要的排版留在库内，随后才能删除。
+        # 按需提取当前计算需要的页面，随后用无本地文件的历史别名验证读回。
         assert [p.extract_text() for p in document_reader(source_bytes(path)).pages] == before_pdf
     verification = hashlib.sha256(b"verified parsers and consumer").hexdigest()
     repo.certify([path], verification)
-    delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert not path.exists()
+    assert_retained(path, repo, verification)
+    historical = tmp_path / "data/sources/historical.pdf"
+    repo.link(historical, stored.source_hash)
+    assert not historical.exists()
     with using_repository(repo):
-        assert source_exists(path)
-        assert text_pages(path) == before_native
-        assert [p.extract_text() for p in document_reader(source_bytes(path)).pages] == before_pdf
-        assert content_digest(source_bytes(path)) == hashlib.sha256(raw).hexdigest()
-        with document_pdfium(path) as doc:
+        assert source_exists(historical)
+        assert text_pages(historical) == before_native
+        assert [p.extract_text() for p in document_reader(source_bytes(historical)).pages] == before_pdf
+        assert content_digest(source_bytes(historical)) == hashlib.sha256(raw).hexdigest()
+        with document_pdfium(historical) as doc:
             assert "123.45" in doc[0].get_textpage().get_text_range()
 
 
@@ -154,20 +175,20 @@ def test_exact_numeric_tokens_and_source_versions_are_preserved(tmp_path, repo):
     assert repo.get(source_hash=first.source_hash).content_hash == first.content_hash
 
 
-def test_deletion_requires_business_verification_and_unchanged_source(tmp_path, repo):
+def test_old_proof_wrong_scope_and_changed_source_never_authorize_deletion(tmp_path, repo):
     path = tmp_path / "notice.json"
     path.write_text('{"value":1}', encoding="utf-8")
-    repo.ingest(path)
+    original = repo.ingest(path)
     verification = "a" * 64
-    with pytest.raises(ValueError, match="NOT_BUSINESS_VERIFIED"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
+    assert_retained(path, repo, verification)
     repo.certify([path], verification)
-    with pytest.raises(ValueError, match="SCOPE"):
-        delete_verified(path, root=tmp_path / "elsewhere", verification=verification, repo=repo)
+    assert_retained(path, repo, verification, root=tmp_path / "elsewhere")
     path.write_text('{"value":2}', encoding="utf-8")
     with pytest.raises(ValueError, match="SOURCE_CHANGED"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+        validate_completeness(original, path, repo=repo, raw=path.read_bytes())
+    assert_retained(path, repo, verification)
+    assert json.loads(source_bytes(path)) == {"value": 2}
+    assert json.loads(repo.get(source_hash=original.source_hash)) == {"value": 1}
 
 
 def test_database_corruption_is_detected_before_use_and_deletion(tmp_path, repo):
@@ -193,8 +214,8 @@ def test_empty_pdf_is_not_eligible_for_deletion(tmp_path, repo):
     verification = "b" * 64
     repo.certify([path], verification)
     with pytest.raises(ValueError, match="INCOMPLETE"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+        validate_completeness(record, path, repo=repo, raw=path.read_bytes())
+    assert_retained(path, repo, verification)
 
 
 def test_distinct_pdfs_never_share_cached_page_values():
@@ -206,7 +227,7 @@ def test_distinct_pdfs_never_share_cached_page_values():
     assert "second 20" in "".join(_pdf_pages(second))
 
 
-def test_new_material_is_persisted_and_original_kept_on_external_disk(tmp_path, repo, monkeypatch):
+def test_success_and_failure_keep_originals_and_only_requested_extraction_is_cached(tmp_path, repo, monkeypatch):
     import app.services.material_content as materials
     from app.services.fund_exposure_common import _publish
 
@@ -217,14 +238,20 @@ def test_new_material_is_persisted_and_original_kept_on_external_disk(tmp_path, 
     @materials.material_operation
     def successful():
         _publish(path, pdf_bytes("New fact 123.45"))
-        assert repo.get(path) is not None  # 发布文件后信息已在独立事务中可读。
+        assert repo.get(path) is None
         body = document_reader(source_bytes(path)).pages[0].extract_text()
         assert "123.45" in body
         return {"status": "SUCCEEDED"}
 
     with using_repository(repo):
-        successful()
-        assert not path.exists()
+        assert successful()["status"] == "SUCCEEDED"
+        assert path.read_bytes() == pdf_bytes("New fact 123.45")
+        assert repo.get(path) is None
+        with materials.database_only(), pytest.raises(ValueError, match="DATABASE_MIGRATION_MISSING"):
+            source_bytes(path)
+        record = repo.ingest(path)
+        assert content_digest(source_bytes(path)) == record.source_hash
+        assert "123.45" in document_reader(source_bytes(path)).pages[0].extract_text()
         with materials.database_only():
             assert "123.45" in document_reader(source_bytes(path)).pages[0].extract_text()
 
@@ -237,14 +264,13 @@ def test_new_material_is_persisted_and_original_kept_on_external_disk(tmp_path, 
         return {"status": "FAILED", "errors": ["required field missing"]}
 
     with using_repository(repo):
-        failed()
-    assert not failed_path.exists()
-    from app.services.material_source_archive import archive_route
+        assert failed()["status"] == "FAILED"
+        assert failed_path.read_bytes() == pdf_bytes("Retain 99")
+        assert repo.get(failed_path) is None
+        assert "Retain 99" in document_reader(source_bytes(failed_path)).pages[0].extract_text()
 
-    assert archive_route(repo.get(failed_path).source_hash, repo)
 
-
-def test_republishing_current_snapshot_switches_database_version(tmp_path, repo, monkeypatch):
+def test_republishing_current_snapshot_keeps_old_version_and_reads_current_file(tmp_path, repo, monkeypatch):
     import app.services.material_content as materials
     from app.services.fund_exposure_common import read, save
 
@@ -252,9 +278,12 @@ def test_republishing_current_snapshot_switches_database_version(tmp_path, repo,
     path = tmp_path / "data" / "fund-materials" / "000001.json"
     with using_repository(repo):
         save(path, {"amount": 1})
-        old = repo.get(path)
+        old = repo.ingest(path)
         save(path, {"amount": 2}, replace=True)
         assert read(path) == {"amount": 2}
+        assert repo.get(path).source_hash == old.source_hash
+        latest = repo.ingest(path)
+        assert latest.source_hash != old.source_hash and repo.get(path).source_hash == latest.source_hash
         assert repo.get(source_hash=old.source_hash).source_hash == old.source_hash
 
 
@@ -264,15 +293,14 @@ def test_deleted_material_is_discoverable_from_database(tmp_path, repo, monkeypa
     monkeypatch.setattr(materials, "PROJECT", tmp_path)
     path = tmp_path / "data" / "sources" / "notice.json"
     path.parent.mkdir(parents=True)
-    path.write_text('{"amount":123}', encoding="utf-8")
-    repo.ingest(path)
-    path.unlink()  # 仅删除本测试创建的临时文件，模拟历史原件不可用。
+    repo.put(path, extract(b'{"amount":123}', ".json"))
+    assert not path.exists()
     with using_repository(repo):
         assert materials.location_exists(path)
         assert list(materials.source_glob(path.parent, "*.json")) == [path]
 
 
-def test_parse_response_before_archive_retains_needed_page_representation(tmp_path, repo, monkeypatch):
+def test_parse_response_before_publish_preserves_original_and_caches_page_on_demand(tmp_path, repo, monkeypatch):
     import app.services.material_content as materials
     from app.services.fund_exposure_common import _publish
 
@@ -290,7 +318,11 @@ def test_parse_response_before_archive_retains_needed_page_representation(tmp_pa
 
     with using_repository(repo):
         result = collect()
-        assert not path.exists()
+        assert path.read_bytes() == raw
+        assert repo.get(path) is None
+        stored = repo.ingest(path)
+        assert stored.source_hash == hashlib.sha256(raw).hexdigest()
+        assert document_reader(source_bytes(path)).pages[0].extract_text() == result["body"]
         with materials.database_only():
             assert document_reader(source_bytes(path)).pages[0].extract_text() == result["body"]
 
@@ -305,7 +337,8 @@ def test_archive_retains_member_information_without_original_zip(tmp_path, repo)
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("report.pdf", pdf_bytes("Archive fact 12.34"))
         archive.writestr("amounts.json", '{"amount":123.45}')
-    path = tmp_path / "source.zip"
+    path = tmp_path / "sources" / "source.zip"
+    path.parent.mkdir()
     path.write_bytes(buffer.getvalue())
     value = repo.ingest(path)
     assert value.kind == "ARCHIVE" and value.complete
@@ -315,10 +348,13 @@ def test_archive_retains_member_information_without_original_zip(tmp_path, repo)
         member = materials.archive_member(parent, "report.pdf")
         before = document_reader(member).pages[0].extract_text()
         repo.certify([path], verification)
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-        assert not path.exists()
+        validate_completeness(value, path, repo=repo, raw=buffer.getvalue())
+        assert_retained(path, repo, verification)
+        historical = path.with_name("historical.zip")
+        repo.link(historical, value.source_hash)
+        assert not historical.exists()
         with materials.database_only():
-            parent = source_bytes(path)
+            parent = source_bytes(historical)
             member = materials.archive_member(parent, "report.pdf")
             assert document_reader(member).pages[0].extract_text() == before
             amounts = materials.archive_member(parent, "amounts.json")
@@ -336,8 +372,8 @@ def test_unreadable_binary_is_indexed_but_never_deleted(tmp_path, repo):
     verification = "e" * 64
     repo.certify([path], verification)
     with pytest.raises(ValueError, match="INCOMPLETE"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+        validate_completeness(value, path, repo=repo, raw=raw)
+    assert_retained(path, repo, verification)
 
 
 def test_archive_reuses_zero_byte_member_across_suffixes_without_overwriting(tmp_path, repo):
@@ -376,15 +412,16 @@ def test_snapshot_reads_database_when_json_cache_is_missing(tmp_path, repo, monk
     monkeypatch.setattr(fund_materials, "get_settings", lambda: SimpleNamespace(fund_material_directory=str(directory)))
     payload = {"fundCode": "000001", "reports": [], "documents": []}
     with using_repository(repo):
-        save(path, payload)
-        # 旧快照已登记后才会缺少磁盘文件。日常保存已不再自动入库。
-        repo.ingest(path)
-        path.unlink()
+        original = tmp_path / "original-snapshot.json"
+        save(original, payload)
+        # 按历史索引模拟本地缓存缺失，保留现有原件。
+        repo.link(path, repo.ingest(original).source_hash)
+        assert not path.exists()
         fund_materials._snapshot.cache_clear()
         assert fund_materials.snapshot("000001") == payload
 
 
-def test_original_mode_uses_actual_file_instead_of_database(tmp_path, repo):
+def test_current_file_and_original_mode_ignore_stale_cache_database_mode_retains_history(tmp_path, repo):
     import app.services.material_content as materials
 
     path = tmp_path / "notice.json"
@@ -392,7 +429,9 @@ def test_original_mode_uses_actual_file_instead_of_database(tmp_path, repo):
     repo.ingest(path)
     path.write_text('{"amount":20}', encoding="utf-8")
     with using_repository(repo):
-        assert json.loads(source_bytes(path))["amount"] == 10
+        assert json.loads(source_bytes(path))["amount"] == 20
+        with materials.database_only():
+            assert json.loads(source_bytes(path))["amount"] == 10
         with materials.original_materials():
             assert json.loads(source_bytes(path))["amount"] == 20
 
@@ -420,32 +459,25 @@ def test_old_pdf_extraction_is_rechecked_for_unread_image_before_deletion(tmp_pa
     repo.certify([path], verification)
     with using_repository(repo):
         with pytest.raises(ValueError, match="UNEXTRACTED_IMAGE"):
-            delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+            validate_completeness(old, path, repo=repo, raw=raw)
+    assert_retained(path, repo, verification)
 
 
-def test_cleanup_never_removes_new_file_published_at_original_name(tmp_path, repo, monkeypatch):
+def test_retired_cleanup_never_stages_or_removes_new_file_at_original_name(tmp_path, repo, monkeypatch):
     path = tmp_path / "notice.json"
     old, new = b'{"amount":1}', b'{"amount":200}'
     path.write_bytes(old)
-    repo.ingest(path)
+    previous = repo.ingest(path)
     verification = "1" * 64
     repo.certify([path], verification)
-    rename = type(path).rename
-
-    def replace_after_move(self, target):
-        result = rename(self, target)
-        if self == path:
-            path.write_bytes(new)
-        return result
-
-    monkeypatch.setattr(type(path), "rename", replace_after_move)
-    assert delete_verified(path, root=tmp_path, verification=verification, repo=repo) == len(old)
+    path.write_bytes(new)
+    monkeypatch.setattr(type(path), "rename", lambda *_: pytest.fail("旧清理入口不得移动原件"))
+    assert_retained(path, repo, verification)
     assert path.read_bytes() == new
-    assert not list(tmp_path.glob(".material-delete-*.tmp"))
+    assert json.loads(repo.get(source_hash=previous.source_hash)) == {"amount": 1}
 
 
-def test_interrupted_cleanup_can_resume_from_verified_staging_file(tmp_path, repo):
+def test_interrupted_cleanup_must_preserve_verified_staging_file(tmp_path, repo):
     path = tmp_path / "notice.json"
     raw = b'{"amount":123}'
     path.write_bytes(raw)
@@ -454,8 +486,10 @@ def test_interrupted_cleanup_can_resume_from_verified_staging_file(tmp_path, rep
     repo.certify([path], verification)
     staged = tmp_path / (".material-delete-" + record.source_hash + "-" + "0" * 32 + ".tmp")
     path.rename(staged)
-    assert delete_verified(path, root=tmp_path, verification=verification, repo=repo) == len(raw)
-    assert not staged.exists()
+    with pytest.raises(RuntimeError, match="MATERIAL_SPACE_OPTIMIZATION_RETIRED"):
+        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
+    assert staged.read_bytes() == raw
+    assert content_digest(repo.get(path)) == hashlib.sha256(raw).hexdigest()
     assert not path.exists()
 
 
@@ -469,9 +503,8 @@ def test_project_document_backup_is_outside_cleanup_scope(tmp_path, repo, monkey
     repo.ingest(path)
     verification = "3" * 64
     repo.certify([path], verification)
-    with pytest.raises(ValueError, match="NOT_COLLECTION_DIRECTORY"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+    assert not materials.original_location(path)
+    assert_retained(path, repo, verification)
 
 
 def test_business_success_does_not_certify_originals_for_deletion(tmp_path, repo, monkeypatch):
@@ -497,8 +530,8 @@ def test_business_success_does_not_certify_originals_for_deletion(tmp_path, repo
     monkeypatch.setattr(repo, "certify", unavailable)
     with using_repository(repo):
         assert business() == {"status": "SUCCEEDED", "processed": 1}
-    assert not path.exists()
-    assert repo.get(path) is not None
+    assert path.read_bytes() == b'{"amount":123}'
+    assert repo.get(path) is None
     assert not calls
 
 
@@ -512,9 +545,8 @@ def test_project_cleanup_defaults_to_hold_even_with_old_business_proof(tmp_path,
     repo.ingest(path)
     verification = "4" * 64
     repo.certify([path], verification)
-    with pytest.raises(ValueError, match="ON_USER_HOLD"):
-        delete_verified(path, root=tmp_path, verification=verification, repo=repo)
-    assert path.exists()
+    assert materials.cleanup_on_hold()
+    assert_retained(path, repo, verification)
 
 
 def test_unparsed_markdown_placeholder_is_completed_without_losing_initial_attempt(tmp_path, repo):
@@ -558,7 +590,11 @@ def test_html_character_offsets_remain_exact_when_original_is_unavailable(tmp_pa
     value.source_path = str(path)
     with using_repository(repo):
         assert exact_source_text(value) == raw
-        path.unlink()
+        historical = tmp_path / "historical-publication.html"
+        repo.link(historical, value.source_hash)
+        assert not historical.exists()
+        value = repo.get(historical)
+        value.source_path = str(historical)
         import app.services.material_content as materials
 
         with materials.database_only():
@@ -604,21 +640,19 @@ def test_original_and_database_verification_do_not_reuse_calculated_results(monk
     assert calculate() == (False, False)
 
 
-def test_scoring_regression_cannot_authorize_cleanup_even_if_hold_flag_is_cleared(tmp_path, monkeypatch):
+def test_scoring_regression_cannot_authorize_cleanup_or_consume_legacy_proof(tmp_path, monkeypatch):
     import app.services.material_content as materials
     import app.services.material_migration_validation as validation
     from app.commands.material_content import delete
 
-    monkeypatch.setattr(materials, "cleanup_on_hold", lambda: False)
+    monkeypatch.setattr(materials, "PROJECT", tmp_path)
+    assert materials.cleanup_on_hold()
     monkeypatch.setattr(
         validation,
         "validated_proof",
-        lambda directory: {
-            "evidence": {"passed": True, "purpose": "STORAGE_REGRESSION_ONLY", "authorizes_deletion": False},
-            "verification": "5" * 64,
-        },
+        lambda directory: pytest.fail("禁止使用旧评分回归凭据解除保留"),
     )
-    with pytest.raises(ValueError, match="INDEPENDENT_EXTRACTION_REVIEW_REQUIRED"):
+    with pytest.raises(ValueError, match="MATERIAL_DELETE_ON_USER_HOLD"):
         delete(tmp_path)
 
 
@@ -672,7 +706,11 @@ def test_prediction_json_body_keeps_exact_character_positions(tmp_path, repo, mo
         logical = {"format": "CODEX_FUND_INPUT_V1", "input": {"documents": [{"body": body}]}}
         assert unpack(pack(logical)) == logical
         path = tmp_path / ".local-runs/frozen/input.json"
-        save(path, logical)
+        # 按已有格式构造旧引用包，普通保存已不再隐式压缩整份输入。
+        save(path, pack(logical), share_materials=False)
         assert path.stat().st_size < len(body) / 5
-        path.unlink()
         assert read(path) == logical
+        history = path.with_name("historical-input.json")
+        repo.link(history, repo.ingest(path).source_hash)
+        assert not history.exists()
+        assert read(history) == logical

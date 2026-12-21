@@ -1,5 +1,6 @@
 """定时任务按“我的持仓”的市值排名；批次开始后沿用当时的名单。"""
 
+import os
 import re
 from decimal import Decimal, InvalidOperation
 
@@ -9,6 +10,15 @@ TOP_HOLDINGS = "TOP_10_HOLDINGS_BY_MARKET_VALUE"
 SINGLE_HOLDING = "SINGLE_HOLDING"
 SINGLE_RUN_NAME = re.compile(r"daily-prediction-[0-9]{8}-fund-([0-9]{6})")
 LIMIT = 10
+
+
+def check_scheduled_runner(fund_code):
+    """旧 Kimi 会话以 session_ 编号绑定，不能再占用本日 Codex 的单基金目录。"""
+    if fund_code == "002112" and (
+        os.getenv("CODEX_THREAD_ID", "").startswith("session_")
+        or any(os.getenv(name) for name in ("KIMI_CODE_SESSION_ID", "KIMI_SESSION_ID", "KIMI_CLI_SESSION_ID"))
+    ):
+        raise ValueError("002112 已迁至 Codex，停止 Kimi 任务，不开启、初始化或续办。")
 
 
 def single_run_name(at, fund_code):

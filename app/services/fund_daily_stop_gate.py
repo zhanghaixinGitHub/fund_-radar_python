@@ -70,6 +70,7 @@ def allow_independent_rerun(previous, current, at):
     new_window = new_identity.get("window") or {}
     if (previous.get("thread_id") != current["thread_id"] or previous.get("day") != current["day"]
             or previous.get("fund_code") != current.get("fund_code")
+            or marker.get("thread_id", current["thread_id"]) != current["thread_id"]
             or (previous.get("source_run_dir") or previous.get("run_dir")) != marker["source_run_dir"]
             or old_identity.get("owner_hash") != source_identity["owner_hash"]
             or old_identity.get("scope") != source_identity["scope"]
@@ -80,7 +81,14 @@ def allow_independent_rerun(previous, current, at):
             or new_identity.get("job_id") == old_identity.get("job_id")
             or at >= datetime.fromisoformat(new_window["deadline_at"])):
         raise ValueError("DAILY_RERUN_ORIGINAL_IDENTITY_CHANGED")
-    return {**current, "independent_rerun": True, "source_run_dir": marker["source_run_dir"],
+    # 独立重跑从初始化时的原始标记计时，后续绑定不得延长时限。
+    marker_start = datetime.fromisoformat(marker["armed_at"])
+    if (marker_start.tzinfo is None or marker_start > at or marker_start.date() != at.date()
+            or at >= runtime_deadline(marker)
+            or marker.get("window_deadline_at") != new_window["deadline_at"]):
+        raise ValueError("DAILY_RERUN_BUDGET_BINDING_INVALID")
+    return {**current, "armed_at": marker["armed_at"], "round_started_at": marker["armed_at"],
+            "independent_rerun": True, "source_run_dir": marker["source_run_dir"],
             "previous_run_dir": previous["run_dir"]}
 
 
@@ -96,7 +104,7 @@ def pause_for_time(ticket, at):
         "status": "PAUSED_TIME_LIMIT", "accepted": False, "budget": budget}
 
 
-def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=None):
+def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=None, report_snapshot=None):
     """只判断原总指挥，不接管普通聊天、子窗口或用户主动中断。"""
     if (payload.get("hook_event_name") != "Stop" or not ticket.get("enabled")
             or payload.get("session_id") != ticket.get("thread_id")):
@@ -108,7 +116,14 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
         return {"continue": False, "stopReason": "原每日任务已跨日，保留未验收状态，请按原窗口报告未完成。"}, {
             "status": "PAUSED_DATE_CHANGED", "accepted": False}
     cutoff = runtime_deadline(ticket)
+    original_end = ((ticket.get("identity") or {}).get("window") or {}).get("deadline_at")
+    if original_end and datetime.fromisoformat(original_end) < cutoff and at >= datetime.fromisoformat(original_end):
+        return {"continue": False, "stopReason": "已超过原预测窗口，任务未验收；保留原待办并报告错过窗口。"}, {
+            "status": "PAUSED_WINDOW_EXPIRED", "accepted": False}
     timed_out = at >= cutoff
+    if ticket.get("stop_protocol") == "R05_V1" and timed_out:
+        # 与轻量回调的实际截止规则一致，不能经旧兼容路径凭早先 finish 把超时改成通过。
+        return pause_for_time(ticket, at)
     state_path = directory / "run.json"
     if state is None:
         state = read(state_path) if state_path.is_file() else {}
@@ -140,6 +155,8 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
     if window_end and at >= window_end and window_end < cutoff:
         return {"continue": False, "stopReason": "已超过原预测窗口，任务未验收；保留原待办并报告错过窗口。"}, {
             "status": "PAUSED_WINDOW_EXPIRED", "accepted": False}
+    if window_end:
+        cutoff = min(cutoff, window_end)
     if control is None:
         path = directory / "commander.json"
         control = read(path) if path.is_file() else {}
@@ -154,11 +171,18 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
         checked_at = datetime.fromisoformat(finish)
     if snapshot is None:
         snapshot = Commander(directory, state, checked_at).snapshot()
+    if report_snapshot is not None:
+        report_snapshot.update(snapshot)
     # 不用回答文本、只审阅或外部等待代替完整业务；必须实时检查成功且finish已正式通过。
+    from app.services.fund_daily_quality_readback import quality_passed
+
+    quality = snapshot.get("daily_quality") or {}
+    verified = quality_passed(state, quality)
     accepted = bool(snapshot.get("status") == "SUCCEEDED" and snapshot.get("can_finish")
-                    and snapshot.get("live_verified") and finished)
+                    and snapshot.get("live_verified") and finished and verified)
     if accepted:
-        return {}, {"status": "ACCEPTED", "accepted": True, "identity": identity(state)}
+        return {}, {"status": "ACCEPTED", "accepted": True, "identity": identity(state),
+                    **({"daily_quality": quality} if quality else {})}
     if timed_out:
         return pause_for_time(ticket, at)
     counts = snapshot.get("counts", {})
@@ -194,9 +218,13 @@ def evaluate_stop(payload, ticket, at, *, snapshot=None, state=None, control=Non
         reason = ("公告验收未通过。核对本日公告页快照和正式建议的当期重仓公司依据，再验收。" + reason)
     if snapshot.get("advice_body_verified") is False:
         fields = "当时建议、理由、改判条件、持仓重叠、前十大公司"
-        if fund_code != "008888":
+        if fund_code not in {"008888", "002112"}:
             fields += "和操作限制"
         reason = f"建议正文验收未通过。核对正式保存的{fields}。" + reason
+    if not verified:
+        issues = quality.get("issues") or ["尚无本轮有效的专项验收记录"]
+        reason = f"专项验收未通过。请按原清单补查并重新 verify。待处理项为 {issues}。" + reason
     # stop_hook_active=true仍按真实结果检查，不能把第二次想结束当成自动豁免。
     return block(reason), {"status": "BLOCKED_INCOMPLETE", "accepted": False, "counts": counts,
-                           "next_action": snapshot.get("next_action"), "first": first}
+                           "next_action": snapshot.get("next_action"), "first": first,
+                           **({"daily_quality": quality} if quality else {})}

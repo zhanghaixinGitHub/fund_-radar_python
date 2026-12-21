@@ -1,6 +1,7 @@
 """多周期证据仓储：绑定参数、短事务及数据库约束保证幂等和不可变。"""
 
 import json
+from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -23,17 +24,43 @@ def one(connection, sql, **params):
 
 def snapshot(connection, fund_code, cutoff, payload):
     # 新快照恢复完整原有业务载荷；历史引用包继续由读取兼容层还原，不强制写资料库。
+    from app.services.fund_prediction_snapshot_compat import check_reuse
+
+    data = payload.get("data", payload)
+    code = data.get("fund_code", data.get("fundCode"))
+    as_of = data.get("as_of", data.get("knowledgeCutoff"))
+    if code != fund_code or not as_of or datetime.fromisoformat(as_of) != cutoff:
+        raise ValueError("PREDICTION_FEATURE_SCOPE_MISMATCH")
     content_hash = fingerprint(payload)
-    connection.execute(
+    inserted = connection.execute(
         text("""
         INSERT INTO prediction_feature_snapshot(snapshot_id,fund_code,knowledge_cutoff,content_hash,payload)
         VALUES(:id,:code,:cutoff,:hash,CAST(:payload AS jsonb)) ON CONFLICT(content_hash) DO NOTHING
+        RETURNING snapshot_id
     """),
         {"id": uuid4(), "code": fund_code, "cutoff": cutoff, "hash": content_hash, "payload": encode(payload)},
+    ).scalar()
+    if inserted is not None:
+        return inserted
+    # 哈希冲突时核对原基金、信息截点和完整业务内容，不能仅凭索引返回旧编号。
+    stored = one(
+        connection,
+        """SELECT snapshot_id,fund_code,knowledge_cutoff,content_hash,payload
+           FROM prediction_feature_snapshot WHERE content_hash=:hash""",
+        hash=content_hash,
     )
-    return one(
-        connection, "SELECT snapshot_id FROM prediction_feature_snapshot WHERE content_hash=:hash", hash=content_hash
-    )["snapshot_id"]
+    if (
+        not stored
+        or stored["fund_code"] != fund_code
+        or stored["knowledge_cutoff"] != cutoff
+        or stored["content_hash"] != content_hash
+    ):
+        raise ValueError("PREDICTION_FEATURE_SCOPE_MISMATCH")
+    try:
+        check_reuse(stored["payload"], content_hash, payload)
+    except (KeyError, TypeError, IndexError, AttributeError, FileNotFoundError) as exc:
+        raise ValueError("PREDICTION_INPUT_SNAPSHOT_HASH_INVALID") from exc
+    return stored["snapshot_id"]
 
 
 def save_prediction(connection, payload, period_key):

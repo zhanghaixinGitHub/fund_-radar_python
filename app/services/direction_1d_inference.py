@@ -333,7 +333,7 @@ def labels(job_id: UUID, *, fetch_missing: bool = True):
         return {"status": "PENDING_TARGET"}
     if now >= datetime.fromisoformat(body["expires_at"]):
         return {"status": "EVIDENCE_EXPIRED"}
-    with get_engine().connect().execution_options(isolation_level="REPEATABLE READ") as c, c.begin():
+    with repo.label_transaction(get_engine(), body, repeatable=True) as c:
         source = repo.source(c)
         day = date.fromisoformat(body["target_nav_date"])
         rows = repo.navs(c, body["fund_code"], source["source_id"], day, day)
@@ -358,8 +358,9 @@ def labels(job_id: UUID, *, fetch_missing: bool = True):
         observed = repo.observe(c, body["fund_code"], source, rows, now)[0]
         base = body["input"]["values"][-1]
         first_exists = c.execute(
-            text("SELECT 1 FROM direction_1d_snapshot WHERE kind='LABEL' AND task_key=:key LIMIT 1"),
-            {"key": body["task_key"]},
+            text("""SELECT 1 FROM direction_1d_snapshot WHERE kind='LABEL' AND task_key=:key
+              AND payload->>'input_snapshot_id'=:input_id LIMIT 1"""),
+            {"key": body["task_key"], "input_id": body["input_snapshot_id"]},
         ).first()
         # 首次一律按预测时冻结T；以后读取到T修订时追加展示，不偷偷改变首次结论。
         if first_exists:
@@ -397,22 +398,9 @@ def labels(job_id: UUID, *, fetch_missing: bool = True):
         }
         # 同来源版本重复读取返回原答案快照；新版本才追加，日期/首次结果不漂移。
         key_hash = digest({"base": base["content_hash"], "target": observed["content_hash"], "events": events})
-        previous = (
-            c.execute(
-                text("""SELECT snapshot_id,payload,content_hash FROM direction_1d_snapshot
-          WHERE kind='LABEL' AND task_key=:key AND payload->>'revision_key'=:hash ORDER BY as_of LIMIT 1"""),
-                {"key": body["task_key"], "hash": key_hash},
-            )
-            .mappings()
-            .first()
-        )
+        previous = repo.cached_label(c, body, key_hash, now)
         if previous:
-            return {
-                "snapshot_id": str(previous["snapshot_id"]),
-                "content_hash": previous["content_hash"],
-                "payload": previous["payload"],
-                "payload_json": canonical(previous["payload"]),
-            }
+            return previous
         payload["revision_key"] = key_hash
         sid, h = repo.save_snapshot(
             c, "LABEL", body["task_key"], payload, now, datetime.fromisoformat(body["expires_at"])

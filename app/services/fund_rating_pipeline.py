@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.services import material_content as _sources
 from app.services.fund_exposure_common import save
-from app.services.fund_rating_inputs import canonical
+from app.services.fund_rating_inputs import canonical, digest
 from app.services.fund_rating_reviewed_snapshot import BASIS, calculate, validate_sources
 from app.services.material_content import (
     content_digest,
@@ -103,6 +103,24 @@ def current_inputs(session: Session, codes: list[str]) -> dict:
         {"codes": codes},
     ).mappings()
     return {row["fund_code"]: dict(row) for row in rows}
+
+
+def _published_input(session, code, receipt, expected_hash):
+    """在发布事务内核回执、当前指针、冻结快照和本次提交的原始包。任何错绑都必须回滚。"""
+    rows = receipt["results"]
+    if len(rows) != 1 or rows[0]["fundCode"] != code or not rows[0]["batch"]:
+        raise ValueError("RATING_PIPELINE_PUBLICATION_RECEIPT")
+    publication = rows[0]
+    current = current_inputs(session, [code]).get(code)
+    if not current or current["batch_id"] != publication["batch"]:
+        raise ValueError("RATING_PIPELINE_PUBLICATION_POINTER")
+    snapshot = current["input_snapshot"]
+    members = [m for m in snapshot["members"] if m["fund_code"] == code]
+    if (digest(snapshot) != publication["batch"] or len(members) != 1
+            or members[0]["evidence_hash"] != expected_hash or digest(members[0]["bundle"]) != expected_hash
+            or str(current["as_of_date"]) != members[0]["bundle"]["as_of_date"]):
+        raise ValueError("RATING_PIPELINE_PUBLICATION_INPUT")
+    return current, publication
 
 
 def prepare_health_stock_liquidity_interval(session: Session, request: dict, *, root: Path) -> dict:
@@ -227,12 +245,30 @@ def update_new_rules(
     已发布同一清单只核验、不重新发布；新月没有对应包时记录具体缺期，旧期不
     冒充新月。该函数由已有全局评级锁内调用，不新建定时循环或绕过事项复核。
     """
+    from app.services.fund_f03_rating import CODES, calculate_rating, plan_rating
     from app.services.fund_market_review import rating_review_required
     from app.services.fund_rating_reviewed_snapshot import publish_reviewed
 
     if len(codes) > 5000:
         raise ValueError("RATING_PIPELINE_SCOPE_LIMIT")
     root = root.resolve()
+    # 明确限定最近完整月的三只试点基金。其他基金和月中事项复核沿用原处理方式。
+    next_day = as_of + timedelta(days=1)
+    plans = {code: plan_rating(code, next_day) for code in codes if code in CODES and next_day.day == 1}
+
+    def evaluate(row, code, *, transaction=None, checked=None):
+        if code not in plans:
+            return _evaluate(row, code, root, as_of)
+        from app.services.fund_daily_rating_sources import read_published_rating
+
+        def readback(batch, observed):
+            if transaction is not None:
+                return read_published_rating(transaction, code, observed, batch_id=batch)
+            with Session(engine) as reader:
+                return read_published_rating(reader, code, observed, batch_id=batch)
+
+        return _evaluate(row, code, root, as_of, readback=readback, checked=checked)
+
     with Session(engine) as session:
         existing = current_inputs(session, codes)
     items, failures = [], []
@@ -272,13 +308,13 @@ def update_new_rules(
                 )
             elif previous and previous["as_of_date"] > as_of:
                 # 月度任务不拿旧月份的队列清单重做已发布的更新考察期。
-                item.update(_evaluate(previous, code, root, as_of))
+                item.update(evaluate(previous, code))
             elif (
                 dossier is not None
                 and previous
                 and previous["as_of_date"] > date.fromisoformat(dossier["entries"][0]["as_of_date"])
             ):
-                item.update(_evaluate(previous, code, root, as_of))
+                item.update(evaluate(previous, code))
             elif dossier is not None:
                 entry = dossier["entries"][0]
                 # 比较实际冻结输入；相同资料不改核验日期、不制造新批次。
@@ -298,27 +334,40 @@ def update_new_rules(
                 if entry.get("money_input_archive"):
                     candidate["money_inputs"] = _load(root, entry["money_input_archive"])
                 # 即使分数表未变，新增来源/身份/日期也必须核验，不能只比较研究文件。
-                validate_sources(candidate, datetime.now(UTC), root=root)
-                if old_bundle.get("evidence_v1_calculation") and not candidate.get("evidence_v1_calculation"):
+                convert = old_bundle.get("evidence_v1_calculation") and not candidate.get("evidence_v1_calculation")
+                if code not in plans or convert:
+                    validate_sources(candidate, datetime.now(UTC), root=root)
+                if convert:
                     from app.services.fund_rating_evidence_publication import dossier_for
 
                     dossier = dossier_for([candidate], root)
                     entry = dossier["entries"][0]
                     candidate = {**entry, "basis": BASIS, "reviewed_document": _load(root, entry["research_archive"])}
-                calculate(candidate, root=root)
+                checked = None
+                if code in plans:
+                    # 当月无实测或月份不符时在发布事务前阻断。原始资料包和旧评分继续保留。
+                    checked = calculate_rating(code, next_day, candidate, frozen_at=datetime.now(UTC), root=root)
+                else:
+                    calculate(candidate, root=root)
                 same = old_bundle == candidate
                 if not same:
+                    expected_hash = digest(candidate)
                     with Session(engine) as session, session.begin():
                         session.execute(text("SET LOCAL statement_timeout='15s'"))
                         receipt = publish_reviewed(
                             session, dossier, "按用户授权的新评分流程核验真实原始资料并追加发布", root=root
                         )
-                    item.update(published=True, publication=receipt["results"][0])
-                    with Session(engine) as session:
-                        previous = current_inputs(session, [code]).get(code)
-                item.update(_evaluate(previous, code, root, as_of))
+                        session.flush()
+                        previous, publication = _published_input(session, code, receipt, expected_hash)
+                        evaluation = evaluate(previous, code, transaction=session, checked=checked)
+                        if code in plans and (not evaluation.get("readBack")
+                                              or evaluation["status"] != publication["status"]):
+                            raise ValueError("RATING_PIPELINE_PUBLICATION_NOT_READ_BACK")
+                    item.update(evaluation, published=True, publication=publication)
+                else:
+                    item.update(evaluate(previous, code))
             elif previous:
-                item.update(_evaluate(previous, code, root, as_of))
+                item.update(evaluate(previous, code))
             else:
                 item["blockers"].append({"state": "NO_INPUT", "reason": "尚无本份额已核准的新评分原始资料包"})
             # 分数无需重发时也可补建评价；仅同一正式批次，已有文件直接复用。
@@ -356,6 +405,8 @@ def update_new_rules(
                     }
                 ],
             )
+        if code in plans and item["status"] not in {"SCORED", "RATED"}:
+            item["rawDependencies"] = plans[code]["dependencies"]
         items.append(item)
         if progress:
             progress(index, len(codes), code, "已核验基金新评分和具体缺项")
@@ -420,7 +471,7 @@ def _period_covered(bundle: dict, observed: date, requested: date) -> bool:
     return max((day for day in sessions if day <= requested), default=None) == observed
 
 
-def _evaluate(previous: dict | None, code: str, root: Path, as_of: date) -> dict:
+def _evaluate(previous: dict | None, code: str, root: Path, as_of: date, *, readback=None, checked=None) -> dict:
     if previous is None:
         raise ValueError("RATING_PIPELINE_PUBLICATION_NOT_READ_BACK")
     member = next(m for m in previous["input_snapshot"]["members"] if m["fund_code"] == code)
@@ -430,10 +481,31 @@ def _evaluate(previous: dict | None, code: str, root: Path, as_of: date) -> dict
             "status": "WAITING_DATA",
             "blockers": [{"state": "NEW_INPUT_REQUIRED", "reason": "当前仍是早期量尺，需要新规则原始观察包后重算"}],
         }
-    validate_sources(bundle, datetime.now(UTC), root=root)
-    result = calculate(bundle, root=root)
-    gaps = blockers(bundle, result)
     covered = _period_covered(bundle, previous["as_of_date"], as_of)
+    details = {}
+    if readback is not None:
+        from app.services.fund_f03_rating import calculate_rating, check_readback
+
+        if not covered or previous["as_of_date"] > as_of or str(previous["as_of_date"]) != bundle["as_of_date"]:
+            return dict(status="WAITING_DATA", requestedAsOfDate=str(as_of), asOfDate=str(previous["as_of_date"]),
+                        periodStatus="PERIOD_INPUT_MISSING", blockers=[dict(
+                            state="PERIOD_INPUT_MISSING", reason="没有与请求月份和本份额估值日相符的原件。")])
+        if checked is None:
+            checked = calculate_rating(code, as_of + timedelta(days=1), bundle, frozen_at=datetime.now(UTC), root=root)
+        else:
+            # 复用事务前从已核原件计算的数值，使用读回时刻再核有效期。
+            if checked["input_hash"] != digest(bundle):
+                raise ValueError("RATING_PIPELINE_PUBLICATION_INPUT")
+            checked = dict(checked, checked_at=datetime.now(UTC).isoformat())
+        receipt = check_readback(checked, readback(previous["batch_id"], checked["as_of"]))
+        if not receipt["read_back"] or receipt["batch_id"] != str(previous["batch_id"]):
+            raise ValueError("RATING_PIPELINE_PUBLICATION_NOT_READ_BACK")
+        details = {"ratingCoverage": checked["coverage"], "readBack": True}
+        result = checked["calculation"]
+    else:
+        validate_sources(bundle, datetime.now(UTC), root=root)
+        result = calculate(bundle, root=root)
+    gaps = blockers(bundle, result)
     if not covered:
         gaps.insert(
             0,
@@ -443,6 +515,7 @@ def _evaluate(previous: dict | None, code: str, root: Path, as_of: date) -> dict
             },
         )
     return {
+        **details,
         "status": result["status"] if covered else "WAITING_DATA",
         "requestedAsOfDate": str(as_of),
         "periodStatus": "NEWER_INPUT_ALREADY_PUBLISHED"

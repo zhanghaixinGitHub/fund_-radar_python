@@ -183,7 +183,7 @@ class WriteStats:
 
 
 def ensure_tushare_source(session: Session) -> SourceRegistry:
-    """幂等登记并启用已获用户授权的 Tushare 公募基金来源。"""
+    """首次初始化已核准的个人接口。已有登记只能由独立的授权流程变更。"""
     source = session.scalar(select(SourceRegistry).where(SourceRegistry.source_code == TUSHARE_SOURCE_CODE))
     if source is None:
         source = SourceRegistry(
@@ -199,17 +199,24 @@ def ensure_tushare_source(session: Session) -> SourceRegistry:
         )
         session.add(source)
         session.flush()
-        return source
-
-    source.display_name = TUSHARE_SOURCE_DISPLAY_NAME
-    source.source_kind = TUSHARE_SOURCE_KIND
-    source.license_scope = TUSHARE_SOURCE_LICENSE_SCOPE
-    source.rate_limit_per_minute = TUSHARE_SOURCE_RATE_LIMIT_PER_MINUTE
-    source.retention_days = TUSHARE_SOURCE_RETENTION_DAYS
-    source.enabled = True
-    source.authorized_api_names = list(TUSHARE_AUTHORIZED_API_NAMES)
-    source.authorization_verified_at = datetime.now(UTC)
     return source
+
+
+def valid_source_grant(source: SourceRegistry, *, code: str, scope: str) -> bool:
+    """只接受已核实的本机用途。授权用途变更后先复核，保留天数不当作授权期限。"""
+    verified = source.authorization_verified_at
+    names = source.authorized_api_names
+    return (
+        source.source_code == code
+        and source.enabled is True
+        and source.license_scope == scope
+        and isinstance(verified, datetime)
+        and verified.utcoffset() is not None
+        and verified <= datetime.now(UTC)
+        and type(source.rate_limit_per_minute) is int and source.rate_limit_per_minute > 0
+        and type(source.retention_days) is int and source.retention_days > 0
+        and isinstance(names, list) and all(isinstance(name, str) and name for name in names)
+    )
 
 
 def create_sync_run(

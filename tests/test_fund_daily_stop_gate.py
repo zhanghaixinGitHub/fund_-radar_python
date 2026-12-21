@@ -251,8 +251,10 @@ def test_single_fund_independent_rerun_preserves_source_and_gets_fresh_budget(tm
         "fund_code": "002112", "source_run_dir": str(source),
     })
     rerun_state = {**source_state, "supplement_run_id": "independent-rerun-job", "status": "READY_FOR_DISPATCH"}
-    current = armed_ticket(directory, rerun_state, THREAD, AT, fund_code="002112")
-    current = allow_independent_rerun(previous, current, AT)
+    bound_at = AT + timedelta(minutes=2)
+    current = armed_ticket(directory, rerun_state, THREAD, bound_at, fund_code="002112")
+    current = allow_independent_rerun(previous, current, bound_at)
+    assert current["armed_at"] == AT.isoformat() == current["round_started_at"]
     assert current["previous_run_dir"] == str(source)
     assert current["source_run_dir"] == str(source)
     assert round_progress(current, AT)["deadline_at"] == AT.replace(hour=12).isoformat()

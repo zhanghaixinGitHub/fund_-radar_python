@@ -35,11 +35,18 @@ class DailyPredictionRun:
         self.path = self.directory / "run.json"
 
     def advance(self, *, reviews=None, blocked_file=None, publish_prepared=False, resume_only=False,
-                initialize_only=False):
+                initialize_only=False, market_slot=None):
         """推进原窗口的逐基金工作；旧台账仍可查询已登记的同步作业。"""
         b, root = self.backend, self.directory
+
+        def save(path, value):
+            # 采集、评估或数据库等待可能耗尽本轮时间，落盘前重读原票据。
+            assert_daily_budget(root, now())
+            versioned_save(path, value)
+
         assert_daily_budget(root, now())
         at, owner, scope, current_window = b.context()
+        assert_daily_budget(root, now())
         if resume_only and not self.path.is_file():
             raise ValueError("DAILY_RESUME_JOB_MISSING")
         state = (
@@ -70,13 +77,13 @@ class DailyPredictionRun:
             # 已完成结果可以读回；未完成运行必须保留错过窗口，绝不能偷换为下一期。
             if state.get("status") != "CLOSED":
                 state["status"] = "MISSED_DEADLINE"
-                versioned_save(self.path, state)
+                save(self.path, state)
                 return state
             return state
         if any(state["window"].get(key) != current_window.get(key)
                for key in ("base_nav_date", "calendar_version", "deadline_at")):
             state["status"] = "ORIGINAL_WINDOW_CHANGED"
-            versioned_save(self.path, state)
+            save(self.path, state)
             return state
         if not supplement_run_id(state):
             if resume_only:
@@ -87,10 +94,18 @@ class DailyPredictionRun:
         if selection:
             state["scope_selection"] = selection
         state.update(checked_at=at, scope=scope, scope_hash=digest(scope), status="CHECKING")
+        if initialize_only and market_slot is not None:
+            # 原目录重试尚未取得新回执时，不能把上一次成功写成这次的结果。
+            state.pop("scheduled_market_refresh", None)
+            state.pop("initialization_lock_wait_seconds", None)
         if selection and selection["policy"] == SINGLE_HOLDING and not scope:
             state["status"] = "NO_POSITIVE_POSITION"
-            versioned_save(self.path, state)
+            save(self.path, state)
             return state
+        if hasattr(b, "connect_research") or getattr(b, "preparation", None) is not None or "f03_preparation" in state:
+            from app.services.fund_f03_preparation import bind
+
+            bind(b, state)
         checklists = hasattr(b, "save_profiles")
         strict_supplements = checklists and hasattr(b, "supplements")
         supplements = None
@@ -98,6 +113,7 @@ class DailyPredictionRun:
             from app.services.fund_daily_profiles import reset_fund_checklists, save_pending
 
             records = b.save_profiles(scope)
+            assert_daily_budget(root, now())
             checklist_day = datetime.fromisoformat(at).astimezone(ZONE).date().isoformat()
             # 北京时间当天首次运行清空对勾；当天续办按实际核对结果逐项更新，不在清单中累积流水。
             if state.get("checklist_day") != checklist_day:
@@ -108,18 +124,38 @@ class DailyPredictionRun:
         state["workflow_version"] = "HOLDINGS_END_TO_END_V1"
         if state.get("batch") and hasattr(b, "repair_handoffs"):
             state["handoff_recovery"] = b.repair_handoffs(scope)
-        versioned_save(self.path, state)
+        save(self.path, state)
         if initialize_only:
             # 总指挥先取得完整真实名单和今日清单，再逐只派工；不提前启动全持仓长命令。
             if scope and hasattr(b, "refresh_scheduled_market"):
-                state["scheduled_market_refresh"] = b.refresh_scheduled_market(scope)
-                versioned_save(self.path, state)
+                if market_slot is None:
+                    refresh = b.refresh_scheduled_market(scope)
+                else:
+                    if (not selection or selection.get("policy") != SINGLE_HOLDING
+                            or scope != [selection.get("fund_code")]):
+                        raise ValueError("DAILY_MARKET_SINGLE_SCOPE_REQUIRED")
+                    # 等待供应商期间只持本轮锁。合入前复查实际账户、持仓、窗口及原台账，
+                    # 不允许用等待前的内存副本覆盖别的进程刚写入的状态。
+                    snapshot = digest(state)
+                    with market_slot() as timing:
+                        refresh = b.refresh_scheduled_market(scope)
+                        assert_daily_budget(root, now())
+                        live_at, live_owner, live_scope, live_window = b.context()
+                    assert_daily_budget(root, now())
+                    if (live_at[:10] != at[:10] or live_owner != owner or live_scope != scope
+                            or live_window != current_window or b.scope_selection != selection
+                            or refresh.get("scope") != scope or digest(read(self.path)) != snapshot
+                            or read(root / "simulation-market-refresh.json") != refresh):
+                        raise ValueError("DAILY_MARKET_REFRESH_CONTEXT_CHANGED")
+                    state["initialization_lock_wait_seconds"] = round(timing["wait_seconds"], 3)
+                state["scheduled_market_refresh"] = refresh
+                save(self.path, state)
             if strict_supplements:
                 from app.services.fund_daily_commander import initialize_material_ledger
 
                 initialize_material_ledger(root, state, b.supplements(state, records))
             state.update(status="READY_FOR_DISPATCH", current_fund_code=None)
-            versioned_save(self.path, state)
+            save(self.path, state)
             return state
         batch = state.get("batch")
         terminal = b.batch_status(batch) if batch else None
@@ -134,23 +170,23 @@ class DailyPredictionRun:
         if direct:
             terminal = {"mode": "FUND_CHECKLIST", "job_id": supplement_run_id(state), "terminal": False}
             state["materials_terminal"] = terminal
-            versioned_save(self.path, state)
+            save(self.path, state)
         if not direct and not terminal["terminal"]:
-            versioned_save(root / "materials-status.json", terminal)
+            save(root / "materials-status.json", terminal)
             state.update(status="WAITING_MATERIALS", materials_terminal=terminal)
-            versioned_save(self.path, state)
+            save(self.path, state)
             return state
         if strict_supplements:
             supplements = b.supplements(state, records)
         if direct and supplements is not None:
             state.update(status="SUPPLEMENTING", current_fund_code=None)
-            versioned_save(self.path, state)
+            save(self.path, state)
             state["supplements"] = supplements.process(
                 state, recover_materials=b.recover_materials, publish_prepared=publish_prepared,
             )
             terminal = {**terminal, "terminal": True, "status": state["supplements"]["status"]}
             state["materials_terminal"] = terminal
-            versioned_save(self.path, state)
+            save(self.path, state)
             if hasattr(b, "repair_handoffs"):
                 state["handoff_recovery"] = b.repair_handoffs(scope)
             supplements.check_storage()
@@ -162,7 +198,7 @@ class DailyPredictionRun:
         state["prediction_outcomes"] = terminal.get("prediction_outcomes")
         state["prediction_outcomes_recovery"] = terminal.get("prediction_outcomes_recovery")
         state["materials_terminal"] = terminal
-        versioned_save(root / "materials-status.json", terminal)
+        save(root / "materials-status.json", terminal)
         for code in scope if not (direct and supplements is not None) else ():
             assert_daily_budget(root, now())
             state["current_fund_code"] = code
@@ -188,30 +224,32 @@ class DailyPredictionRun:
                             save_pending(root, state, records=records, fund_code=code, aggregate=False)
             except FUND_INPUT_ERRORS as error:
                 record_fund_failure(state, item, code, error)
-            versioned_save(self.path, state)
+            save(self.path, state)
         if supplements is not None and not direct:
             state.update(status="SUPPLEMENTING", current_fund_code=None)
-            versioned_save(self.path, state)
+            save(self.path, state)
             state["supplements"] = supplements.process(state)
-            versioned_save(self.path, state)
+            save(self.path, state)
             supplements.check_storage()
         # 先补本轮资料与净值，再独立核对已到期的旧预测。
+        assert_daily_budget(root, now())
         try:
             state["one_day_outcomes"] = b.one_day_outcomes()
         except FUND_INPUT_ERRORS as error:
             state["one_day_outcomes"] = {"status": "FAILED", "reason": type(error).__name__ + ":" + str(error)[:300]}
         if direct:
+            assert_daily_budget(root, now())
             try:
                 state["prediction_outcomes"] = b.prediction_outcomes(scope)
             except FUND_INPUT_ERRORS as error:
                 state["prediction_outcomes"] = {
                     "status": "FAILED", "reason": type(error).__name__ + ":" + str(error)[:300],
                 }
-        versioned_save(self.path, state)
+        save(self.path, state)
         if hasattr(b, "prepare_monthly"):
             assert_daily_budget(root, now())
             state["monthly_compilation"] = b.prepare_monthly(scope)
-            versioned_save(self.path, state)
+            save(self.path, state)
         for code in scope:
             assert_daily_budget(root, now())
             state["current_fund_code"] = code
@@ -275,7 +313,7 @@ class DailyPredictionRun:
                         item["periods"].append({**period, "status": "ACTION_REQUIRED", "failure": str(error)})
             except FUND_INPUT_ERRORS as error:
                 record_fund_failure(state, item, code, error)
-            versioned_save(self.path, state)
+            save(self.path, state)
         assert_daily_budget(root, now())
         final = b.guard(root / "followthrough.json", blocked_file)
         if supplements is not None:
@@ -283,29 +321,29 @@ class DailyPredictionRun:
         if hasattr(b, "ratings"):
             assert_daily_budget(root, now())
             state.update(status="SCORING", current_fund_code=None)
-            versioned_save(self.path, state)
+            save(self.path, state)
             try:
                 state["ratings"] = b.ratings(terminal, state) if direct else b.ratings(terminal)
             except (ValueError, KeyError, TypeError, RuntimeError, httpx.HTTPError) as error:
                 state["ratings"] = {"status": "FAILED", "reason": type(error).__name__ + ":" + str(error)[:300]}
             if supplements is not None:
                 supplements.check_storage()
-            versioned_save(root / "ratings-status.json", state["ratings"])
+            save(root / "ratings-status.json", state["ratings"])
         # 建议必须在本轮评分、四周期处理后生成；原有结果不能代替本期依赖。
         if hasattr(b, "advice"):
             assert_daily_budget(root, now())
             state.update(status="GENERATING_ADVICE", current_fund_code=None)
-            versioned_save(self.path, state)
+            save(self.path, state)
             try:
                 state["advice"] = b.advice(state, final)
             except (ValueError, KeyError, TypeError, RuntimeError, httpx.HTTPError) as error:
                 state["advice"] = {"status": "FAILED", "failure": type(error).__name__}
-            versioned_save(root / "advice-status.json", state["advice"])
+            save(root / "advice-status.json", state["advice"])
         if supplements is not None:
             state["supplements"] = supplements.process(state, refresh_dependents=True)
             if direct:
                 terminal["status"] = state["supplements"]["status"]
-                versioned_save(root / "materials-status.json", terminal)
+                save(root / "materials-status.json", terminal)
         work_items = {
             "owner_user_id": owner, "window": state["window"], "funds": final["funds"],
             "execution": state["funds"], "monthly_compilation": state.get("monthly_compilation"),
@@ -316,7 +354,7 @@ class DailyPredictionRun:
                 if row.get("status") in {"WAITING_INPUTS", "INSUFFICIENT", "FAILED"}
             } | set((state.get("supplements") or {}).get("pending_funds", []))),
         }
-        versioned_save(root / "work-items.json", work_items)
+        save(root / "work-items.json", work_items)
         if checklists and not strict_supplements:
             save_pending(root, state, records=records)
         # 守卫是唯一结束判据。同步摘要不完整时仍不能报告整轮完成。
@@ -356,7 +394,7 @@ class DailyPredictionRun:
                 state["status"] = "SUPPLEMENT_EXECUTION_INCOMPLETE"
             elif state["supplements"]["pending_item_count"] and state["status"] == "CLOSED":
                 state["status"] = "SUPPLEMENTS_PENDING"
-        versioned_save(self.path, state)
+        save(self.path, state)
         return state
 
 

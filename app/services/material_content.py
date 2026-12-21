@@ -49,10 +49,35 @@ def compress_page(data):
     return PAGE_XZ_MAGIC + lzma.compress(data, preset=1)
 
 
+def _strict_zlib(data, *, error="MATERIAL_DATABASE_CONTENT_MISMATCH", limit=None, digest_only=False):
+    """只接受一条完整的压缩流。登记重复来源时，分段核验摘要，不另存一份解压正文。"""
+    decoder = zlib.decompressobj()
+    try:
+        if digest_only:
+            digest = hashlib.sha256()
+            for offset in range(0, len(data), 64 * 1024):
+                block = data[offset : offset + 64 * 1024]
+                while block:
+                    digest.update(decoder.decompress(block, 1024 * 1024))
+                    if decoder.unused_data:
+                        raise ValueError(error)
+                    block = decoder.unconsumed_tail
+            result = digest.hexdigest()
+        else:
+            result = decoder.decompress(data, 0 if limit is None else limit + 1)
+            if limit is not None and len(result) > limit:
+                raise ValueError(error)
+    except zlib.error as exc:
+        raise ValueError(error) from exc
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError(error)
+    return result
+
+
 def decompress_page(data):
     """兼容既有zlib与明确标记的XZ片段；拒绝截断、多余尾流和超限输出。"""
     if not data.startswith(PAGE_XZ_MAGIC):
-        return zlib.decompress(data)
+        return _strict_zlib(data, error="MATERIAL_PAGE_COMPRESSED_STREAM_INVALID", limit=64 * 1024 * 1024)
     decoder = lzma.LZMADecompressor(memlimit=32 * 1024 * 1024)
     body = decoder.decompress(data[len(PAGE_XZ_MAGIC):], max_length=64 * 1024 * 1024 + 1)
     if len(body) > 64 * 1024 * 1024 or not decoder.eof or decoder.unused_data:
@@ -447,26 +472,68 @@ class MaterialRepository:
                 source_hash=row[0], content_hash=row[1], kind=row[2], source_size=row[3], complete=row[4], issue=row[5]
             )
 
-    def link(self, path, source_hash):
-        """重复原件只登记来源版本，不复制提取内容；别名事务提交后独立读回。"""
+    def _insert(self, model):
         if self.engine.dialect.name == "postgresql":
             from sqlalchemy.dialects.postgresql import insert
         else:
             from sqlalchemy.dialects.sqlite import insert
+        return insert(model)
+
+    @staticmethod
+    def _verify_content(row, expected=None, *, data=None):
+        """按同一来源版本复用；已有正文还必须能完整解压并与对应摘要一致。"""
+        if row is None or row.extractor_version != VERSION:
+            raise ValueError("MATERIAL_DATABASE_CONTENT_MISMATCH")
+        if expected is not None and (
+            row.source_hash != expected.source_hash
+            or row.content_hash != expected.content_hash
+            or row.source_size != expected.source_size
+            or row.format != expected.kind
+            or row.complete != expected.complete
+            or row.issue != expected.issue
+        ):
+            raise ValueError("MATERIAL_IMMUTABLE_EXTRACTION_CONFLICT")
+        if data is None:
+            actual = _strict_zlib(row.extracted_data, digest_only=True)
+        else:
+            actual = checksum(_strict_zlib(row.extracted_data, limit=len(data)))
+        if actual != row.content_hash:
+            raise ValueError("MATERIAL_DATABASE_CONTENT_MISMATCH")
+
+    def _bind(self, session, path, source_hash):
         location = str(resolved(str(path)))
-        with self.engine.begin() as connection:
-            statement = insert(MaterialLocation).values(location=location, source_hash=source_hash)
-            statement = statement.on_conflict_do_update(
-                index_elements=[MaterialLocation.location],
-                set_={
-                    "source_hash": source_hash,
-                    "deleted_at": None,
-                    "verification": None,
-                    "verified_at": datetime.now(UTC),
-                },
-                where=MaterialLocation.source_hash != source_hash,
-            )
-            connection.execute(statement)
+        statement = self._insert(MaterialLocation).values(location=location, source_hash=source_hash)
+        statement = statement.on_conflict_do_update(
+            index_elements=[MaterialLocation.location],
+            set_={
+                "source_hash": source_hash,
+                "deleted_at": None,
+                "verification": None,
+                "verified_at": datetime.now(UTC),
+            },
+            where=MaterialLocation.source_hash != source_hash,
+        )
+        session.execute(statement)
+        stored = session.scalar(select(MaterialLocation.source_hash).where(MaterialLocation.location == location))
+        if stored != source_hash:
+            raise ValueError("MATERIAL_LOCATION_READBACK_FAILED")
+        cache = _read_cache.get()
+        if cache is not None:
+            previous = cache["values"].pop((id(self.engine), location), None)
+            if previous is not None:
+                cache["size"] -= previous[1]
+
+    def link(self, path, source_hash, *, expected=None):
+        """登记重复来源前先核实库内版本和完整内容，避免失败时路径已指向坏记录。"""
+        with Session(self.engine) as session, session.begin():
+            row = session.get(MaterialContent, source_hash, with_for_update={"read": True})
+            self._verify_content(row, expected)
+            if expected is not None and row.format == "DOCX":
+                page = self._page(session, source_hash, "DOCX_STRUCTURE_V1", 0)
+                # 旧版只存部分结构时需按原件复核。此时还没有更改路径。
+                if page is None or checksum(encoded(json.loads(page))) != row.content_hash:
+                    return None
+            self._bind(session, path, source_hash)
         stored = self.metadata(path=path)
         if stored is None or stored.source_hash != source_hash:
             raise ValueError("MATERIAL_LOCATION_READBACK_FAILED")
@@ -501,7 +568,7 @@ class MaterialRepository:
                 old_source = cache["values"].pop(source_key, None)
                 if old_source is not None:
                     cache["size"] -= old_source[1]
-            data = zlib.decompress(row.extracted_data)
+            data = _strict_zlib(row.extracted_data)
             if checksum(data) != row.content_hash or row.extractor_version != VERSION:
                 raise ValueError("MATERIAL_DATABASE_CONTENT_MISMATCH")
             result = SourceContent(
@@ -524,27 +591,19 @@ class MaterialRepository:
                     cache["size"] -= size
             return result
 
-    def put(self, path, value: SourceContent):
-        for member in getattr(value, "members", {}).values():
-            # 压缩包只保留成员清单与成员提取信息，绝不把整个ZIP搬到数据库。
-            virtual = PROJECT / "data/fund-materials/archive-members" / member.source_hash
-            existing = self.get(source_hash=member.source_hash)
-            # 空成员的SourceContent长度为0，布尔值为False，但仍是有效的已存版本。
-            # 必须按None判断是否缺记录，避免不同扩展名的空成员覆盖既有提取身份。
-            selected = member if existing is None else existing
-            stored_member = self.put(virtual, selected)
-            if not stored_member.complete:
+    def _put(self, session, path, value, *, member=False, docx_page=None):
+        for child in getattr(value, "members", {}).values():
+            # 成员与父包一起提交，父包冲突时不能留下孤立的成员或路径。
+            virtual = PROJECT / "data/fund-materials/archive-members" / child.source_hash
+            if not self._put(session, virtual, child, member=True):
                 value.complete, value.issue = False, "ARCHIVE_MEMBER_INCOMPLETE"
         data = encoded(value.extracted)
         if checksum(data) != value.content_hash:
             raise ValueError("MATERIAL_EXTRACTION_HASH_MISMATCH")
-        if self.engine.dialect.name == "postgresql":
-            from sqlalchemy.dialects.postgresql import insert
-        else:
-            from sqlalchemy.dialects.sqlite import insert
-        # 并发取得同一材料时只插入一次；既有提取内容不能被第二个执行者覆盖。
-        with self.engine.begin() as connection:
-            statement = insert(MaterialContent).values(
+        row = session.get(MaterialContent, value.source_hash, with_for_update={"read": True})
+        if row is None:
+            # 已存在时不再发送或压缩整份正文；并发首次写入由唯一键裁决，随后核验胜出的版本。
+            statement = self._insert(MaterialContent).values(
                 source_hash=value.source_hash,
                 content_hash=value.content_hash,
                 format=value.kind,
@@ -554,36 +613,51 @@ class MaterialRepository:
                 complete=value.complete,
                 issue=value.issue,
             )
-            connection.execute(statement.on_conflict_do_nothing(index_elements=[MaterialContent.source_hash]))
-            actual = connection.scalar(
-                select(MaterialContent.content_hash).where(MaterialContent.source_hash == value.source_hash)
-            )
-            if actual != value.content_hash:
-                raise ValueError("MATERIAL_IMMUTABLE_EXTRACTION_CONFLICT")
-        self.link(path, value.source_hash)
+            session.execute(statement.on_conflict_do_nothing(index_elements=[MaterialContent.source_hash]))
+            row = session.get(MaterialContent, value.source_hash, with_for_update={"read": True})
+        if member and value.source_size == 0 and value.source_hash == checksum(b"") and row and row.source_size == 0:
+            # 同一个空成员可能有不同扩展名，保留首次提取身份，仍需核实版本和完整内容。
+            self._verify_content(row)
+        else:
+            self._verify_content(row, value, data=data)
+        if docx_page is not None:
+            self._page(session, value.source_hash, "DOCX_STRUCTURE_V1", 0, docx_page)
+        self._bind(session, path, value.source_hash)
+        return row.complete
+
+    def put(self, path, value: SourceContent, *, docx_page=None):
+        with Session(self.engine) as session, session.begin():
+            self._put(session, path, value, docx_page=docx_page)
         # 独立事务读回；写入函数未抛错不等于资料已经完整可用。
         stored = self.get(path, fresh=True)
-        if stored is None or stored.content_hash != value.content_hash:
+        if stored is None or stored.source_hash != value.source_hash or stored.content_hash != value.content_hash:
             raise ValueError("MATERIAL_READBACK_FAILED")
         return stored
 
     def ingest(self, path, *, metadata_only=False):
         path = Path(path)
-        if path.stat().st_size > MAX_BYTES:
-            digest, size = hashlib.sha256(), 0
+        size = path.stat().st_size
+        raw = None
+        if metadata_only or size > MAX_BYTES:
+            hasher, size = hashlib.sha256(), 0
             with path.open("rb") as stream:
                 while block := stream.read(1024 * 1024):
-                    digest.update(block)
+                    hasher.update(block)
                     size += len(block)
+            digest = hasher.hexdigest()
+        else:
+            raw = path.read_bytes()
+            digest, size = checksum(raw), len(raw)
+        if size > MAX_BYTES:
             data = {"unsupported_format": path.suffix, "extraction_issue": "SOURCE_SIZE_LIMIT"}
             value = SourceContent(
-                digest.hexdigest(), size, "UNSUPPORTED", data, checksum(encoded(data)), False, "SOURCE_SIZE_LIMIT"
+                digest, size, "UNSUPPORTED", data, checksum(encoded(data)), False, "SOURCE_SIZE_LIMIT"
             )
             return self.put(path, value)
-        raw = path.read_bytes()
-        digest = checksum(raw)
         metadata = self.metadata(source_hash=digest)
-        if (
+        if metadata is not None and metadata.source_size != size:
+            raise ValueError("MATERIAL_IMMUTABLE_EXTRACTION_CONFLICT")
+        recover = (
             metadata is not None
             and metadata.kind == "UNSUPPORTED"
             and (
@@ -591,7 +665,17 @@ class MaterialRepository:
                 or known_legacy_word(digest)
                 or (path.suffix.lower() == ".json" and metadata.issue == "MemoryError")
             )
-        ):
+        )
+        if metadata_only and metadata is not None and not recover:
+            linked = self.link(path, digest, expected=metadata)
+            if linked is not None:
+                return linked
+        if raw is None:
+            # 只有首次提取、补齐缺页或修复获准的失败占位才需要载入原件。
+            raw = path.read_bytes()
+            if len(raw) != size or checksum(raw) != digest:
+                raise ValueError("MATERIAL_SOURCE_CHANGED")
+        if recover:
             # 首轮未识别的文本/已核旧Word只登记了失败元数据，没有可用正文。仅允许补齐
             # 这种占位记录，并把首次失败信息完整保留；已存在的提取正文仍不可改写。
             parsed = extract(raw, path.suffix)
@@ -603,8 +687,9 @@ class MaterialRepository:
                 row = session.scalar(
                     select(MaterialContent).where(MaterialContent.source_hash == digest).with_for_update()
                 )
+                self._verify_content(row, metadata)
                 if row.format == "UNSUPPORTED":
-                    previous = json.loads(zlib.decompress(row.extracted_data))
+                    previous = json.loads(_strict_zlib(row.extracted_data))
                     if set(previous) != {"unsupported_format", "extraction_issue"}:
                         raise ValueError("MATERIAL_UNSUPPORTED_PLACEHOLDER_NOT_EMPTY")
                     parsed.extracted["initial_extraction"] = {
@@ -617,24 +702,17 @@ class MaterialRepository:
                     row.format, row.content_hash = parsed.kind, checksum(data)
                     row.extracted_data = zlib.compress(data, 6)
                     row.complete, row.issue = parsed.complete, parsed.issue
-            self.link(path, digest)
+                session.flush()
+                self._bind(session, path, digest)
             return self.get(path, fresh=True)
-        if metadata_only:
-            if metadata is not None:
-                result = self.link(path, digest)
-                if result.kind == "DOCX":
-                    self.page(digest, "DOCX_STRUCTURE_V1", 0, json.dumps(extract_docx(raw), ensure_ascii=False))
-                return result
         cached = self.get(source_hash=digest)
         if cached is None:
             try:
                 cached = extract(raw, path.suffix)
             except Exception as error:
                 cached = opaque_content(raw, path.suffix, type(error).__name__)
-        result = self.put(path, cached)
-        if result.kind == "DOCX":
-            self.page(digest, "DOCX_STRUCTURE_V1", 0, json.dumps(extract_docx(raw), ensure_ascii=False))
-        return result
+        page = json.dumps(extract_docx(raw), ensure_ascii=False) if cached.kind == "DOCX" else None
+        return self.put(path, cached, docx_page=page)
 
     def certify(self, paths, verification):
         """批量核来源版本后登记凭据；全事务提交，不逐行自动刷新放大数据库负担。"""
@@ -665,36 +743,29 @@ class MaterialRepository:
                     .values(verification=verification)
                 )
 
-    def page(self, source_hash, engine, page_index, value=None):
-        """页面表示只追加一次；并发首读也不能覆盖另一执行者已核验的文本。"""
+    def _page(self, session, source_hash, engine, page_index, value=None, *, lock=True):
         key = {"source_hash": source_hash, "engine": engine, "page_index": page_index}
-        if value is not None:
-            if self.engine.dialect.name == "postgresql":
-                from sqlalchemy.dialects.postgresql import insert
-            else:
-                from sqlalchemy.dialects.sqlite import insert
-            data = value.encode("utf-8")
-            with self.engine.begin() as connection:
-                statement = insert(MaterialPageRepresentation).values(
-                    **key, content_hash=checksum(data), extracted_text=zlib.compress(data)
-                )
-                connection.execute(
-                    statement.on_conflict_do_nothing(
-                        index_elements=[
-                            MaterialPageRepresentation.source_hash,
-                            MaterialPageRepresentation.engine,
-                            MaterialPageRepresentation.page_index,
-                        ]
-                    )
-                )
-        with Session(self.engine) as session:
-            row = session.get(MaterialPageRepresentation, tuple(key.values()))
-            if row is None:
+        row = session.get(MaterialPageRepresentation, key, with_for_update={"read": True} if lock else None)
+        if row is None:
+            if value is None:
                 return None
-            data = decompress_page(row.extracted_text)
-            if checksum(data) != row.content_hash or value is not None and data.decode("utf-8") != value:
-                raise ValueError("MATERIAL_PAGE_CONTENT_MISMATCH")
-            return data.decode("utf-8")
+            data = value.encode("utf-8")
+            statement = self._insert(MaterialPageRepresentation).values(
+                **key, content_hash=checksum(data), extracted_text=zlib.compress(data)
+            )
+            session.execute(statement.on_conflict_do_nothing(index_elements=list(key)))
+            row = session.get(MaterialPageRepresentation, key, with_for_update={"read": True})
+            if row is None:
+                raise ValueError("MATERIAL_PAGE_READBACK_FAILED")
+        data = decompress_page(row.extracted_text)
+        if checksum(data) != row.content_hash or value is not None and data != value.encode("utf-8"):
+            raise ValueError("MATERIAL_PAGE_CONTENT_MISMATCH")
+        return data.decode("utf-8")
+
+    def page(self, source_hash, engine, page_index, value=None):
+        """页面按来源、解析器版本和页码核对，在提交前检查完整内容和摘要。"""
+        with Session(self.engine) as session, session.begin():
+            return self._page(session, source_hash, engine, page_index, value, lock=value is not None)
 
 
 def repository():

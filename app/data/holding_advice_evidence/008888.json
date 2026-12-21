@@ -1,33 +1,49 @@
 {
   "fundCode": "008888",
-  "releaseId": "99b9a9b9-f533-4079-9d76-6edc499202e0",
-  "sourceCutoff": "2026-12-08T00:30:00+08:00",
+  "releaseId": "b3df6552-d017-46c8-9fba-0378d6bf8be0",
+  "sourceCutoff": "2026-12-19T00:30:00+08:00",
   "holdingAsOf": "2026-09-30",
   "coveragePct": "64.56",
   "market": {
-    "status": "CONFIRMED",
-    "assessment": "五日和二十日偏弱。国证芯片与159995正式净值连续三日同向下跌。12月7日指数跌2.88%，30只样本27只跌。三只同指数ETF仍净增2.96亿份，承接尚未扩散到多数股票。12月14日调样后复核广度。现阶段暂缓加仓。",
+    "status": "NOT_CONFIRMED",
+    "assessment": "12月18日前十大中六涨四跌，合计约贡献正0.203个百分点，但寒武纪下跌，目标基金场内仅涨0.1142%。指数两个版本与公告凭据仍未通过核验。五日若上涨扩散且份额持续增加，再考虑继续持有，若跌势扩大且赎回持续再评估减仓。",
     "refs": [
-      "INDEX_1207",
-      "ETF_NAV_1207",
-      "STOCKS_1207",
-      "ETF_FLOWS_1207",
-      "CNI_CHANGES",
-      "announcement:howell-acquisition-buyback"
+      "manual20261028:quarter:AN202610271830986930",
+      "current:target-report:159995",
+      "reference-quote:603986.SH:721f4a7f267048b066501c8abf6bd401e1f3218745e2ed78efa5e9339ea1b9f6",
+      "reference-quote:688256.SH:0f36471e832cbff856b64417c6be6941d90df0f9b7c760e21935ab4cc968692b",
+      "reference-quote:002371.SZ:67eabab9b97b013277c7a3b0c2c81776c5dbb2b8e10a580ddc7981c4277f4126",
+      "reference-quote:688008.SH:99ec8a7a5b4d681d8e69ec3cc7b93b0dbd1159df3a7d11857439d05bd782a931",
+      "reference-quote:688041.SH:eaae9132f4a27157a5f12c349fdb8bb793ad5ecfc024e3e686b0769e1d45ca02",
+      "reference-quote:688012.SH:687f658184b9122403108852b9f709920aa59afbf1f7f2dc5ad05b648bfeec3d",
+      "reference-quote:688981.SH:0cd67e271ebe423193331b44c9bec89ef0235dda103bf46d0f7474d7cd4f5205",
+      "reference-quote:688498.SH:65c88d9f915a334d5e841921a0cc2a5020fd957048171db210ba5943ed81f361",
+      "reference-quote:300604.SZ:add4c37ebeb723c0f95f6214b43ca553af230fd32c90d909c56cb970de12c45e",
+      "reference-quote:688072.SH:0e93b663758e70330bf8137f09b142f9511375b200106ada275e4d833468bc53",
+      "reference-quote:000300.SH:fe50da45575a93ad94e2a491d077bdc7db129d5945ef06ad92bf9ae7278b7f70",
+      "reference-quote:000905.SH:24a84a8cc5dadba3c1eb2985ff1261fafc2c05d33f87165355e82f41ffd554c3",
+      "reference-quote:159995.SZ:d0d82b55cf375461d6797d7218a73e9cae79efcd90480c97977fb8fb6b167d61",
+      "daily-notice:AN202612181832850334:27d16fbd37fd9a98c21f708331ed973610b56d7c44fef65f3b5783664978e2d2"
     ]
   },
   "operations": {
     "status": "NOT_CONFIRMED",
-    "assessment": "中微、海光与拓荆前三季现金承压，合计约18.05%。拓荆前十月已有约6.54亿元关联销售，暂无新增实收证明。新回购获批、2027年额度待股东会。源杰现金管理授权与17.44亿元实签订单的实际交付和回款是两件事，未见订单延期。豪威的并购问询影响估值，但披露前十里的回款进一步恶化或重要订单延期仍未证实。",
+    "assessment": "前十前三季利润均增长，中微、海光和拓荆经营现金由正转负，合计占约18.05%。源杰新单仍待交付和回款，海光尚在送样。二十日与半年重点核验收、应收和经营现金。只有订单延期或回款恶化与市场转弱相互印证时才提高减仓倾向。",
     "refs": [
-      "CASHUP",
-      "CASHDOWN",
-      "DISCLOSURE_1207",
-      "announcement:piotech-buy",
-      "announcement:piotech-2027-related",
-      "announcement:yuan-order",
-      "announcement:yuan-cash-management",
-      "announcement:howell-acquisition-buyback"
+      "cninfo:1225727429:8ba6328aa4f07b52ef34df6e458327fc06dba04f61494be3cd03c4b5fcf8f831",
+      "cninfo:1225725460:e8128069a73fb1d44781bed88d3508dcd365f55213a10260a9114d482df4b400",
+      "cninfo:1225730153:765494f8031f9ff1d256885e47e58d3193e02745a0dc72eead2a42096cadf7f2",
+      "policy-original:content_7077398",
+      "issuer-2026Q3:688256.SH:1225620944",
+      "issuer-2026Q3:002371.SZ:1225641389",
+      "issuer-2026Q3:688012.SH:1225646685",
+      "issuer-2026Q3:603986.SH:1225641959",
+      "issuer-2026Q3:688008.SH:1225643270",
+      "issuer-2026Q3:688981.SH:1225669092",
+      "issuer-2026Q3:688041.SH:1225611145",
+      "issuer-2026Q3:688498.SH:1225648199",
+      "issuer-2026Q3:688072.SH:1225636861",
+      "issuer-2026Q3:300604.SZ:1225627248"
     ]
   },
   "companies": [
@@ -35,122 +51,145 @@
       "stockCode": "688256.SH",
       "name": "寒武纪",
       "weightPct": "8.27",
-      "impact": "短期估值压力仍大，半年看算力收入实际兑现。",
-      "reason": "12月7日跌0.59%，前三季收入增长106.76%，滚动市盈率约151.59倍。按新增交付、毛利和实收复核，近期目录未见最新交付数字。",
+      "impact": "第一大持仓下跌，拖累短线表现，半年看算力收入能否转成现金。",
+      "reason": "12月18日跌0.74%，估算贡献-0.061个百分点。10月24日三季报披露前三季收入增106.76%，经营现金转正至2.28亿元。若新交付推迟或回款转弱，调低中期判断。",
       "refs": [
-        "STOCKS_1207",
-        "VALUATION_1207",
-        "announcement:cambricon"
+        "reference-quote:688256.SH:0f36471e832cbff856b64417c6be6941d90df0f9b7c760e21935ab4cc968692b",
+        "issuer-2026Q3:688256.SH:1225620944",
+        "cninfo:1225621664:29497dbf9132ef30bd8e534fcfad180f094132f1b29ac4bda8e84e5fd606a652",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "002371.SZ",
       "name": "北方华创",
       "weightPct": "8.10",
-      "impact": "股价随设备股走弱，现有经营现金提供缓冲。",
-      "reason": "12月7日跌2.71%。前三季经营现金净流入55.91亿元，毛利率约从41.41%降至39.44%。核新设备验收、毛利和现金是否同步。",
+      "impact": "是当日最大的正贡献，延续取决于设备客户验收和回款。",
+      "reason": "12月18日涨1.66%，估算贡献+0.135个百分点。12月15日披露股东会通过变更会计师事务所议案，未增加订单。前三季经营净现金约55.91亿元，若交付和回款放缓则削弱支持。",
       "refs": [
-        "STOCKS_1207",
-        "CASHUP",
-        "announcement:naura"
+        "reference-quote:002371.SZ:67eabab9b97b013277c7a3b0c2c81776c5dbb2b8e10a580ddc7981c4277f4126",
+        "issuer-2026Q3:002371.SZ:1225641389",
+        "cninfo:1225724438:3fd5536a089e8106f495151f71e88e480d94e100e8d6c8e9ac8323b02ff15568",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "688012.SH",
       "name": "中微公司",
       "weightPct": "7.35",
-      "impact": "实际回购提供局部支撑，二十日仍受回款影响。",
-      "reason": "12月7日跌3.20%。累计回购约3.09亿元，前三季经营现金净流出约1.05亿元且存货上升。待设备验收及回款新披露。",
+      "impact": "股价上涨支撑净值，但解禁和经营占款仍有压力。",
+      "reason": "12月18日涨1.48%，估算贡献+0.109个百分点。12月11日披露51.56万股于18日可流通，不能推断已卖出。前三季经营现金由正转为约负1.05亿元，回款转正再上调判断。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:amec",
-        "CASHDOWN"
+        "reference-quote:688012.SH:687f658184b9122403108852b9f709920aa59afbf1f7f2dc5ad05b648bfeec3d",
+        "issuer-2026Q3:688012.SH:1225646685",
+        "cninfo:1225719513:1301337d72e97d7b5dcee7d1decd8dbe420d6faa3f50b67f6fe9c0df4ed32aaa",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "603986.SH",
       "name": "兆易创新",
       "weightPct": "7.32",
-      "impact": "短期拖累较大，半年仍有存储销售与现金支撑。",
-      "reason": "12月7日跌5.77%。11月已披露累计回购约1.95亿元，注销待后续。前三季经营现金净流入101.24亿元，复核存储价格、销量及应收。",
+      "impact": "股东增持有助于信心，未扭转当日跌势。",
+      "reason": "12月18日跌0.81%，估算贡献-0.059个百分点。12月17日披露控股股东累计增持172.08万股，已含首笔。经营净现金约101.24亿元，后续看存储价格和客户付款能否持续。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:giga",
-        "CASHUP"
+        "reference-quote:603986.SH:721f4a7f267048b066501c8abf6bd401e1f3218745e2ed78efa5e9339ea1b9f6",
+        "issuer-2026Q3:603986.SH:1225641959",
+        "cninfo:1225729573:eb4924c71d44f7fd4159b82f47043b82f4567a03c1c7f737c1070efed64b94bf",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "688008.SH",
       "name": "澜起科技",
       "weightPct": "7.26",
-      "impact": "五日仍受互连芯片估值拖累，旧回购缓冲有限。",
-      "reason": "12月7日跌5.77%。约5亿元激励回购已完成。拟注销约676万股属于另一批。等注销登记和互连芯片实际收款。",
+      "impact": "注销可减少总股本，对短线需求的支持有限。",
+      "reason": "12月18日跌0.25%，估算贡献-0.018个百分点。12月11日披露股东会同意注销676万股，待核实际注销。前三季经营净现金约28.98亿元，若服务器需求和回款一起转弱则下调。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:montage"
+        "reference-quote:688008.SH:99ec8a7a5b4d681d8e69ec3cc7b93b0dbd1159df3a7d11857439d05bd782a931",
+        "issuer-2026Q3:688008.SH:1225643270",
+        "cninfo:1225719252:111854a2e82fc3f4bada602d0a526e99af715fca7b1d88f8795d4cd80b842816",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "688981.SH",
       "name": "中芯国际",
       "weightPct": "7.09",
-      "impact": "港股月报影响很小，半年看晶圆出货和现金。",
-      "reason": "12月7日A股跌1.52%。11月港股实发增加71,554股。前三季经营现金净流入286.25亿元，资本开支付现291.42亿元，等毛利和现金余量新披露。",
+      "impact": "晶圆制造贡献为正，半年要看扩产能否提高产能利用率。",
+      "reason": "12月18日涨0.75%，估算贡献+0.053个百分点。12月15日披露港股激励相关增发26,820股，金额影响有限。前三季经营净现金约286.25亿元，若降价伴随利用率下滑则转弱。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:smic-month",
-        "CASHUP"
+        "reference-quote:688981.SH:0cd67e271ebe423193331b44c9bec89ef0235dda103bf46d0f7474d7cd4f5205",
+        "issuer-2026Q3:688981.SH:1225669092",
+        "cninfo:1225725764:3d181ab9735d8548ce720caadcb96b62dec9bc83f186763f4ceb7406ff5f38ca",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     },
     {
       "stockCode": "688041.SH",
       "name": "海光信息",
       "weightPct": "6.79",
-      "impact": "真金白银回购能缓冲单股，现金压力仍影响二十日。",
-      "reason": "12月7日跌3.11%，此前累计已回购约5亿元。前三季经营现金从同期净流入22.55亿元转为净流出24.43亿元。若收款和存货周转改善再重评。",
+      "impact": "有产品预期支撑，利润和经营现金走势相反。",
+      "reason": "12月18日涨1.34%，估算贡献+0.091个百分点。12月15日披露深算四号在送样和适配阶段，尚无规模销售。前三季经营净现金约负24.43亿元，量产获单并收款才改善判断。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:hygon",
-        "CASHDOWN"
+        "reference-quote:688041.SH:eaae9132f4a27157a5f12c349fdb8bb793ad5ecfc024e3e686b0769e1d45ca02",
+        "issuer-2026Q3:688041.SH:1225611145",
+        "cninfo:1225725460:e8128069a73fb1d44781bed88d3508dcd365f55213a10260a9114d482df4b400",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995",
+        "cninfo:1225729686:64a7932f65f9bf7293beefc3950061eaf3f1bd33c67e5cf42e0f82c25e264f76"
       ]
     },
     {
       "stockCode": "688498.SH",
       "name": "源杰科技",
       "weightPct": "4.91",
-      "impact": "五日拖累明显，已签订单继续给中期提供条件支撑。",
-      "reason": "12月7日跌7.70%。5亿元理财额度从2027年1月12日生效。17.44亿元订单已签，实际交付、验收和回款仍待后续。扩产费用及理财资金实际占用按披露判断。",
+      "impact": "大单增加收入机会，股价走弱说明短线仍有分歧。",
+      "reason": "12月18日跌1.48%，估算贡献-0.073个百分点。12月16日披露约17.80亿元订单，不与11月订单相加。17日披露15.96万股拟于21日上市。交付验收并实收后再提高把握。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:yuan-cash-management",
-        "announcement:yuan-order",
-        "announcement:yuan-capex"
+        "reference-quote:688498.SH:65c88d9f915a334d5e841921a0cc2a5020fd957048171db210ba5943ed81f361",
+        "issuer-2026Q3:688498.SH:1225648199",
+        "cninfo:1225727429:8ba6328aa4f07b52ef34df6e458327fc06dba04f61494be3cd03c4b5fcf8f831",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995",
+        "cninfo:1225729807:ebba54f15fff9ca5bcef1598860224bb50e0104125261a3c5c2de26e45fe0318",
+        "cninfo:1225671575:3d353f3e40e964397896ee131b7afc35eab5caffe5401bd713df912bb3045c7a"
       ]
     },
     {
       "stockCode": "688072.SH",
       "name": "拓荆科技",
       "weightPct": "3.90",
-      "impact": "暂有局部价格支撑，二十日看验收与回款。",
-      "reason": "12月7日逆势涨1.98%，盘后披露新回购2亿至3亿元方案，尚待成交。前十月关联销售约6.54亿元已发生，2027年销售额度20.56亿元待审。12月10日说明会关注实收，激励归属后再核实际摊薄。",
+      "impact": "并购交割已有进展，资金占用仍要核实。",
+      "reason": "12月18日涨0.29%，估算贡献+0.012个百分点。12月12日披露无锡尚积股权过户，17日披露21.18亿元关联交易上限待23日表决。经营净现金约负0.36亿元，待核实际成交和回款。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:piotech-buy",
-        "announcement:piotech-2027-related",
-        "announcement:piotech-incentives",
-        "announcement:piotech-meeting",
-        "CASHDOWN"
+        "reference-quote:688072.SH:0e93b663758e70330bf8137f09b142f9511375b200106ada275e4d833468bc53",
+        "issuer-2026Q3:688072.SH:1225636861",
+        "cninfo:1225722195:2106ae558cb8bab7daf614a012bc1f6ab2ea26bf2b4dc4c836e61e66b3b0ba55",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995",
+        "cninfo:1225730153:765494f8031f9ff1d256885e47e58d3193e02745a0dc72eead2a42096cadf7f2",
+        "cninfo:1225712487:2522a99c8eefcf0a6404ee7a9a01fce53b0aef55edd56cca9ee4e823ea089e30"
       ]
     },
     {
       "stockCode": "300604.SZ",
       "name": "长川科技",
       "weightPct": "3.56",
-      "impact": "短期相对抗跌，实际回购规模较小。",
-      "reason": "12月7日涨0.23%。截至上轮公告累计实付约3103万元、约占股本0.026%。继续核测试设备订单的验收和实收。",
+      "impact": "检测设备业务现金改善，专户开立对收入没有直接贡献。",
+      "reason": "12月18日涨0.43%，估算贡献+0.015个百分点。12月11日披露开立募集资金现金管理专户。前三季经营净现金约10.39亿元，若设备订单不能落到验收和收款则下调。",
       "refs": [
-        "STOCKS_1207",
-        "announcement:chang"
+        "reference-quote:300604.SZ:add4c37ebeb723c0f95f6214b43ca553af230fd32c90d909c56cb970de12c45e",
+        "issuer-2026Q3:300604.SZ:1225627248",
+        "cninfo:1225717852:c9a5ce6bd8b4d37353c81f3e14eb0da1a0add6176b125deb8bf58b7f7c03055e",
+        "manual20261028:quarter:AN202610271830986930",
+        "current:target-report:159995"
       ]
     }
   ]

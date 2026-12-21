@@ -124,6 +124,9 @@ def read_revisions(request: RevisionRequest) -> dict:
             .mappings()
             .all()
         )]
+        from app.services.simulation_dividend_coverage import add_revisions
+
+        add_revisions(connection, request.items, rows)
         official_items = [q for q in request.items if q.fund_code in OFFICIAL_NAV_CODES]
         if official_items:
             official_rows = connection.execute(

@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.services.direction_1d_protocol import ZONE
 from app.services.fund_daily_checklist_dates import (
+    KNOWN_AT_CUTOFF,
     MARKET_TIMINGS,
     REVIEW_TIMINGS,
     checklist_clock,
@@ -22,7 +23,9 @@ from app.services.fund_daily_checklist_dates import (
     requirement_timing,
 )
 from app.services.fund_daily_checklist_view import operation_item, round_appendix
+from app.services.fund_daily_refresh import cadence, plan_tasks
 from app.services.fund_daily_supplement_history import save_listing
+from app.services.fund_daily_topics import active
 from app.services.fund_exposure_common import _publish, now, read
 from app.services.fund_materials_store import versioned_save
 from app.services.fund_supplement_requirements import (
@@ -35,7 +38,11 @@ from app.services.fund_supplement_requirements import (
     section_for,
 )
 from app.services.material_content import source_exists
-from app.services.prediction_daily_guidance import CROSS_YEAR_DATE_RULE
+from app.services.prediction_daily_guidance import (
+    CROSS_YEAR_DATE_RULE,
+    FUND_SCHEDULE_START,
+    scheduled_information_cutoff,
+)
 from app.services.prediction_window_v2 import is_midnight
 
 TEMPLATES = {
@@ -56,7 +63,7 @@ CHECKLIST_RULE_HEADING = "## 本基金评分、预测与建议规则"
 ANALYSIS_RULE_GUIDANCE = (
     "- 评分先锁定本份额、最近完整评分月和当期正式评分方法。按上方八项清单分别留日期、原件、"
     "计算或核验结果。部分分列明实得分项、原权重覆盖及缺项，取数和方法缺口分别记录。",
-    "- 每日预测使用北京时间 00:30 前已公开的信息。每个周期分别写主因、最强反证、对实际持仓的净影响、"
+    "- 每日预测使用{cutoff}前已公开的信息。每个周期分别写主因、最强反证、对实际持仓的净影响、"
     "持续时间、方向、把握和改判条件。已公开的未来安排按情景评估。"
     "补查后仍缺可能翻转方向的已发生核心事实，保留正式方向缺项，并记录两边条件和实查结果。",
     "- 建议用正式服务核对本人持有偏好。短线优先看五日，均衡看五日和二十日，长线看二十日和半年。"
@@ -94,6 +101,22 @@ VERIFIED_SOURCE_RESULTS = {
 def profiles():
     path = Path(__file__).resolve().parents[1] / "data/daily_fund_profiles.json"
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def trial_reminder(code, cutoff):
+    """仅在相应的新轮提示核对变化，旧资料包和原截点不追写。"""
+    if not cutoff or not date(2026, 12, 19) <= cutoff.astimezone(ZONE).date() <= date(2026, 12, 31):
+        return ""
+    if code == "008888":
+        return ("本月先核主代码 008887 在 12 月 15 日公布的合同及 18 日更新的招募说明书，"
+                "查清条款生效日及对 008888 C 的影响。033193 是 T 类，其费率和返还条款不能套给 C 类。"
+                "11 月月评沿用当期证据。免费查询入口及待核使用范围见"
+                "[本月清单](../daily-recovery/reports/2026-12-18/008888-free-sources.md)。")
+    if code == "002112":
+        return ("先核最新披露前十和同日行情。其他观察股不计入已披露持仓。"
+                "核 000171 的精度与许可、中债指数身份及基准切换日，保留股债三档情景。"
+                "分别核 C 类销售服务费标准与优惠适用期。同步时间不能证明三年无分红。")
+    return ""
 
 
 def holding_checklist_profile(profile):
@@ -135,10 +158,30 @@ def _analysis_rule_lines(rules):
     ]
 
 
-def checklist_rule_block(rules):
+def _guidance(cutoff):
+    label = f"北京时间 {cutoff:%H:%M} " if cutoff else "本轮信息截点"
+    return tuple(line.format(cutoff=label) for line in ANALYSIS_RULE_GUIDANCE)
+
+
+def _cutoff_details(code, field, cutoff):
+    if not cutoff or cutoff.date() < FUND_SCHEDULE_START or code not in {"002112", "008888", "017437"}:
+        return {}
+    timing = {"timing": KNOWN_AT_CUTOFF, "information_cutoff": cutoff.isoformat()}
+    if code == "017437" and field == "FX":
+        return {
+            **timing, "required_date": None,
+            "data_window": "截至本轮信息截点已公开的最近美元兑人民币中间价",
+            "verification": "核原始数值、发布日期和实际公开时刻。基准及目标估值日的合同汇率另作事后核对，不能倒填",
+        }
+    if field in {"MATERIALS", "NOTICES", "VALUATION_CALENDAR"} or field.startswith("TARGET:"):
+        return timing
+    return {}
+
+
+def checklist_rule_block(rules, *, cutoff=None):
     from app.services.fund_rating_chip_composite import REVISION as CHIP_REVISION
 
-    guidance = ANALYSIS_RULE_GUIDANCE
+    guidance = _guidance(cutoff)
     if (rules or {}).get("rating_method") == CHIP_REVISION:
         guidance = (
             "- 评分先锁定本 C 份额和最近完整评分月，分别记录五项输入、来源日期与取值状态。"
@@ -150,7 +193,25 @@ def checklist_rule_block(rules):
     return "\n".join(["", CHECKLIST_RULE_HEADING, "", *guidance, *_analysis_rule_lines(rules), ""])
 
 
-def save_profiles(directory, rows):
+def _us_market_profile(directory, code, cutoff, entry):
+    from app.services.fund_pilot_analysis import exposure
+
+    # 续办沿用首轮已公开的定报范围，实际披露缺失时不臆造持仓。
+    path = directory / "fund-profiles.json"
+    previous = read(path).get(code, {}) if path.is_file() else {}
+    portfolio = previous.get("market_portfolio") if previous.get("market_cutoff") == cutoff.isoformat() else None
+    if portfolio is None:
+        portfolio = exposure(code, cutoff)
+    references = {
+        "NDX.US": "https://indexes.nasdaqomx.com/Index/Overview/NDX",
+        **{row["security"]: f"https://www.nasdaq.com/market-activity/stocks/{row['symbol'].lower()}/historical"
+           for row in portfolio["watch"]},
+    }
+    return {**entry, "market_cutoff": cutoff.isoformat(), "market_portfolio": portfolio,
+            "market_references": {**references, **entry.get("market_references", {})}}
+
+
+def save_profiles(directory, rows, *, window=None):
     from app.services.nav_repair import domestic_calendar_supported
 
     records = {}
@@ -173,6 +234,15 @@ def save_profiles(directory, rows):
         })
         if not entry.get("valuation_policy") and domestic:
             entry["valuation_policy"] = "现有沪深官方日历规则"
+        if code == "017437" and is_midnight(window):
+            cutoff = scheduled_information_cutoff(window, code)
+            if cutoff.date() >= FUND_SCHEDULE_START:
+                entry = _us_market_profile(directory, code, cutoff, entry)
+        if code == "008888" and is_midnight(window):
+            from app.services import fund_008888_daily_scope as chip
+
+            if chip.active(code, window):
+                entry = chip.freeze(directory, entry, scheduled_information_cutoff(window, code))
         records[code] = entry
         quote_sources = [
             f"{key} {value or '待核'}" for key, value in entry.get("market_references", {}).items()
@@ -200,9 +270,14 @@ def save_profiles(directory, rows):
             lines.append(f"- 基准核对来源 {source}")
         if source := focus.get("market_source"):
             lines.append(f"- 行情与公告核对来源 {source}")
+        if code == "008888" and is_midnight(window) and chip.active(code, window):
+            lines.append(f"- {chip.guidance(entry)}")
         lines.extend(_analysis_rule_lines(entry.get("analysis_rules")))
     if records:
-        lines[1:1] = ["", *ANALYSIS_RULE_GUIDANCE]
+        cutoff = None
+        if is_midnight(window) and len(records) == 1:
+            cutoff = scheduled_information_cutoff(window, next(iter(records)))
+        lines[1:1] = ["", *_guidance(cutoff)]
     versioned_save(directory / "fund-profiles.json", records)
     (directory / "fund-profiles.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return records
@@ -222,13 +297,14 @@ def save_fund_checklist(
         pending.setdefault(task["field"], []).append(task)
     detailed = profile.get("detailed_checklist", False)
     preparation_only = profile.get("cutoff_checklist", False)
-    requirements = checklist_requirements(code, profile)
+    show_refresh = active(code, window)
+    requirements = checklist_requirements(code, profile, window=window)
     special_fields = (optional_review_fields(profile)
                       | {row["id"] for row in requirements if row.get("id", "").startswith("CLOSE:")})
     active_requirements = [row for row in requirements if row.get("timing") not in REVIEW_TIMINGS
                            and (not preparation_only or section_for(row["use"]) != "预测结果核验")]
     cutoff, market_day = checklist_clock(
-        window, now(), active_requirements, include_domestic=preparation_only,
+        window, now(), active_requirements, include_domestic=preparation_only, fund_code=code,
     ) if detailed else (None, None)
     item_count = 0
     pending_index = {}
@@ -249,7 +325,9 @@ def save_fund_checklist(
             item_count += 1
             item_tasks = pending.get(key, ())
             receipt = verified.get(key)
-            timing = requirement_timing(requirement or {}, window, cutoff, market_day)
+            details = _cutoff_details(code, key, cutoff)
+            requirement = requirement or details
+            timing = requirement_timing(requirement, window, cutoff, market_day) | details
             if timing.get("timing") in MARKET_TIMINGS and not timing.get("observation_start"):
                 required = timing["required_date"]
                 older_rows = bool(item_tasks or receipt)
@@ -261,6 +339,7 @@ def save_fund_checklist(
             anchor = operation_item(
                 lines, item_count, label, source, requirement,
                 folder=folder, key=key, tasks=item_tasks, receipt=receipt, timing=timing,
+                frequency=cadence(key, profile, window, requirement.get("use"))[1] if show_refresh else None,
             )
             if item_tasks:
                 pending_index.setdefault(section, []).append((label, anchor, item_tasks, timing))
@@ -287,9 +366,41 @@ def save_fund_checklist(
         lines.extend(["合同基准待从本份额生效合同核实。", ""])
     if note := profile.get("supplement_focus", {}).get("scope_note"):
         lines.extend([note, ""])
+    if reminder := trial_reminder(code, cutoff):
+        lines.extend([reminder, ""])
+    if (code in {"008888", "002112", "017437"} and is_midnight(window)
+            and scheduled_information_cutoff(window, code).date() >= date(2026, 12, 20)):
+        lines.extend([
+            "评分先读本轮逐项核验结果。只在许可、披露或版本发生变化时复核同一受限原件。"
+            "费用查生效条款，持仓查同季披露，分红查事件与期间证明，利率查调整日和计提规则。"
+            "计算窗口的天数不能当作缺失文件数。分红空表不能证明未分红。",
+            "",
+        ])
+        if code == "008888":
+            lines.extend(["收益排名可用本轮授权复权净值复算。核对同指数联接 C 组、月末、原件和回执。"
+                          "该分项不证明已核完现金分配。指数价格不代替含现金的合同基准。", ""])
+        elif code == "002112":
+            lines.extend(["同类定期开放基金按各自披露频率查变。收益核真实端点，日频风险核相邻实点，"
+                          "稳定性核精确月末。缺点不插值，不因缺日删除同类。", ""])
+    if code == "008888" and is_midnight(window):
+        from app.services import fund_008888_daily_scope as chip
+
+        if chip.active(code, window):
+            conflict = any(task.get("disclosure_scope_review") or (task.get("observations") or {}).get(
+                "disclosure_scope_review") for task in tasks if task["field"] in {"MATERIALS", "TARGET:159995"})
+            lines.extend([chip.REVIEW if conflict else chip.guidance(profile), ""])
+    if any(row.get("id", "").startswith("discovery_") for row in active_requirements):
+        lines.extend([
+            f"本轮初始化后读取原目录 worker-evidence/{code}/observations/discovery.json。"
+            "先核 details.portfolio 的报告和分层权重，再看 details.summary 汇总及 details.samples 分项。"
+            "对照基础资料、公告、公司、研报、行业、市场、政策和社区。检查未覆盖公司及受限来源。"
+            "计划、仅有日期和未确认公开时刻的行情要分别补证。社区只看汇总，缺失不填零。"
+            "只把目录当作待查线索。先补公开时刻和原文，排除晚于截点的报道及无关推广。"
+            "目录缺失、受限或没有命中时，按下列来源继续查证，保留实际缺口。", "",
+        ])
     section_level = "###" if detailed else "##"
     if detailed:
-        cutoff_note = "预测只用北京时间 00:30 前已公开的资料。" if is_midnight(window) else ""
+        cutoff_note = f"预测只用北京时间 {cutoff:%H:%M} 前已公开的资料。" if cutoff else ""
         lines.extend([
             "## 开工步骤", "",
             f"1. 确认本轮持仓名单、基金代码、份额类别和原估值窗口。{cutoff_note}按每项的实际日期和公开时间取数。",
@@ -376,7 +487,7 @@ def save_fund_checklist(
     # 旧批次的基金档案快照没有规则时，仍可用本基金已登记的规则更新清单。
     rules = profile.get("analysis_rules") or profiles().get(code, {}).get("analysis_rules")
     if detailed or rules:
-        document += checklist_rule_block(rules)
+        document += checklist_rule_block(rules, cutoff=cutoff)
     if detailed and (appendix := round_appendix(folder, run_directory, code, day, window, pending_index)):
         document += "\n".join(appendix)
     # 单基金试点的核验记录与批次状态一起显示，后续刷新清单时保留。
@@ -399,6 +510,8 @@ def fund_checklist_directory(directory):
 def read_checklist_profile(directory, code):
     saved = read(directory / "fund-profiles.json")[code]
     configured = {key: value for key, value in profiles().get(code, {}).items() if value is not None}
+    if saved.get("market_cutoff"):
+        configured["market_references"] = {**saved["market_references"], **configured.get("market_references", {})}
     return holding_checklist_profile({**saved, **configured})
 
 
@@ -462,6 +575,7 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             "attempt": attempt,
             "next_source": fallback,
             "retry_at": None,
+            **_cutoff_details(code, field, cutoff),
             **details,
         }
         followup = source_reviews.get((code, field, task["required_date"], True))
@@ -477,6 +591,15 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
         tasks.append(task)
 
     def save_current_checklist(code, profile, first, ready, cutoff, market_day, observed_sources=None):
+        if scope_review:
+            for field, target in (("MATERIALS", code), ("TARGET:159995", "159995")):
+                ready.discard(field)
+                if not any(task["field"] == field for task in tasks[first:]):
+                    add(code, field, None, disclosure_directory(target))
+                for task in tasks[first:]:
+                    if task["field"] == field:
+                        task["disclosure_scope_review"] = True
+                        task["verification"] = chip.REVIEW
         if inventory:
             # 清单已打勾的项目也要进入同一轮核对，程序的就绪标志只用来定位证据。
             existing = {task["field"] for task in tasks[first:]}
@@ -500,17 +623,19 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                         if symbol not in profile.get("retired_market_references", {}):
                             timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day)
                     add(code, field, None, sources[field] or fallback, **timing)
+            plan_tasks(directory, state, code, profile, tasks[first:])
             return
         verified, pending = {}, []
         for task in tasks[first:]:
             field = task["field"]
             receipt = source_reviews.get((code, field, task["required_date"], True))
-            if (receipt and receipt["status"] in VERIFIED_SOURCE_RESULTS
+            if (not task.get("disclosure_scope_review") and receipt and receipt["status"] in VERIFIED_SOURCE_RESULTS
                     and receipt["required_date"] == task["required_date"]):
                 verified[field] = receipt
             else:
                 pending.append(task)
         tasks[first:] = pending
+        plan_tasks(directory, state, code, profile, pending)
         save_fund_checklist(folder, code, profile, window, day, pending,
                             ready | verified.keys(), observed_sources, verified=verified, run_directory=directory)
 
@@ -540,11 +665,21 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
         saved = state["funds"].get(code, {})
         item = saved if saved.get("materials_checklist_day") == day else {}
         profile = current_profiles.get(code, {})
+        historical, scope_review = set(), False
+        scoped = False
+        if code == "008888" and is_midnight(window):
+            from app.services import fund_008888_daily_scope as chip
+
+            scoped = chip.active(code, window)
+            if scoped and not profile.get("market_portfolio"):
+                profile = chip.freeze(directory, profile, scheduled_information_cutoff(window, code))
         preparation_only = profile.get("cutoff_checklist", False)
-        requirements = checklist_requirements(code, profile)
+        requirements = checklist_requirements(code, profile, window=window)
         special_fields = (optional_review_fields(profile)
                           | {row["id"] for row in requirements if row.get("id", "").startswith("CLOSE:")})
-        cutoff, market_day = checklist_clock(window, instant, requirements, include_domestic=preparation_only)
+        cutoff, market_day = checklist_clock(
+            window, instant, requirements, include_domestic=preparation_only, fund_code=code,
+        )
         ready, observed_sources = set(), {}
         notices = disclosure_directory(code)
         report_source = "；".join(filter(None, (profile.get("report_source"), notices)))
@@ -577,6 +712,8 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             except (ValueError, KeyError, TypeError):
                 if not inventory:
                     raise
+        if scoped:
+            historical, scope_review = chip.assess(profile, window, material, item)
         if not material or (inventory and material.get("fund_code") != code):
             add(code, "MATERIALS", item.get("failure"), report_source)
             add(code, "NOTICES", None, notices)
@@ -588,7 +725,8 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                 add(code, "TARGET:" + target, None, disclosure_directory(target))
             for symbol, source in profile.get("market_references", {}).items():
                 if "CLOSE:" + symbol not in special_fields:
-                    timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day) if preparation_only else {}
+                    timing = (requirement_timing(quote_requirement(symbol), window, cutoff, market_day)
+                              if preparation_only else {})
                     add(code, "CLOSE:" + symbol, None, source, **timing)
             add_requirements(code, requirements, ready, cutoff, market_day)
             save_current_checklist(code, profile, first, ready, cutoff, market_day)
@@ -612,7 +750,7 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                 key.startswith(prefix) and any(
                     ref in docs and docs[ref].get("raw_sha256")
                     and oldest <= (docs[ref].get("published_date") or "") <= required_day
-                    and (not timing or public_by_cutoff(docs[ref], cutoff))
+                    and (not timing or public_by_cutoff(docs[ref], cutoff, overseas=code == "017437"))
                     for ref in fact.get("source_refs", [])
                 )
                 for key, fact in material.get("facts", {}).items()
@@ -641,7 +779,8 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             if "TARGET:" + target not in ready:
                 add(code, "TARGET:" + target, None, disclosure_directory(target))
         quotes = {symbol: {} for symbol in profile.get("market_references", {})}
-        quotes.update({c["code"]: c.get("quote") or {} for c in material.get("companies", [])})
+        quotes.update({c["code"]: c.get("quote") or {} for c in material.get("companies", [])
+                       if c["code"] not in historical})
         quotes.update(material.get("market", {}))
         attempts = {
             a.get("security") or a.get("code"): a
@@ -657,10 +796,11 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             source = docs.get(quote.get("source_ref"), {})
             if source.get("url"):
                 observed_sources[symbol] = source["url"]
-            timing = requirement_timing(quote_requirement(symbol), window, cutoff, market_day) if preparation_only else {}
+            timing = (requirement_timing(quote_requirement(symbol), window, cutoff, market_day)
+                      if preparation_only else {})
             required = timing.get("required_date", window["base_nav_date"])
             if (not required or quote.get("date") != required or quote.get("change_pct") is None
-                    or (timing and not public_by_cutoff(source, cutoff))):
+                    or (timing and not public_by_cutoff(source, cutoff, overseas=code == "017437"))):
                 add(code, "CLOSE:" + symbol, {"last_source": source.get("url"),
                                         "last_obtained_at": source.get("available_at"),
                                         "last_date": quote.get("date"),
@@ -682,6 +822,8 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
                 add(code, "FX:VND/USD", status["gaps"], "估值日伦敦 16:00 彭博折算率，或合同指定的托管人来源")
             else:
                 ready.add("FX")
+        elif _cutoff_details(code, "FX", cutoff):
+            add(code, "FX", fx, FX_SOURCE + "；核对截点前可用的中间价和实际公开时间")
         elif fx:
             if fx.get("status") == "SUCCEEDED":
                 ready.add("FX")
@@ -693,6 +835,11 @@ def save_pending(directory, state, *, records=None, fund_code=None, aggregate=Tr
             add(code, "VALUATION_CALENDAR", None, profile.get("contract_source") or disclosure_directory(code))
         add_requirements(code, requirements, ready, cutoff, market_day)
         save_current_checklist(code, profile, first, ready, cutoff, market_day, observed_sources)
+    if len(state["scope"]) == 1:
+        from app.services.fund_daily_topics import prioritize
+
+        only = state["scope"][0]
+        tasks = prioritize(tasks, only, window, current_profiles.get(only, {}).get("market_portfolio"))
     if aggregate and not inventory:
         save_listing(
             directory / "supplement-tasks.json",

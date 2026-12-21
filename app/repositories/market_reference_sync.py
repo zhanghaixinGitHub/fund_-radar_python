@@ -18,7 +18,13 @@ from app.models.market_reference import (
     MarketIndexCatalog,
     MarketIndexClassification,
 )
-from app.repositories.fund_sync import TUSHARE_SOURCE_CODE, WriteStats
+from app.repositories.fund_sync import (
+    TUSHARE_AUTHORIZED_API_NAMES,
+    TUSHARE_SOURCE_CODE,
+    TUSHARE_SOURCE_LICENSE_SCOPE,
+    WriteStats,
+    valid_source_grant,
+)
 
 
 class SourceCapabilityError(ValueError):
@@ -94,7 +100,9 @@ def require_tushare_source_capabilities(session: Session, api_names: tuple[str, 
     source = session.scalar(select(SourceRegistry).where(SourceRegistry.source_code == TUSHARE_SOURCE_CODE))
     if source is None or not source.enabled:
         raise SourceCapabilityError("TUSHARE_SOURCE_DISABLED")
-    authorized_names = set(source.authorized_api_names)
+    if not valid_source_grant(source, code=TUSHARE_SOURCE_CODE, scope=TUSHARE_SOURCE_LICENSE_SCOPE):
+        raise SourceCapabilityError("TUSHARE_GRANT_NOT_VERIFIED")
+    authorized_names = set(source.authorized_api_names).intersection(TUSHARE_AUTHORIZED_API_NAMES)
     missing_names = tuple(api_name for api_name in api_names if api_name not in authorized_names)
     if missing_names:
         raise SourceCapabilityError(f"TUSHARE_API_NOT_AUTHORIZED:{','.join(missing_names)}")

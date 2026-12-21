@@ -692,19 +692,26 @@ def verify_outcomes(limit=100, *, checked_before=None, prediction_ids=None, fund
         try:
             if fingerprint(prediction) != record["content_hash"]:
                 raise PredictionFailure("PREDICTION_EVIDENCE_HASH_MISMATCH", "OUTCOME", "原预测摘要未通过核对")
-            from app.services.fund_prediction_outcome_calendar import restored_calendar
+            from app.services.fund_prediction_outcome_calendar import outcome_inputs, restored_calendar
+            from app.services.prediction_features import OUTCOME_MARKETS
 
             verified = restored_calendar(prediction)
             # 新收益从已取得的基准净值计算；旧预测仍使用原startDate，禁止重写旧成绩。
             start_day = date.fromisoformat(prediction.get("baseNavDate", prediction["startDate"]))
+            end = prediction["endDate"]
+            outcome_options = {}
+            if prediction["fundCode"] in OUTCOME_MARKETS:
+                from datetime import timedelta
+
+                outcome_options["outcome_until"] = date.fromisoformat(end) if end else due_before - timedelta(days=1)
             data = read_fund_data(
                 prediction["fundCode"],
                 now,
                 start=start_day,
                 legacy_calendar=not nav_anchored(policy_for_record(prediction)),
                 **({"verified_calendar": verified} if verified is not None else {}),
+                **outcome_options,
             )
-            end = prediction["endDate"]
             if not end:
                 resolved = target_dates(
                     data["calendar"],
@@ -728,10 +735,10 @@ def verify_outcomes(limit=100, *, checked_before=None, prediction_ids=None, fund
             if end >= str(due_before):
                 continue
             end_day = date.fromisoformat(end)
-            dates = [d for d in data["calendar"].sessions if start_day <= d <= end_day]
             if data["dividendWatermark"].astimezone(ZoneInfo("Asia/Shanghai")).date() < end_day:
                 continue
-            nav = {r["nav_date"]: r["unit_nav"] for r in data["navs"] if r["updated_at"] <= now}
+            dates, nav = outcome_inputs(prediction, data, start_day=start_day, end_day=end_day,
+                                        due_before=due_before, now=now)
             events = cash_events(data, dates, now)
             series = reinvested_series(dates, nav, events)
             value = series[-1] / series[0] - 1

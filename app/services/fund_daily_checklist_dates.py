@@ -25,10 +25,10 @@ def optional_review_fields(profile):
     }
 
 
-def checklist_clock(window, instant, requirements, *, include_domestic=False):
+def checklist_clock(window, instant, requirements, *, include_domestic=False, fund_code=None):
     if not is_midnight(window) or not (include_domestic or any(row.get("timing") for row in requirements)):
         return None, None
-    cutoff = daily_information_cutoff(window, instant)
+    cutoff = daily_information_cutoff(window, instant, fund_code)
     if not (include_domestic or any(row.get("timing") == MARKET_AT_CUTOFF for row in requirements)):
         return cutoff, None
     days, version = calendar()
@@ -67,17 +67,26 @@ def quote_requirement(symbol):
     }
 
 
-def public_by_cutoff(document, cutoff):
-    """同日仅有日期时要有时间证据。晚取的历史原件可凭公开时间入选。"""
+def public_by_cutoff(document, cutoff, *, overseas=False):
+    """取到的时刻可证明最晚可见时间。仅有日期时，须等来源所在地的整日结束。"""
+    from zoneinfo import ZoneInfo
+
     try:
-        published = date.fromisoformat(document["published_date"]) if document.get("published_date") else None
-        if published and published > cutoff.date():
+        if cutoff.tzinfo is None:
             return False
-        if published and not document.get("published_at") and published < cutoff.date():
+        published = date.fromisoformat(document["published_date"]) if document.get("published_date") else None
+        if published and published > cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date():
+            return False
+        public = datetime.fromisoformat(document["published_at"]) if document.get("published_at") else None
+        seen = datetime.fromisoformat(document["available_at"]) if document.get("available_at") else None
+        if any(stamp is not None and stamp.tzinfo is None for stamp in (public, seen)):
+            return False
+        if public is not None:
+            return public <= cutoff and (seen is None or public <= seen)
+        if seen is not None and seen <= cutoff:
             return True
-        if stamp := document.get("published_at") or document.get("available_at"):
-            value = datetime.fromisoformat(stamp)
-            return value.tzinfo is not None and value <= cutoff
-    except (TypeError, ValueError):
+        # 北京的“昨天”在纽约可能还没结束，不能把当地日期当北京时间零点。
+        zone = ZoneInfo("America/New_York" if overseas else "Asia/Shanghai")
+        return published is not None and published < cutoff.astimezone(zone).date()
+    except (AttributeError, TypeError, ValueError):
         return False
-    return False

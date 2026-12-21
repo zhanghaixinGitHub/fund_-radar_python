@@ -25,7 +25,7 @@ def source_files(root: Path, relative: str) -> list[Path]:
 
 def versioned_save(path: Path, value: dict, *, share_materials=None) -> str:
     """当前索引可替换；替换前后完整值均按哈希留档，撤回也不删除原事实。"""
-    share = enabled(path) if share_materials is None else share_materials
+    share = enabled(path, value=value) if share_materials is None else share_materials
     if not share:
         return _save_versions(path, value, False)
     with file_write_lock(path.with_name("." + path.name + ".lock"), timeout_error="SHARED_FUND_MATERIALS_BUSY"):

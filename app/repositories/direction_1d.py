@@ -1,6 +1,7 @@
 """1日公共证据仓储；不访问fund_core或用户身份。"""
 
 import json
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -115,6 +116,84 @@ def save_snapshot(c, kind, key, payload, now, expires):
         {"id": sid, "kind": kind, "key": key, "now": now, "payload": canonical(payload), "hash": h, "expires": expires},
     )
     return str(sid), h
+
+
+@contextmanager
+def label_transaction(engine, body, *, repeatable=False):
+    """同一原预测的首次核对与更正串行，其他预测可并行。"""
+    params = {"key": canonical([body["task_key"], body["input_snapshot_id"]])}
+    if not repeatable:
+        with engine.begin() as c:
+            c.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,721130))"), params)
+            yield c
+        return
+    # 可重复读的首条查询会冻结视图。先在同一连接等锁，再开事务读取前一笔提交。
+    with engine.connect() as c:
+        try:
+            with c.begin():
+                c.execute(text("SELECT pg_advisory_lock(hashtextextended(:key,721130))"), params)
+            with c.execution_options(isolation_level="REPEATABLE READ").begin():
+                yield c
+        finally:
+            if not c.invalidated:
+                try:
+                    with c.begin():
+                        c.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key,721130))"), params)
+                except Exception:
+                    c.invalidate()  # 解锁失败时连接不得带锁回池。
+                    raise
+
+
+def cached_label(c, body, revision, now):
+    """只复用原预测输入的同版答案；到期、损坏或串基金时不补写旧行。"""
+    previous = (
+        c.execute(
+            text("""SELECT snapshot_id,payload,content_hash,expires_at FROM direction_1d_snapshot
+              WHERE kind='LABEL' AND task_key=:key AND payload->>'revision_key'=:hash
+                AND payload->>'input_snapshot_id'=:input_id ORDER BY as_of,snapshot_id LIMIT 1"""),
+            {"key": body["task_key"], "hash": revision, "input_id": body["input_snapshot_id"]},
+        )
+        .mappings()
+        .first()
+    )
+    if not previous:
+        return None
+    if previous["expires_at"] <= now:
+        return {"status": "EVIDENCE_EXPIRED"}
+    payload = previous["payload"]
+    if not isinstance(payload, dict) or digest(payload) != previous["content_hash"]:
+        raise ValueError("LABEL_HASH_MISMATCH")
+    base, target = payload.get("base_source"), payload.get("target_source")
+    if (
+        previous["expires_at"] != datetime.fromisoformat(body["expires_at"])
+        or payload.get("kind") != "FORWARD_ORIGINAL"
+        or payload.get("status") != "AVAILABLE"
+        or payload.get("revision_key") != revision
+        or any(
+            payload.get(k) != body[k] for k in ("task_key", "input_snapshot_id", "target_nav_date", "target_definition")
+        )
+        or not isinstance(base, dict)
+        or not isinstance(target, dict)
+        or base.get("nav_date") != body["base_nav_date"]
+        or target.get("nav_date") != body["target_nav_date"]
+    ):
+        raise ValueError("LABEL_SCOPE_MISMATCH")
+    # 旧版净值模型的键包含分红事件，新分析的键包含基金身份，两者不可互换。
+    identity = {"base": base.get("content_hash"), "target": target.get("content_hash")}
+    if "fund_code" in payload:
+        if any(source.get("fund_code") != body["fund_code"] for source in (payload, base, target)):
+            raise ValueError("LABEL_SCOPE_MISMATCH")
+        identity["fund_code"] = body["fund_code"]
+    else:
+        identity["events"] = payload.get("events")
+    if digest(identity) != revision:
+        raise ValueError("LABEL_REVISION_MISMATCH")
+    return {
+        "snapshot_id": str(previous["snapshot_id"]),
+        "content_hash": previous["content_hash"],
+        "payload": payload,
+        "payload_json": canonical(payload),
+    }
 
 
 def models(c):

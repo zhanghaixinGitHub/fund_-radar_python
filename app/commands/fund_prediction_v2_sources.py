@@ -7,7 +7,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from app.services.comprehensive_multi_prediction import review_calendar
-from app.services.daily_shared_inputs import enabled_for, save_packet, store_data
+from app.services.daily_shared_freeze import write_inputs
+from app.services.daily_shared_inputs import enabled_for, shared_reads, verified_batch
+from app.services.direction_1d_protocol import calendar as trading_calendar
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import now, read
 from app.services.fund_information_snapshot import prepare
@@ -132,15 +134,17 @@ def _partial_calendar_materials(at, code, material_path, material, current, cale
     return data
 
 
-def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_provider=current_holdings, clock=None):
+@shared_reads()
+def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_provider=current_holdings, clock=None,
+                   evidence_plans=None):
     """逐只冻结当前持仓。失败保留缺口；成功清单可以直接交给第二版 prepare。"""
+    requested_directory = Path(directory).absolute()
     directory = local_path(directory)
     if directory.exists():
         raise ValueError("V2_SOURCE_DIRECTORY_MUST_BE_NEW")
     if codes and analysis_requests:
         raise ValueError("V2_SOURCE_CHOOSE_CODES_OR_REQUESTS")
     inventory, at = holdings_provider(), clock or now()
-    shared_inputs = enabled_for(directory)
     current = window(at)
     early = is_midnight(current)
     requests = {}
@@ -164,6 +168,16 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
     selected = sorted(set(requests if analysis_requests else codes or inventory["scope"]))
     if not selected or not set(selected) <= set(inventory["scope"]):
         raise ValueError("V2_SOURCE_OUTSIDE_CURRENT_HOLDINGS")
+    if evidence_plans is not None and set(evidence_plans) != set(selected):
+        raise ValueError("F02_FREEZE_PLAN_SCOPE")
+    shared_inputs = enabled_for(requested_directory, funds=selected, owner_hash=inventory["owner_hash"],
+                                window=current, strict=True)
+    if evidence_plans is not None:
+        if len(selected) != 1:
+            raise ValueError("F02_SINGLE_SHARED_RUN_REQUIRED")
+        # 新整包写入也必须经过同一批次核验，不能利用回切绕过正式证据绑定。
+        batch_id = verified_batch(requested_directory, fund_code=selected[0], owner_hash=inventory["owner_hash"],
+                                  window=current)
     rows, selection = [], []
     for code in selected:
         row = {
@@ -229,14 +243,12 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                 data["planning_window"] = current
                 data["forecast_calendar_verified"] = True
             if early and request and request.get("review_guidance", {}).get("version") in CUTOFF_GUIDANCE_VERSIONS:
-                data["information_cutoff"] = daily_information_cutoff(current, at).isoformat()
+                data["information_cutoff"] = daily_information_cutoff(current, at, code).isoformat()
+            if evidence_plans is not None and hasattr(evidence_plans[code], "enrich"):
+                data = evidence_plans[code].enrich(data)
             packet = {"format": "CODEX_FUND_INPUT_V1", "input_hash": digest(data), "input": data}
+            packets = {"T1": packet}
             source = directory / "funds" / code / "T1" / "input.json"
-            if shared_inputs:
-                shared_identity = store_data(data)
-                save_packet(source, packet, shared_identity)
-            else:
-                save_once(source, packet)
             row.update(
                 source_path=str(source),
                 source_hash=digest(packet),
@@ -260,9 +272,45 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                     try:
                         dates = (target_dates(calendar, at, horizon, valuation_window=valuation_window)
                                  if early else target_dates(calendar, at, horizon))
-                    except (ValueError, KeyError) as error:
-                        reason = failure(error)
-                        dates = _missing_dates(horizon, valuation_window, reason)
+                    except (PredictionFailure, ValueError, KeyError) as error:
+                        # 远期基金估值日历尚未覆盖时，按日常任务规则使用已核验的
+                        # 境内交易日历给出参考目标日，并保留正式日历到位后的复核责任。
+                        # 这与 prediction_window_v2.public_dates 保持一致，不能把
+                        # 单纯的覆盖期限不足误写成无方向依据。
+                        try:
+                            sessions, _ = trading_calendar()
+                            start = date.fromisoformat(valuation_window["target_nav_date"])
+                            offset = {"T5_V1": 4, "T20_V1": 19}[horizon]
+                            estimated = sessions[sessions.index(start) + offset]
+                            dates = {
+                                "horizonId": horizon,
+                                "baseNavDate": valuation_window["base_nav_date"],
+                                "startDate": valuation_window["target_nav_date"],
+                                "endDate": str(estimated),
+                                "nominalEndDate": None,
+                                "endDateStatus": "ESTIMATED",
+                                "calendarId": None,
+                                "calendarHash": None,
+                                "missingEvidence": failure(error),
+                            }
+                            reason = None
+                        except (ValueError, KeyError, IndexError):
+                            # 连已核验交易日历也尚未延伸到目标期时，使用可追溯的
+                            # 自然日预计目标；用户已授权此类日期可为非交易日。
+                            start = date.fromisoformat(valuation_window["target_nav_date"])
+                            estimated = start + timedelta(days={"T5_V1": 7, "T20_V1": 28}[horizon])
+                            dates = {
+                                "horizonId": horizon,
+                                "baseNavDate": valuation_window["base_nav_date"],
+                                "startDate": valuation_window["target_nav_date"],
+                                "endDate": str(estimated),
+                                "nominalEndDate": None,
+                                "endDateStatus": "ESTIMATED",
+                                "calendarId": None,
+                                "calendarHash": None,
+                                "missingEvidence": failure(error),
+                            }
+                            reason = None
                 contents = {
                     "data": data,
                     "dates": dates,
@@ -271,36 +319,53 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                     "analysis_policy": policy_v2(),
                 }
                 sibling = {"format": "CODEX_COMPREHENSIVE_MULTI_V1", "input_hash": digest(contents), "input": contents}
-                period_path = directory / "funds" / code / horizon / "input.json"
-                if shared_inputs:
-                    save_packet(period_path, sibling, shared_identity)
-                else:
-                    save_once(period_path, sibling)
+                packets[horizon] = sibling
                 row["periods"][horizon] = {
                     "status": dates["endDateStatus"],
                     "end_date": dates["endDate"],
                     "nominal_end_date": dates.get("nominalEndDate"),
                     "failure": reason,
                 }
+            write_inputs(source.parent.parent, packets, use_shared=shared_inputs, row=row)
+            if evidence_plans is not None:
+                row["source_ready"] = False
+                if batch_id != verified_batch(requested_directory, fund_code=code, owner_hash=inventory["owner_hash"],
+                                              window=current):
+                    raise ValueError("F02_DAILY_BINDING_CHANGED")
+                expected_cutoff = daily_information_cutoff(current, at, code)
+                gaps = list(row["legacy_material_gaps"])
+                if not baseline_ready(data):
+                    gaps.append("BASELINE_INCOMPLETE")
+                gaps.extend(f"{key}:{value['status']}" for key, value in row["periods"].items()
+                            if value["status"] != "RESOLVED")
+                row["evidence_manifest"] = evidence_plans[code].freeze(
+                    owner_hash=inventory["owner_hash"], fund_code=code, batch_id=batch_id, packets=packets,
+                    captured_at=at, expected_cutoff=expected_cutoff, pending=gaps,
+                    **({} if shared_inputs else {"full_directory": directory}))
+                row["source_ready"] = baseline_ready(data)
             row["status"] = "FROZEN" if row["source_ready"] else "FROZEN_WITH_BASELINE_GAPS"
             selection.append(
                 {
                     "fund_code": code,
                     "source_kind": "FROZEN",
+                    "packet_hashes": row["packet_hashes"],
                     "source_path": str(source),
                     "sample_label": "本人当前持仓的第二版本期资料",
                     "reason": "冻结真实现有材料；缺口和日历按实际保留，方向另行逐周期审阅。",
                 }
             )
         except (ValueError, KeyError, FileNotFoundError) as error:
+            row["source_ready"] = False
             row["failure"] = failure(error)
             profile = next((p for p in inventory["profiles"] if p["fund_code"] == code), {})
             calendar_failure = str(error)
-            if preparing_materials and calendar_failure in QDII_CALENDAR_REVIEW_ONLY and "QDII" in str(
-                profile.get("fund_name", "")
-            ).upper():
+            if (evidence_plans is None and preparing_materials and calendar_failure in QDII_CALENDAR_REVIEW_ONLY
+                    and "QDII" in str(profile.get("fund_name", "")).upper()):
                 try:
                     partial = _partial_calendar_materials(at, code, material_path, material, current, calendar_failure)
+                    guidance_version = requests.get(code, {}).get("review_guidance", {}).get("version")
+                    if early and guidance_version in CUTOFF_GUIDANCE_VERSIONS:
+                        partial["information_cutoff"] = daily_information_cutoff(current, at, code).isoformat()
                     from app.services.fund_prediction_nav_identity import (
                         current_prediction_nav_identity,
                         nav_identity,
@@ -319,7 +384,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                 except (ValueError, KeyError, FileNotFoundError) as partial_error:
                     row["partial_failure"] = failure(partial_error)
                 else:
-                    row.update(status="FROZEN_WITH_CALENDAR_GAPS", source_path=str(path),
+                    row.update(status="FROZEN_WITH_CALENDAR_GAPS", input_storage="PARTIAL", source_path=str(path),
                                source_hash=digest(partial), source_ready=False)
                     selection.append({
                         "fund_code": code, "source_kind": "PARTIAL_MATERIALS", "source_path": str(path),
@@ -338,6 +403,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
         json.dump(selection, handle, ensure_ascii=False, indent=2)
     if json.loads(selection_path.read_text(encoding="utf-8")) != selection:
         raise OSError("V2_SOURCE_SELECTION_READBACK_MISMATCH")
+    modes = {r["input_storage"] for r in rows if r.get("input_storage")}
     result = {
         "status": "SUCCEEDED"
         if len(selection) == len(selected)
@@ -350,6 +416,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
         "policy_hash": digest(policy_v2()),
         "selection_path": str(selection_path),
         "requested_count": len(selected),
+        "input_storage": next(iter(modes)) if len(modes) == 1 else "MIXED" if modes else "NONE",
         "frozen_count": len(selection),
         "source_ready_count": sum(r["source_ready"] for r in rows),
         "funds": rows,

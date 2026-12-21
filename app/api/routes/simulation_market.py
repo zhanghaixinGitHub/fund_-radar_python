@@ -34,7 +34,7 @@ def market(
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     if start_date > end_date or (end_date - start_date).days > 3660 or end_date > today:
         raise HTTPException(422, "净值查询范围不合法，最多覆盖十年且不能查询未来。")
-    value = read_market(fund_code, start_date, end_date)
+    value = read_market(fund_code, start_date, end_date, True)
     if value is None:
         raise HTTPException(404, "未找到基金。")
     return value

@@ -35,6 +35,8 @@ class MarketNewsClient(MarketReportClient):
         if not re.fullmatch(r"[0-9]{6}", code):
             raise ValueError("MARKET_NEWS_FUND_CODE")
         entries, seen, expected, previous_day = [], set(), None, None
+        # 最后一页可能只有窗口外的行。另存轻量指针，避免丢掉跨页终点及空目录证据。
+        self.catalog_pages = []
         for page in range(1, 21):
             params = {"fundcode": code, "pageIndex": page, "pageSize": 100, "type": 0}
             raw = self._get(CATALOG_URL, params)
@@ -46,6 +48,7 @@ class MarketNewsClient(MarketReportClient):
             if total != expected or value.get("PageIndex") != page or total < 0 or len(rows) > 100:
                 raise ValueError("MARKET_NEWS_CATALOG_CHANGED_OR_LIMIT")
             catalog_source = self._archive(raw, ".json", CATALOG_URL, params)
+            self.catalog_pages.append(catalog_source)
             dates = []
             for row in rows:
                 article = row.get("ID", "")
@@ -70,7 +73,7 @@ class MarketNewsClient(MarketReportClient):
             # 若顺序异常或窗口内仍超过20页，继续明确失败，不把截断当成覆盖完整。
             if dates != sorted(dates, reverse=True) or (previous_day and dates and dates[0] > previous_day):
                 raise ValueError("MARKET_NEWS_CATALOG_ORDER")
-            if len(seen) > total:
+            if len(seen) > total or (len(seen) < total and len(rows) < 100 and not (dates and dates[-1] < lower)):
                 raise ValueError("MARKET_NEWS_CATALOG_CHANGED_OR_LIMIT")
             if len(seen) == total or dates and dates[-1] < lower:
                 return entries
@@ -164,7 +167,12 @@ def collect(code: str, *, client=None, root: Path | None = None, progress=lambda
     old = read(state_path) if state_path.exists() else {}
     current = now()
     if old.get("status") == "SUCCEEDED" and old.get("finished_at"):
-        if (current - datetime.fromisoformat(old["finished_at"])).total_seconds() < 600:
+        cutoff = current.replace(hour=7 if code == "017437" else 0, minute=0 if code == "017437" else 30,
+                                 second=0, microsecond=0)
+        cross_cutoff = (code in {"002112", "008888", "017437"} and current >= cutoff and
+                        (not old.get("started_at") or datetime.fromisoformat(old["started_at"]) < cutoff))
+        if (not cross_cutoff and old.get("coverage", {}).get("end") == current.date().isoformat()
+                and 0 <= (current - datetime.fromisoformat(old["finished_at"])).total_seconds() < 600):
             return {**old, "reused": True}
     owned = client is None
     client = client or MarketNewsClient(root)
@@ -181,6 +189,14 @@ def collect(code: str, *, client=None, root: Path | None = None, progress=lambda
     try:
         lower = (current.date() - timedelta(days=30)).isoformat()
         entries = client.news_catalog(code, lower)
+        pages = getattr(client, "catalog_pages", None)
+        if pages:
+            result["catalog_pages"] = list(pages)
+        present = {entry["id"] for entry in entries}
+        # 窗口内原来存在、现被撤掉的公告需要人工查明，保留旧版，不把它算作本次仍命中。
+        for key, old_item in result["items"].items():
+            if key not in present and old_item["entry"]["published"] >= lower:
+                result["errors"].append({"article_id": key, "reason": "CATALOG_REVISION_PENDING"})
         result["catalog_complete"] = True
         result["coverage"] = {"start": lower, "end": current.date().isoformat()}
         for i, entry in enumerate(entries, 1):

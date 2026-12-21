@@ -1,5 +1,40 @@
 # 基金雷达 Python 服务项目规则
 
+## 2026-12-20 起定时任务用量与无进展停止
+
+- 008888 先看 `round.summary.receipts`、`round.summary.local_checks` 和单项短查询的 `remaining_check`。摘要折叠时按返回的 `query` 查所需分项，核验明细为 `--section local --field checks`，单组如 `checks.financials`。同版不重复查。只按实际缺口查新增证据，未生成的建议和到期结果不提前派工。披露样本、历史持有人、区间观察和压力测试各守原用途。正式评分、交易条件和发布仍按原许可与验收执行。见实施手册第四十四、四十五节。
+
+- 2026-12-22 起，008888 原单基金初始化按实施手册第四十三节自动核验和签收。看 `round.summary.receipts` 及原逐项清单，保留已有回执。待核项按实际缺口补查，尚无正式结果的项目留到结果生成后核。正式预测须有同批授权查变，目录线索、区间行情和模拟演练不能补签。
+
+- 008888 核 11 月月评时，先看 `round.summary.monthly` 和 `round.summary.rating.applicability`。按原公式核直接依赖，备选取证和单列披露分别保留。合并及结束时复算，不以指数价格代替合同组合。未齐不得称完整分，换月重核。见实施手册第四十一、四十二节。
+
+- 12 月 21 日起，008888 首次启动的 `round.summary` 只供核对估算月评、净值变化、目标日和当前建议条件。必要时查 `--section local --field round`。遇 `PAUSED_TOKEN_RESERVE` 停止新增，只核已有回执，原验收规则不变。演练入口不参与正式派发，见手册第四十节。
+
+- 008888 的原定时任务先在工作区根目录执行 `.\daily-start.ps1 -FundCode 008888`，由入口自动核对上轮缺口。STOP、异常或未绑定即结束。允许继续时按需查 `fund_daily_focus --run-dir <原目录> --fund-code 008888 --section local --field fundamentals`。估值与经营只复核截点前同版原件，累计和单季分列。目录线索不能替代签收原文，逐单分开核签订、交付、验收、确认收入和回款。更正、换季或缺项须留待核。见实施手册第三十九节。
+
+- 008888 的五日行情、披露前十和三只场内基金份额由原收盘巡检持续核对。原任务按需查 `--section local --field rolling`。按本轮 00:30 截点核已收行情，持仓报告任务沿用计划净值日。核对 `basis`、`verified_each_day`、缺项与实际收件时间。三只固定样本不代表全部同指数基金，估算金额不代表真实现金流。行业目录不用于评分或方向。无需派工重复抓取，见手册第三十八节。
+
+- 008888 的短启动和签收后先看本机复算。原会话在允许继续时用 `fund_daily_focus --run-dir <原目录> --fund-code 008888 --section local --field <分项>`，按需查 `market` 行情、`valuation` 估值、`companies` 经营、`nav` 收益风险或 `fees` 月评费率。仅看当前证据版本，换季或缺件保留待办。行业资金目录和时点不明的净值、份额不进入方向。划款条款按实际版本引用，不把 T＋日序改成工作日或承诺到账。历史演练命令不用于日常派工。见手册第三十七节。
+- 首次 DailyArm 起 30 分钟为补件上限，按原窗口和总截止取早。检查同时读 `supplement_deadline_at`、`supplement_closed` 和 `stop_new_work`。仅补件到期时禁止新增取数，已有交回可以核实。用量尚可且实际有资料时可做必要的评分、四期审阅和建议。整轮仍须遵守 30 万停止新增工作及 120 分钟时限。详见手册第三十六节。
+
+- 遵循根目录单基金用量规则。真实派发用根目录 `daily-start.ps1` 合并原启动步骤。长表留在本机，用 `fund_daily_focus` 看摘要、`--section gaps` 分页或 `--field` 查看单项，重复查询传 `--if-version`。查原文前先运行 `fund_daily_gate --action check --fund-code <代码>`。当日未获授权、未披露或缺可行来源时留在原待办。
+- 20 万 Token 提醒，30 万停止新增工作。触线或发现用量不明、重复无进展时只收已有回执并核验现有结果。不能改阈值、换会话、重开同日任务或把暂停写成成功。原时间、原截止、持仓、证据、业务验收和独立人工重跑规则保留。见[实施手册](docs_zhx/implementation/fund-research-repair-2026-12-16.md)第三十五节。
+
+## 2026-12-16 单基金时间及验收更新
+
+- 2026-12-17 起同时执行[第三阶段运行核查与报告](docs_zhx/implementation/daily-execution-2026-12-16.md)。按本轮 refresh_plan 复查，复用候选同版原件须留存当日查变回执。先看 DailyGateStatus 的 execution，verify、finish 后读报告并提供当轮链接。当前配置和实际执行模型分开核对，真实结束回执前不得宣称通过。历史对照只用同一账号、本基金、已核实到期且在截点前可知的资料，不改权重。
+
+- 2026-12-17 起执行[第二阶段专项分析](docs_zhx/implementation/daily-analysis-2026-12-16.md)。在本轮正式发布前核对四项专项资料，用 fund_daily_analysis 只读检查冻结数据。四周期审阅分别填写 fund_analysis，按真实证据区分已发生的资料缺口和未来风险。017437 盘中快照仅作风险提示。验收时读回 daily_quality.release.analysis。
+
+- 自北京时间 2026-12-17 的批次起，002112、008888 每日 00:30，017437 每日 07:00。预测只采用截至各自计划时刻已公开的事实。旧批次及其恢复、重跑沿用原截点，以下旧时刻仅供历史核对。总任务保持暂停。
+- 按[第一阶段实施记录](docs_zhx/implementation/daily-quality-2026-12-16.md)补证，读取本轮 daily_quality。017437 核实最近已完成的美国交易时段、实际披露持仓、汇率及跨市场六项条件。首次 DailyArm 后最多 120 分钟，原预测窗口更早截止时提前停止。原件、绑定或验收异常时不得登记完成。
+
+## 2026-12-11 三只基金独立任务（原定时以 12 月 16 日更新为准）
+
+- Codex 在北京时间 00:30 分别运行 002112、008888、017437。原总任务保持暂停，002112 不再由 Kimi 运行。旧 Kimi 会话即使收到提示也须跳过，不启用钩子、不初始化或续办。每轮只处理本人“我的持仓”同代码 C 类正份额，首次 DailyArm 起 120 分钟和原窗口取较早者。遇共享锁冲突，等待原写入完成再按原目录续办。
+- 遵循[三基金资料扩展设计](docs_zhx/requirements/fund-information-pilot-2026-12-11.md)。初始化后用 fund_exposure_common.read 读取原轮 worker-evidence/<代码>/observations/discovery.json。按[实施记录第七节](docs_zhx/implementation/fund-information-pilot-2026-12-11.md#7-第二阶段的实际采集与核对)核对 details.portfolio 的报告期和权重、details.summary 的公司缺项和净值差异、details.samples 的来源与时间。逐项核实基础资料、政策及落实、关联新闻、经营进展、研究观点、行业资金和社区来源。晚于信息截点的内容隔离。失败、限制及未核项如实留在原队列。目录不可直接用作正式证据。
+- 017437 使用华宝本 C 正式净值、合同汇率和跨市日历，核实际持仓、美国时区、已收市行情和纳指100的人民币折算。QQQ 仅作对照。002112 和 008888 仍在分析时核交易条件，按前端 DESIGN.md 均不显示独立操作限制区块。002112 不另设公告入口或时间线。
+
 ## 资料混合读取与D盘存储（2026-11-07当前规则）
 
 用户已确认撤回因C盘空间不足而增加的强制全量解析入库、业务禁止读取原件和自动清理流程，采用[混合读取需求](docs_zhx/requirements/restore-file-material-reading-2026-11-07.md)及[实施记录](docs_zhx/implementation/restore-file-material-reading-2026-11-07.md)。[资料生命周期文档](docs_zhx/material-database-lifecycle.md)保留历史与当前约束；本节和其中2026-11-07当前规则优先于历史强制条款。

@@ -54,11 +54,12 @@ def _complete_advice_body(report, evidence):
         and len({row["stockCode"] for row in companies}) == 10
         and recent_events == evidence.get("recentEvents")
         and (recent_events is None or isinstance(recent_events, list) and all(
-            isinstance(row, dict) and all(_nonblank(row.get(field)) for field in ("publishedAt", "title", "impact", "url"))
+            isinstance(row, dict)
+            and all(_nonblank(row.get(field)) for field in ("publishedAt", "title", "impact", "url"))
             for row in recent_events))
         and (overlap.get("checked") is False or (overlap.get("checked") is True
              and _nonblank(overlap.get("reportDate")) and _nonnegative(overlap.get("additionalAmount"))))
-        and (report.get("fundCode") == "008888"
+        and (report.get("fundCode") in {"008888", "002112"}
              or isinstance(limits, list) and limits and all(map(_nonblank, limits)))
     )
 
@@ -96,9 +97,21 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                         applicability = "READ_FAILED"
                 check = {"fund_code": code, "report_id": report_id, "read_back": matched,
                          "inputs_current": applicable, "applicability": applicability, "status": item["status"]}
+                if code == "017437" and matched and applicable:
+                    snapshot = value.get("predictionSnapshot") or {}
+                    check["forecast_adopted_at"] = snapshot.get("adoptedAt")
+                    check["forecast_cutoffs"] = {
+                        p["horizonId"]: p.get("sourceCutoff") for p in snapshot.get("periods", [])
+                    }
+                    check["constraints_current"] = (
+                        value.get("executionConstraints", []) == item.get("execution_constraints", []))
                 if announcement_date is not None:
                     prediction = (value or {}).get("predictionSnapshot") or {}
                     evidence = prediction.get("adviceEvidence") or {}
+                    check["company_release_id"] = evidence.get("releaseId")
+                    check["company_source_cutoff"] = evidence.get("sourceCutoff")
+                    check["company_symbols"] = [r.get("stockCode") for r in evidence.get("companies") or []
+                                                if isinstance(r, dict)]
                     check["announcement_evidence_current"] = bool(
                         applicable and evidence.get("fundCode") == code and evidence.get("releaseId")
                         and str(evidence.get("sourceCutoff", ""))[:10] == announcement_date
@@ -131,6 +144,10 @@ def generate_advice(backend, scope, dependencies, *, engine_factory=core_engine)
                 pending = dependencies.get(code, [])
                 row["pending_dependencies"] = pending
                 # 资料缺项仍交正式规则核对个人风险条件；不能提前吞掉已触及限制的提示。
+                if getattr(backend, "directory", None) is not None:
+                    from app.services.fund_daily_budget import assert_daily_budget
+
+                    assert_daily_budget(backend.directory, now())
                 response = backend.client.post(
                     backend.settings.core_service_base_url
                     + f"/internal/v1/holding-advice/users/{backend.owner}/funds/{code}/generate",

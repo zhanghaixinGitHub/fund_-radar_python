@@ -1,6 +1,7 @@
 """由 AI 服务维护的 SQLAlchemy 领域模型。"""
 
 from app.models import direction_1d as direction_1d  # 显式登记独立证据表，防止后续迁移误删。
+from app.models import fund_evidence_v1 as fund_evidence_v1  # 研究资料版本、关系和逐批次引用。
 from app.models import fund_manager_directory as fund_manager_directory  # 经理目录与原基金市场同步范围分开。
 from app.models import fund_rating as fund_rating  # 公共评级与个人预测分开存储。
 from app.models import material_content as material_content  # 提取信息独立存储，不保留二进制原件。

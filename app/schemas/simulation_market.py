@@ -37,6 +37,17 @@ class SimulationDividend(MarketModel):
     revision: str
 
 
+class SimulationDividendCoverage(MarketModel):
+    """本次模拟账本核对区间，不得用于回填研究数据。"""
+
+    fund_code: str
+    start_date: date
+    end_date: date
+    observed_at: datetime
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    basis: str
+
+
 class SimulationMarket(MarketModel):
     fund_code: str
     fund_name: str
@@ -48,6 +59,7 @@ class SimulationMarket(MarketModel):
     dividends_verified_at: datetime | None
     refresh_status: str
     refresh_message: str | None
+    dividend_coverage: SimulationDividendCoverage | None = None
 
 
 class SimulationRefresh(MarketModel):

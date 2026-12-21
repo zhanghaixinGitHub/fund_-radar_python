@@ -3,6 +3,7 @@
 from bisect import bisect_right
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,7 @@ from app.services.prediction_contract import (
 from app.services.trading_calendar import load_live_calendars
 
 ZONE = ZoneInfo("Asia/Shanghai")
+OUTCOME_MARKETS = frozenset({"002112", "008888", "017437"})
 
 
 def public_calendar(fund, *, legacy=False):
@@ -163,7 +165,73 @@ def feature_values(series, lookback):
     return result
 
 
-def read_fund_data(fund_code, cutoff, *, replay=False, start=None, legacy_calendar=False, verified_calendar=None):
+def _outcome_market(connection, fund, calendar, start, end, cutoff):
+    """只读当前到期区间。不将管理人净值写成旧供应商的预测特征版本。"""
+    from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
+    from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES
+    from app.services.simulation_market import merge_nav_sources
+
+    code = fund["fund_code"]
+    state = one(connection, "SELECT status, message, dividends_verified_at FROM simulation_market_refresh "
+                "WHERE fund_code=:code", code=code)
+    watermark = (state or {}).get("dividends_verified_at")
+    message = (state or {}).get("message") or ""
+    if "CONFLICT" in message.upper() or "冲突" in message:
+        raise PredictionFailure("OUTCOME_MARKET_CONFLICT", "OUTCOME", "净值或分红冲突尚未解除，保留原预测待核")
+    if (not state or state["status"] != "SUCCEEDED" or not watermark or watermark.tzinfo is None
+            or watermark > cutoff):
+        raise PredictionFailure("OUTCOME_MARKET_UNVERIFIED", "OUTCOME", "本次行情未核准，不使用以前的分红核验时间")
+    registry = rows(
+        connection, """SELECT source_id, source_code, enabled, authorized_api_names, authorization_verified_at
+        FROM source_registry WHERE source_id=:registered OR source_code=:official""",
+        registered=fund["source_id"], official=DBFUND_SOURCE_CODE if code in OFFICIAL_NAV_CODES else None,
+    )
+    authorized = {}
+    for source in registry:
+        verified = source["authorization_verified_at"]
+        if (source["enabled"] and verified and verified.tzinfo is not None and verified <= cutoff
+                and isinstance(source["authorized_api_names"], list)):
+            authorized[source["source_code"]] = source
+    provider = authorized.get(TUSHARE_SOURCE_CODE)
+    if (not provider or provider["source_id"] != fund["source_id"]
+            or "fund_div" not in provider["authorized_api_names"]):
+        raise PredictionFailure("OUTCOME_SOURCE_UNVERIFIED", "SOURCE", "分红来源或授权未核实")
+    nav_sources = [provider]
+    if code in OFFICIAL_NAV_CODES and DBFUND_SOURCE_CODE in authorized:
+        nav_sources.insert(0, authorized[DBFUND_SOURCE_CODE])
+    candidates = []
+    for source in nav_sources:
+        if "fund_nav" not in source["authorized_api_names"]:
+            continue
+        values = rows(
+            connection, """SELECT * FROM nav_daily WHERE fund_code=:code AND source_id=:source
+            AND nav_date BETWEEN :start AND :end ORDER BY nav_date LIMIT 3001""",
+            code=code, source=source["source_id"], start=start, end=end,
+        )
+        if len(values) > 3000:
+            raise PredictionFailure("RESEARCH_ROW_BUDGET", "SOURCE", "单基金数据超过批次预算")
+        for row in values:
+            if (row["updated_at"] > cutoff or (row.get("source_published_at") and row["source_published_at"] > cutoff)
+                    or (row.get("ann_date") and row["ann_date"] > cutoff.astimezone(ZONE).date())):
+                continue
+            candidates.append((SimpleNamespace(**row), source["source_code"]))
+    if not candidates:
+        raise PredictionFailure("OUTCOME_WAITING_NAV", "OUTCOME", "缺少已获准且不晚于核查时刻的净值")
+    try:
+        navs = [vars(row) for row, _ in merge_nav_sources(candidates)]
+    except ValueError as error:
+        raise PredictionFailure(
+            "OUTCOME_NAV_CONFLICT", "OUTCOME", "同日单位或累计净值不一致，保留原预测待核"
+        ) from error
+    dividends = rows(connection, """SELECT * FROM fund_dividend WHERE fund_code=:code AND source_id=:source
+                     ORDER BY ann_date LIMIT 1001""", code=code, source=provider["source_id"])
+    if len(dividends) > 1000:
+        raise PredictionFailure("EVENT_ROW_BUDGET", "SOURCE", "分红记录超过单基金核验预算")
+    return {"calendar": calendar, "navs": navs, "dividends": dividends, "dividendWatermark": watermark}
+
+
+def read_fund_data(fund_code, cutoff, *, replay=False, start=None, legacy_calendar=False, verified_calendar=None,
+                   outcome_until=None):
     """一次事务批量读取净值、分红和公共资料；不读取账号、仓位或金额。"""
     with get_engine().connect().execution_options(isolation_level="REPEATABLE READ") as c, c.begin():
         fund = one(
@@ -187,6 +255,10 @@ def read_fund_data(fund_code, cutoff, *, replay=False, start=None, legacy_calend
         # 到期核对传入的日历已由同一原预测快照及原目标逐项重建验证；
         # 新预测与其他调用默认仍走原公开产品准入，不扩大普通境内假设范围。
         calendar = verified_calendar or public_calendar(fund, legacy=legacy_calendar)
+        if outcome_until is not None:
+            if fund_code not in OUTCOME_MARKETS or replay or start is None or start > outcome_until:
+                raise PredictionFailure("OUTCOME_SCOPE_INVALID", "OUTCOME", "到期读取范围与原预测不符")
+            return _outcome_market(c, fund, calendar, start, outcome_until, cutoff)
         navs = rows(
             c,
             """SELECT * FROM nav_daily WHERE fund_code=:code AND source_id=:source

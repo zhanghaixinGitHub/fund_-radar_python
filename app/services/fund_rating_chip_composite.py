@@ -1,7 +1,7 @@
 """008888 的五项月评，从归档观测重放，与其他基金的评分方法互不影响。"""
 
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from statistics import stdev
 
 REVISION = "chip-link-composite-v1"
@@ -67,7 +67,7 @@ def _performance(values, period):
             raise ValueError("CHIP_RATING_RETURN_DATES")
         rows = group["peers"]
 
-        def annual(row):
+        def annual(row, years=years):
             return 100 * ((_number(row["end"]) / _number(row["start"])) ** (Decimal(1) / years) - 1)
 
         rank, score = _rank(rows, "code", CODE, annual, higher=True, minimum=3)
@@ -150,8 +150,25 @@ def calculate(bundle):
                                "metrics": metrics, "sources": sources, "state": state, "weight": weight}
         total = sum(Decimal(row["candidate"]) * row["weight"] for row in dimensions.values()) / 100
     weight = sum(row["weight"] for row in dimensions.values() if row["state"] == "当期")
-    return {"dimensions": dimensions, "status": "SCORED", "score": str(total.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)),
+    return {"dimensions": dimensions, "status": "SCORED",
+            "score": str(total.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)),
             "point_weight": str(weight), "partial_score": None}
+
+
+def _summary(bundle, calculated, *, with_coverage):
+    estimated = [f"{NAMES[key]}{row['state']}" for key, row in calculated["dimensions"].items()
+                 if row["state"] != "当期"]
+    label = "估算分。" + "；".join(estimated) + "。" if estimated else "五项均采用当期数据。"
+    if with_coverage:
+        carried = sum(row["weight"] for row in calculated["dimensions"].values() if row["state"].startswith("沿用 "))
+        default = sum(row["weight"] for row in calculated["dimensions"].values() if row["state"] == "默认分")
+        label += f"当期实测占 {calculated['point_weight']}%，历史沿用占 {carried}%，默认估算占 {default}%。"
+    return f"五项综合评分。{label}" + " ".join(bundle["reviewed_document"].get("alerts", []))
+
+
+def historical_summary(bundle, calculated):
+    """旧版与现版用同一评分方法。只按原观测逐字生成旧摘要，包括所有估算项和既有提醒。"""
+    return _summary(bundle, calculated, with_coverage=False)
 
 
 def public_evidence(bundle, calculated):
@@ -164,19 +181,17 @@ def public_evidence(bundle, calculated):
          "metrics": row["metrics"], "sources": row["sources"]}
         for (key, name), row in zip(NAMES.items(), calculated["dimensions"].values(), strict=True)
     ]
-    estimated = [f"{NAMES[key]}{row['state']}" for key, row in calculated["dimensions"].items() if row["state"] != "当期"]
-    label = "估算分。" + "；".join(estimated) + "。" if estimated else "五项均采用当期数据。"
     doc = bundle["reviewed_document"]
-    alerts = doc.get("alerts", [])
     holdings = doc["observations"].get("holdings") or {}
     return {
-        "score": calculated["score"], "summary": f"五项综合评分。{label}" + " ".join(alerts),
+        "score": calculated["score"], "summary": _summary(bundle, calculated, with_coverage=True),
         "comparison": {"category": "A 股半导体及芯片指数联接 C 类", "currency": "CNY",
                        "productCount": len(holdings.get("values", {}).get("peers", [])),
                        "scope": "收益按同指数联接 C 类比较；跌幅与持仓按主题同类比较", "period": f"截至{as_of}"},
         "dimensions": dimensions, "dataDates": {"nav": as_of, "holdings": bundle["holding_date"],
                                                  "fees": bundle["data_dates"]["fees"]},
-        "limitations": ["同指数样本较少，名次变化可能明显影响分数。", "基准跌幅按官方指数日线及合同权重复算，持仓采用同期季报。"],
+        "limitations": ["同指数样本较少，名次变化可能明显影响分数。",
+                        "基准跌幅按官方指数日线及合同权重复算，持仓采用同期季报。"],
         "scoreCoverage": {"pointWeight": calculated["point_weight"], "intervalWeight": "0",
                           "missingWeight": str(100 - int(calculated["point_weight"])),
                           "pointDimensions": sum(row["state"] == "当期" for row in calculated["dimensions"].values()),

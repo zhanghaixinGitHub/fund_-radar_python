@@ -1,6 +1,89 @@
-"""从当前评分所用原件重做清单验收，保留数据日期、原件与实际读回。"""
+"""先读已登记的同月原件，再独立计算、读回。旧批次仍可核对其绑定的来源版本。"""
 
 from datetime import date
+
+from app.services.fund_f03_rating import CODES, plan_rating, prepare_rating
+
+
+def raw_input(code, day, *, dossier_ref, root, frozen_at):
+    """按给定原件清单摘要读取未发布的资料。没有评分批次也能使用原有五类原件核验入口。"""
+    from app.services.fund_rating_pipeline import _load
+    from app.services.fund_rating_reviewed_snapshot import BASIS, _case, validate_sources
+
+    plan = plan_rating(code, day)
+    dossier = _load(root, dossier_ref)
+    if dossier.get("basis") != BASIS or len(dossier.get("entries", [])) != 1:
+        raise ValueError("RATING_RAW_DOSSIER_REQUIRED")
+    entry = dossier["entries"][0]
+    if entry["fund_code"] != code or entry["share_class"] != "C":
+        raise ValueError("RATING_RAW_SCOPE")
+    bundle = dict(entry, basis=BASIS, reviewed_document=_case(
+        _load(root, entry["research_archive"]), code, entry["research_format"]))
+    record = dict(batch_id=None, as_of=entry["as_of_date"], raw_input_id=dossier_ref["sha256"], bundle=bundle)
+    if dated_scoring_input(record, code, plan["as_of"]) is None:
+        raise ValueError("RATING_RAW_MONTH")
+    validate_sources(bundle, frozen_at, root=root)
+    return record
+
+
+def read_published_rating(session, code, as_of, *, batch_id):
+    """仅核已经指定的批次。数据库读取与原件收集分开，不能查询最新分数替代旧月。"""
+    from sqlalchemy import text
+
+    if not batch_id or code not in CODES:
+        raise ValueError("RATING_READBACK_IDENTITY")
+    row = session.execute(text("""
+        SELECT b.batch_id, b.status, b.input_snapshot, r.status AS result_status, r.public_evidence, r.score,
+               r.valid_until, r.dimension_values, r.raw_score, m.evidence_hash
+        FROM fund_rating_batch b JOIN fund_rating_result r USING(batch_id)
+        JOIN fund_rating_member m ON m.batch_id=b.batch_id AND m.fund_code=r.fund_code
+        JOIN fund_rating_evidence e ON e.evidence_hash=m.evidence_hash AND e.fund_code=r.fund_code
+        WHERE b.batch_id=:batch AND b.as_of_date=:day AND r.fund_code=:code AND b.status='PUBLISHED'
+              AND NOT b.withdrawn AND NOT e.revoked AND m.admitted AND e.as_of_date=b.as_of_date
+    """), {"batch": batch_id, "day": date.fromisoformat(as_of), "code": code}).mappings().one_or_none()
+    if row is None:
+        return None
+    members = [item for item in row["input_snapshot"]["members"] if item["fund_code"] == code]
+    if len(members) != 1:
+        raise ValueError("RATING_READBACK_MEMBER")
+    from decimal import Decimal
+
+    from app.services.fund_rating_inputs import digest
+
+    rating = dict(row["public_evidence"], status=row["result_status"], fundCode=code, asOfDate=as_of)
+    score = Decimal(str(rating["score"])) if rating.get("score") is not None else None
+    if (score != row["score"] or not row["valid_until"] or row["batch_id"] != batch_id
+            or digest(row["input_snapshot"]) != batch_id
+            or row["evidence_hash"] != members[0]["evidence_hash"]
+            or members[0]["evidence_hash"] != digest(members[0]["bundle"])):
+        raise ValueError("RATING_READBACK_HASH")
+    return dict(batch_id=str(row["batch_id"]), status=row["status"], bundle=members[0]["bundle"], rating=rating,
+                valid_until=row["valid_until"].isoformat(), dimension_values=row["dimension_values"],
+                raw_score=row["raw_score"])
+
+
+def prepare_and_read_rating(session, code, day, *, batch_id, **options):
+    """评分入口不发起发布。提交新评分前可传空批次，只生成参考计算并保留待读回。"""
+    return prepare_rating(code, day, readback=lambda fund, as_of: (
+        read_published_rating(session, fund, as_of, batch_id=batch_id) if batch_id else None), **options)
+
+
+def supplement_inputs(state, scope, preparation):
+    """切换只影响本轮试点基金。三只基金未提供原件时保留缺口，决不退到当前发布指针。"""
+    originals, legacy = {}, []
+    if not state.get("owner_user_id"):
+        return {}, {}
+    for code in scope:
+        if preparation is None or code not in CODES:
+            legacy.append(code)
+            continue
+        try:
+            originals[code] = preparation.rating_input(state, code)
+            if not isinstance(originals[code], dict) or originals[code]["plan"]["fund_code"] != code:
+                raise ValueError("RATING_RAW_INPUT_SCOPE")
+        except (ArithmeticError, FileNotFoundError, KeyError, TypeError, ValueError) as error:
+            originals[code] = {"error": type(error).__name__}
+    return originals, published_inputs(legacy) if legacy else {}
 
 
 def published_inputs(scope):
@@ -18,7 +101,8 @@ def published_inputs(scope):
     return {
         code: {
             "batch_id": str(row["batch_id"]), "as_of": str(row["as_of_date"]),
-            "bundle": next(member["bundle"] for member in row["input_snapshot"]["members"] if member["fund_code"] == code),
+            "bundle": next(member["bundle"] for member in row["input_snapshot"]["members"]
+                           if member["fund_code"] == code),
         }
         for code, row in rows.items()
     }
@@ -32,6 +116,8 @@ def dated_scoring_input(record, code, day):
     bundle = record["bundle"]
     observed, requested = date.fromisoformat(record["as_of"]), date.fromisoformat(day)
     if bundle.get("fund_code") != code or bundle.get("as_of_date") != record["as_of"]:
+        return None
+    if code in CODES and (observed > requested or bundle.get("share_class", "C") != "C"):
         return None
     if not _period_covered(bundle, observed, requested):
         return None
@@ -145,7 +231,8 @@ def typed_fees(record, bundle, root):
             return None
         _, docs, proof = archived_documents({**inputs, "target_refs": refs}, root, "summary", "prospectus")
         terms = fee_profile(
-            docs["summary"], code=inputs["fund_code"], share_class=inputs["share_class"], legal_name=inputs["legal_name"],
+            docs["summary"], code=inputs["fund_code"], share_class=inputs["share_class"],
+            legal_name=inputs["legal_name"],
             supporting_text=docs["prospectus"], published_on=proof["summary"]["published_on"],
         )
         fees = terms["fees"]
@@ -370,7 +457,12 @@ def portfolio_originals(record, code, day):
 
 def qdii_portfolio_originals(record, code, root, inputs):
     from app.services.fund_rating_qdii_disclosure import (
-        Originals, execution, plain, portfolio, primary_binding, share_flows,
+        Originals,
+        execution,
+        plain,
+        portfolio,
+        primary_binding,
+        share_flows,
     )
 
     source = Originals(inputs, root)

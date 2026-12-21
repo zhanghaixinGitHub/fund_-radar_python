@@ -36,10 +36,12 @@ def _link(folder, path, label):
     return f"[{label}]({quote(Path(relpath(path, folder)).as_posix(), safe='/:')})"
 
 
-def operation_item(lines, number, label, source, requirement, *, folder, key, tasks, receipt, timing):
+def operation_item(lines, number, label, source, requirement, *, folder, key, tasks, receipt, timing, frequency=None):
     anchor = f"material-{number}"
     lines.append(f'- **{label}** <a id="{anchor}"></a>')
     lines.append(f"  - **本轮状态**　{_operation_status(folder, key, tasks, receipt)}")
+    if frequency:
+        lines.append(f"  - **复查频率**　{frequency}。")
     if timing:
         lines.append(f"  - **本轮取数时间**　{_timing_text(timing)}")
     lines.append(f"  - **查询来源**　{_text(source) or '待核实'}。")

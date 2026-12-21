@@ -60,11 +60,19 @@ class MarketCompanyCollector:
             if (
                 cached.get("rows")
                 and current < datetime.fromisoformat(cached["expires_at"])
-                and current - datetime.fromisoformat(cached["received_at"]) < cache_age
+                and timedelta(0) <= current - datetime.fromisoformat(cached["received_at"]) < cache_age
             ):
                 raw = source_bytes(self.root / cached["file"])
                 if content_digest(raw) != cached["sha256"]:
                     raise ValueError("MARKET_COMPANY_SOURCE_HASH")
+                # 新版缓存沿用原收取时间，避免每次读回都改变资料版本。
+                # 旧行情只在本次返回值标注核实时间，不回写旧回执或补造收取时间。
+                if api == "daily" and "request_started_at" not in cached:
+                    verified = now()
+                    if verified < current:
+                        raise ValueError("MARKET_COMPANY_CLOCK_REVERSED")
+                    cached = {**cached, "legacy_pre_request_at": cached["received_at"],
+                              "received_at": None, "cache_verified_at": verified.isoformat()}
                 if api == "daily":
                     self._daily_cache = (key, cached["rows"], cached)
                 return cached["rows"], cached
@@ -78,12 +86,16 @@ class MarketCompanyCollector:
         time.sleep(max(0, 0.45 - (time.monotonic() - self.last)))
         self.last = time.monotonic()
         self.count += 1
+        started = now()
         response = self.client.post(
             settings.tushare_api_url,
             json={"api_name": api, "token": token, "params": params, "fields": ",".join(_FIELDS[api])},
         )
         response.raise_for_status()
         raw = response.content
+        received = now()
+        if started < current or received < started:
+            raise ValueError("MARKET_COMPANY_CLOCK_REVERSED")
         if len(raw) > 8_000_000:
             raise ValueError("MARKET_COMPANY_SOURCE_SIZE")
         value = response.json()
@@ -111,7 +123,8 @@ class MarketCompanyCollector:
             "sha256": sha,
             "api": api,
             "params": params,
-            "received_at": current.isoformat(),
+            "request_started_at": started.isoformat(),
+            "received_at": received.isoformat(),
             "expires_at": (current + timedelta(days=self.source["retention_days"])).isoformat(),
             "rows": rows,
         }
@@ -148,14 +161,15 @@ class MarketCompanyCollector:
             try:
                 params = {"trade_date": end.strftime("%Y%m%d")} if api == "daily" else {"ts_code": code}
                 rows, receipt = self.query(api, params)
+                source = {k: receipt[k] for k in ("file", "sha256", "api", "received_at", "expires_at")}
+                for key in ("request_started_at", "legacy_pre_request_at", "cache_verified_at"):
+                    if key in receipt:
+                        source[key] = receipt[key]
                 value["attempts"].append(
                     {
                         "api": api,
                         "rows": len(rows),
-                        "receipt": {
-                            key: receipt[key]
-                            for key in ("file", "sha256", "api", "params", "received_at", "expires_at")
-                        },
+                        "receipt": {**source, "params": receipt["params"]},
                     }
                 )
                 own = [row for row in rows if row["ts_code"] == code]
@@ -183,7 +197,7 @@ class MarketCompanyCollector:
                     if not own:
                         raise ValueError("MARKET_COMPANY_FINANCIALS_MISSING")
                     value["financials"][api] = own
-                value["sources"].append({k: receipt[k] for k in ("file", "sha256", "api", "received_at", "expires_at")})
+                value["sources"].append(source)
             except (ValueError, OSError, httpx.HTTPError, KeyError, InvalidOperation) as error:
                 value["gaps"].append(f"{api}：{type(error).__name__}")
                 value["errors"].append(

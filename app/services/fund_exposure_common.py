@@ -23,11 +23,11 @@ def now() -> datetime:
 
 def save(path: Path, value, *, replace: bool = False, share_materials=None) -> str:
     """JSON 同时保存内容哈希；默认只创建，运行状态才允许原子替换。"""
-    # 新冻结输入恢复原有完整JSON文件；旧压缩包仍由read/unpack兼容，不补建或删除旧内容。
+    # 新资料包依据目录和开关选择存法，业务摘要始终取还原后的原值。
     from app.services.shared_material_packages import enabled, pack_package
 
     original_hash = digest(value)
-    share = enabled(path) if share_materials is None else share_materials
+    share = enabled(path, value=value) if share_materials is None else share_materials
     stored = pack_package(value) if share else value
     stored_hash = original_hash if stored is value else digest(stored)
     raw = canonical({"hash": stored_hash, "payload": stored}).encode("utf-8")
@@ -54,10 +54,14 @@ def _publish(path: Path, raw: bytes, *, replace=False):
         return
     # 路径更深的D盘工作区仍可原子保存长文件名；旧C盘别名只映射到D盘，不在C盘新建文件。
     path = physical_path(path)
+    from app.services import daily_shared_metrics as metrics
+
     temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    stream = temporary.open("xb")
     try:
-        with temporary.open("xb") as stream:
+        with stream:
             stream.write(raw)
+        metrics.staged(temporary, len(raw))
         if replace:
             os.replace(temporary, path)
         else:
@@ -65,6 +69,7 @@ def _publish(path: Path, raw: bytes, *, replace=False):
             os.link(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+        metrics.unstaged(temporary)
     from app.services.material_content import persist_written
 
     persist_written(path, raw)

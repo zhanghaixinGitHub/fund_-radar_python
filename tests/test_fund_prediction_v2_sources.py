@@ -13,7 +13,7 @@ from app.services import daily_shared_inputs as shared
 from app.services import prediction_trial_v2 as trial
 from app.services.direction_1d_protocol import digest
 from app.services.fund_comprehensive_materials import checked_documents
-from app.services.fund_exposure_common import read
+from app.services.fund_exposure_common import read, save
 from app.services.fund_materials_store import versioned_save
 from app.services.fund_prediction_gold_recovery import overnight_observation
 from app.services.prediction_contract import PredictionFailure
@@ -189,6 +189,157 @@ def test_same_shared_object_published_once_by_concurrent_writers(tmp_path, monke
     assert shared.load_data(identities.pop()) == data
     assert len(list(root.rglob("*.json"))) == 3
     assert not list(root.rglob("*.tmp"))
+
+
+def _single_state(code):
+    return {"checked_at": "2026-12-16T07:01:00+08:00", "owner_user_id": "owner", "supplement_run_id": "old",
+            "scope": [code], "scope_selection": {"policy": "SINGLE_HOLDING", "fund_code": code},
+            "window": {**WINDOW, "deadline_at": "2026-12-17T00:00:00+08:00"}}
+
+
+def test_daily_shared_rejects_inconsistent_run_receipts(tmp_path, monkeypatch):
+    code = "008888"
+    run = tmp_path / ".local-runs" / ("daily-prediction-20261216-fund-" + code)
+    monkeypatch.setattr(shared, "PROJECT", tmp_path)
+    state = _single_state(code)
+    state["scope_selection"]["ranked"] = [{"fund_code": code}]
+    state["scope_hash"] = digest([code])
+    monkeypatch.setattr(shared, "_binding", lambda path: current)
+    current = state
+    assert shared.enabled_for(run)
+    current = {**state, "supplement_run_id": None, "batch": {"job_id": "old"}}
+    assert shared.enabled_for(run)
+    for change in ({"scope_selection": {**state["scope_selection"], "ranked": []}},
+                   {"scope_hash": digest(["002112"])}, {"window": {}},
+                   {"supplement_run_id": None}, {"supplement_run_id": None, "batch": "invalid"}):
+        current = {**state, **change}
+        with pytest.raises(ValueError, match="DAILY_SHARED_RUN_REJECTED"):
+            shared.enabled_for(run, strict=True)
+
+
+def test_daily_shared_rejects_wrong_row_identity_even_if_data_matches(tmp_path, monkeypatch):
+    monkeypatch.setattr(shared, "STORE_ROOT", tmp_path / "objects")
+    row = {"id": "small", "source": "original"}
+    data = {"documents": [row]}
+    legacy = shared.store_data(data, pack_small=False)
+    packed = shared.store_data(data, pack_small=True)
+    assert shared.load_data(legacy) == shared.load_data(packed) == data
+    # 伪造的组和清单各自的文件摘要均正确，原业务数据也相等，但组内的行号属于另一条记录。
+    manifest = shared.get_object(packed)
+    wrong = digest({"id": "other"})
+    manifest["sections"]["documents"] = {
+        "list": ["~" + wrong],
+        "blocks": {wrong[:2]: shared.put_object({wrong: row})},
+    }
+    with pytest.raises(ValueError, match="DAILY_SHARED_INPUT_BLOCK_CHANGED"):
+        shared.load_data(shared.put_object(manifest))
+
+
+def test_daily_shared_routes_and_authorized_rerun(tmp_path, monkeypatch):
+    from app.services.fund_daily_budget import INDEPENDENT_RERUN_TICKET
+
+    monkeypatch.setattr(shared, "PROJECT", tmp_path)
+    monkeypatch.setattr(shared, "STORE_ROOT", tmp_path / "objects")
+    root = tmp_path / ".local-runs"
+    for name in ("20261127", "20261216-target-20261217"):
+        assert shared.enabled_for(root / ("daily-prediction-" + name))
+    for name in ("20261126", "20260230", "20261216-target-20261301", "20261216-fund-008888-backup",
+                 "20261216-fund-123456", "20261216-fund-00888", "20261216-fund-008888-retry-20261216T114422"):
+        assert not shared.enabled_for(root / ("daily-prediction-" + name))
+    for code in ("002112", "008888", "017437"):
+        run = root / ("daily-prediction-20261216-fund-" + code)
+        state = _single_state(code)
+        save(run / "run.json", state)
+        path = run / "worker-evidence" / code / "material.json"
+        assert shared.enabled_for(path, funds=[code], owner_hash=digest("owner"), window=state["window"])
+        assert not shared.enabled_for(path, funds=["123456"])
+        assert not shared.enabled_for(path, owner_hash=digest("other"))
+        assert not shared.enabled_for(path, window={})
+        assert not shared.enabled_for(run / "analysis" / "123456")
+        assert not shared.enabled_for(run / ".." / run.name)
+        assert not shared.enabled_for(tmp_path / run.name)
+        save(path, {"fund_code": code, "documents": [{"id": "one"}]})
+        assert read(path, resolve_shared=False)["storage_format"] == "SHARED_FUND_MATERIALS_V1"
+        with pytest.raises(ValueError, match="DAILY_SHARED_RUN_REJECTED"):
+            save(path.with_name("wrong.json"), {"fund_code": "123456", "documents": [{"id": "wrong"}]})
+    retry = root / (run.name + "-retry-20261216T082700")
+    rerun_state = {**state, "supplement_run_id": "new"}
+    save(retry / "run.json", rerun_state)
+    ticket = {"mode": "AUTHORIZED_INDEPENDENT_RERUN", "run_dir": str(retry), "source_run_dir": str(run),
+              "thread_id": "original", "armed_at": "2026-12-16T08:27:00+08:00", "fund_code": code,
+              "window_deadline_at": state["window"]["deadline_at"]}
+    save(retry / INDEPENDENT_RERUN_TICKET, ticket)
+    assert not shared.enabled_for(retry)
+    gate = root / "daily-recovery" / "funds" / code / "armed.json"
+    active = {**ticket, "enabled": True, "day": "2026-12-16", "independent_rerun": True,
+              "identity": {"job_id": "new", "window": state["window"], "scope": [code],
+                           "owner_hash": digest("owner"), "day": "2026-12-16"}}
+    save(gate, active)
+    assert shared.enabled_for(retry / "analysis" / code)
+    for change in ({"thread_id": "other"}, {"fund_code": "008888"}, {"source_run_dir": str(tmp_path)},
+                   {"window_deadline_at": "2026-12-18T00:00:00+08:00"}, {"run_dir": str(run)}):
+        save(retry / INDEPENDENT_RERUN_TICKET, {**ticket, **change}, replace=True)
+        assert not shared.enabled_for(retry)
+    save(retry / INDEPENDENT_RERUN_TICKET, ticket, replace=True)
+    save(retry / "run.json", state, replace=True)
+    assert not shared.enabled_for(retry)
+    save(retry / "run.json", {**rerun_state, "owner_user_id": "other"}, replace=True)
+    assert not shared.enabled_for(retry)
+
+
+def test_single_run_four_periods_roundtrip_rollback_and_faults(tmp_path, monkeypatch, isolated, caplog):
+    inventory, data, handoff = isolated
+    code = "008888"
+    run = tmp_path / ".local-runs" / ("daily-prediction-20261216-fund-" + code)
+    monkeypatch.setattr(shared, "PROJECT", tmp_path)
+    monkeypatch.setattr(shared, "STORE_ROOT", tmp_path / "objects")
+    state = _single_state(code)
+    monkeypatch.setattr(command, "window", lambda at: state["window"])
+    save(run / "run.json", state)
+    inventory.update(scope=[code], profiles=[{"fund_code": code}])
+    material = {"fund_code": code, "documents": [{"id": "one", "body": "组合同版正文" * 850}, {"id": "small"}]}
+    save(Path(handoff["materials_path"]), material, replace=True)
+    handoff["materials_hash"] = digest(material)
+    data.update(**material, materials_hash=digest(material), window=state["window"])
+
+    def freeze(label):
+        directory = run / "analysis" / code / label
+        result = command.freeze_sources(directory, holdings_provider=lambda: inventory, clock=AT)
+        assert result["frozen_count"] == 1
+        return [directory / "funds" / code / period / "input.json" for period in trial.HORIZONS]
+
+    refs = freeze("shared")
+    raw = [read(path, resolve_shared=False) for path in refs]
+    assert len({item["manifest"] for item in raw}) == 1
+    assert len({item["packet"]["input_hash"] for item in raw}) == 4
+    # 资料包和冻结输入共用同一份小记录分组，无须逐条重复保存。
+    from app.services.shared_material_packages import pack_package
+
+    before = set(shared.STORE_ROOT.rglob("*.json"))
+    materials_manifest = pack_package(material)["manifest"]
+    frozen_rows = shared.get_object(raw[0]["manifest"])["sections"]["documents"]
+    assert frozen_rows["blocks"] and frozen_rows == shared.get_object(materials_manifest)["sections"]["documents"]
+    assert set(shared.STORE_ROOT.rglob("*.json")) - before == {shared.object_path(materials_manifest)}
+    objects = list(shared.STORE_ROOT.rglob("*.json"))
+    monkeypatch.setenv("FUND_DAILY_SHARED_WRITES", "0")
+    full = freeze("legacy")
+    assert "DAILY_SHARED_WRITES_DISABLED" in caplog.text
+    assert sum(p.stat().st_size for p in objects + refs) < sum(p.stat().st_size for p in full)
+    for ref, original in zip(refs, full, strict=True):
+        assert read(ref) == read(original, resolve_shared=False)
+        assert digest(read(ref)) == digest(read(original))
+    manifest = raw[0]["manifest"]
+    body = shared.object_path(digest(material["documents"][0]["body"]))
+    body.unlink()
+    with pytest.raises(FileNotFoundError):
+        shared.save_packet(run / "invalid.json", read(full[0]), manifest)
+    assert not (run / "invalid.json").exists()
+    with pytest.raises(FileNotFoundError):
+        read(refs[1])
+    body.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="DAILY_SHARED_INPUT_OBJECT_CHANGED"):
+        shared.put_object(material["documents"][0]["body"])
+    assert read(full[0])["input"]["fund_code"] == code
 
 
 def test_baseline_gap_is_not_promoted_to_source_ready(tmp_path, isolated):

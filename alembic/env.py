@@ -8,7 +8,7 @@ from app.core.config import get_settings
 from app.db.base import Base
 
 config = context.config
-if config.config_file_name is not None:
+if config.config_file_name is not None and "connection" not in config.attributes:
     fileConfig(config.config_file_name)
 
 config.set_main_option("sqlalchemy.url", get_settings().ai_database_url)
@@ -30,6 +30,13 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """使用配置中的 SQLAlchemy 引擎建立连接后执行迁移。"""
     from sqlalchemy import engine_from_config, pool
+
+    # 允许部署前在调用方事务里演练同一条迁移并完整回滚。
+    if "connection" in config.attributes:
+        context.configure(connection=config.attributes["connection"], target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+        return
 
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),

@@ -1045,8 +1045,14 @@ def verify_result(result: RatingResult, batch: RatingBatch, *, replay: bool = Tr
         != (_number(calculated["score"]) if calculated["score"] is not None else None)
         or result.grade is not None
         or result.dimension_values != expected
-        or result.public_evidence != public_evidence(bundle, calculated)
     ):
+        raise ValueError("RATING_SNAPSHOT_RESULT_MISMATCH")
+    public = public_evidence(bundle, calculated)
+    if (is_chip and result.fund_code == chip.CODE and getattr(batch, "status", None) == "PUBLISHED"
+            and result.public_evidence != public):
+        # 只有已发布历史允许比对原摘要模板。新发布在 COMPLETE 阶段必须与现行输出完全相同。
+        public = {**public, "summary": chip.historical_summary(bundle, calculated)}
+    if result.public_evidence != public or (is_chip and digest(result.public_evidence) != digest(public)):
         raise ValueError("RATING_SNAPSHOT_RESULT_MISMATCH")
 
 

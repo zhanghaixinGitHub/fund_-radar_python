@@ -130,14 +130,16 @@ def test_manual_dividend_verification_advances_only_on_success_in_same_transacti
         return worker._sync_detail_funds(
             ("002112.OF",),
             sync_type="MARKET_DETAIL_DIVIDEND",
-            fetch=lambda _: [],
+            fetch=lambda _: list(records),
             normalize=lambda *_: (records, invalid),
             write=write,
         )
 
     assert run(invalid=1).status == "FAILED"
     assert c.execute(text("SELECT count(*) FROM simulation_market_refresh")).scalar() == 0
-    assert run().status == "SUCCEEDED"  # 来源明确无分红，也构成已核验的证据。
+    assert run().status == "FAILED"  # 仅空表，不能据此认定整个持有期均无分红。
+    assert c.execute(text("SELECT count(*) FROM simulation_market_refresh")).scalar() == 0
+    assert run(records=(1,)).status == "SUCCEEDED"
     verified = c.execute(text("SELECT dividends_verified_at FROM simulation_market_refresh")).scalar()
     assert verified is not None and revision_of(snapshot(c, "SIMULATION")) != first
 

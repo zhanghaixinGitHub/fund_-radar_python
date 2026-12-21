@@ -7,8 +7,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from app.core.config import get_settings
-from app.services.direction_1d_protocol import digest
+from app.services.direction_1d_protocol import calendar, digest
 from app.services.fund_exposure_common import now, read
+from app.services.fund_exposure_quotes import published_quote_end
 from app.services.fund_materials import snapshot
 from app.services.fund_materials_store import versioned_save
 from app.services.fund_workflow_materials import receipt_path, workflow_root
@@ -260,8 +261,11 @@ def recover(code, output, window, *, collector=None, missing_fields=None):
     candidate = normalized_materials(material)
     from app.services.fund_prediction_market_recovery import refresh as refresh_market
 
+    # 午夜批次只请求信息截点前已有的收盘；base_nav_date 是待预测估值日，
+    # 不能将它误作已发布的市场报价日。
+    published_market_date = published_quote_end(calendar()[0], now())
     market_receipts = (
-        refresh_market(candidate, window["base_nav_date"], **quote_scope) if legacy or symbols else []
+        refresh_market(candidate, published_market_date.isoformat(), **quote_scope) if legacy or symbols else []
     )
     from app.services.fund_prediction_bond_recovery import refresh as refresh_bonds
 
@@ -295,11 +299,21 @@ def recover(code, output, window, *, collector=None, missing_fields=None):
     shared_company_receipt = refresh_company_originals(candidate, root=root, checked_at=now()) if legacy else None
     required = {h["stockCode"] for h in latest.get("holdings", [])} | set(companies)
     required |= {h["stockCode"] for r in target_reports for h in r.get("report", {}).get("holdings", [])}
+    scope_audit = {}
     if not legacy:
         required &= symbols
+    elif code == "008888":
+        from app.services import fund_008888_daily_scope as chip
+
+        if chip.active(code, window):
+            historical, scope_audit = chip.recovery(output.parents[1], window, candidate, latest, target_reports)
+            required -= historical
     receipts = []
     own_collector = collector is None
     collector = collector or MarketCompanyCollector(root)
+    # 午夜批次只能使用信息截点前已经收盘并通常已公布的行情。预测窗口的
+    # base_nav_date 是待预测估值日，不能把它误作可取得的当日收盘日。
+    quote_date = published_quote_end(calendar()[0], now())
     try:
         for security in sorted(required):
             existing = companies.get(security, {})
@@ -338,15 +352,15 @@ def recover(code, output, window, *, collector=None, missing_fields=None):
             # 本基金原报告代码决定市场；不把港股代码猜成A股，也不借用别的基金权重。
             value = (
                 (collector.company(security) if legacy
-                 else collector.company(security, quote_date=date.fromisoformat(window["base_nav_date"])))
+                 else collector.company(security, quote_date=quote_date))
                 if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", security)
                 else {"code": security, "gaps": ["需按本证券真实市场补充行情及经营原文"], "sources": []}
             )
             quote = value.get("quote") or {}
-            if security in companies and quote.get("date") == window["base_nav_date"]:
+            if security in companies and quote.get("date") == quote_date.isoformat():
                 source = next((r for r in value["sources"] if r.get("api") == "daily"), None)
                 if source and quote.get("pre_close") is not None:
-                    ref = "daily-quote:" + security + ":" + window["base_nav_date"]
+                    ref = "daily-quote:" + security + ":" + quote_date.isoformat()
                     body = json.dumps(quote, ensure_ascii=False)
                     document = {
                         "id": ref,
@@ -356,8 +370,9 @@ def recover(code, output, window, *, collector=None, missing_fields=None):
                         "body": body,
                         "body_hash": digest(body),
                         "body_scope": "VERIFIED_SOURCE_TRANSFORM",
-                        "published_date": window["base_nav_date"],
-                        "available_at": source["received_at"],
+                        "published_date": quote_date.isoformat(),
+                        # 旧行情回执只有请求前时间，复用时至多能证明本次原件核实后已可见。
+                        "available_at": source["received_at"] or source["cache_verified_at"],
                         "codes": [code],
                         "raw_path": str((root / source["file"]).resolve()),
                         "raw_sha256": source["sha256"],
@@ -412,6 +427,7 @@ def recover(code, output, window, *, collector=None, missing_fields=None):
         "gold_recovery": gold_receipt,
         "latest_report": latest,
         "securities": sorted(required),
+        **scope_audit,
         "company_attempts": receipts,
         "shared_company_originals": shared_company_receipt,
         "market_attempts": market_receipts,

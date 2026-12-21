@@ -10,6 +10,7 @@ import httpx
 from app.core.config import get_settings
 from app.services.direction_1d_protocol import digest
 from app.services.direction_1d_protocol import window as close_window
+from app.services.fund_daily_budget import assert_daily_budget
 from app.services.fund_daily_prediction import TERMINAL, supplement_run_id
 from app.services.fund_exposure_common import now, read
 from app.services.fund_materials_store import versioned_save
@@ -23,7 +24,8 @@ class LocalDailyBackend:
     """逐基金补件与正式结果读回；旧运行可查询已登记的同步作业。"""
 
     def __init__(self, directory, core=Path(r"D:\Project-FullStack\workSpace01\02-java"), *,
-                 top_holdings=False, single_fund=None):
+                 top_holdings=False, single_fund=None, preparation=None):
+        self.preparation = preparation
         self.directory, self.core = Path(directory), core
         self.active_block_file = None
         self.top_holdings = top_holdings
@@ -38,6 +40,8 @@ class LocalDailyBackend:
         self.base = "http://127.0.0.1:8000/internal/v1/funds/sync-jobs"
 
     def close(self):
+        if getattr(self, "_owns_preparation", False):
+            self.preparation.close()
         self.client.close()
         if hasattr(self, "collector"):
             self.collector.close()
@@ -95,22 +99,29 @@ class LocalDailyBackend:
         return prepare_monthly(scope, self.directory)
 
     def refresh_scheduled_market(self, scope):
+        if getattr(self, "preparation", None) is not None:
+            return self.preparation.prepare_market(scope, self.directory)
+
         from datetime import timedelta
 
         from app.services.simulation_market import read_market, refresh_market, validate_registered_codes
 
         checked_at = now()
         codes = validate_registered_codes(tuple(scope))
+        assert_daily_budget(self.directory, now())
         refresh_market(codes)
         items = []
         for code in codes:
             market = read_market(code, checked_at.date() - timedelta(days=14), checked_at.date())
             nav_dates = sorted(nav.nav_date for nav in market.navs) if market else []
+            dividend_at = market.dividends_verified_at if market else None
             items.append({
                 "fund_code": code,
                 "status": market.refresh_status if market else "NOT_FOUND",
                 "source": market.source if market else None,
                 "latest_nav_date": nav_dates[-1].isoformat() if nav_dates else None,
+                "dividends_verified_at": dividend_at.isoformat() if dividend_at else None,
+                "read_back_at": now().isoformat(),
                 "nav_dates": [value.isoformat() for value in nav_dates],
                 "message": market.refresh_message if market else "未找到基金。",
             })
@@ -120,6 +131,7 @@ class LocalDailyBackend:
             "status": "SUCCEEDED" if all(item["status"] == "SUCCEEDED" for item in items) else "PARTIAL_SUCCESS",
             "items": items,
         }
+        assert_daily_budget(self.directory, now())
         versioned_save(self.directory / "simulation-market-refresh.json", result)
         return result
 
@@ -187,6 +199,33 @@ class LocalDailyBackend:
                 return False
         return True
 
+    def _rating_notice_current(self, code, news, notice, state):
+        """本轮已独立查变的同版公告，按当日实际核验范围判断，不改存档日期。"""
+        at = now()
+        if code != "008888" or not (notice or {}).get("auto_receipt"):
+            return news.get("coverage", {}).get("end", "") >= str(at.date())
+
+        from app.services.fund_008888_auto_receipts import FIRST, MARKER
+        from app.services.fund_daily_scope import single_run_name
+        from app.services.fund_f03_preparation import scope_of
+        from app.services.fund_ready_notices import coverage
+
+        # 隔离演练、旧批次和未绑定的目录都不能提供正式评分的查变凭据。
+        if (not state or not state.get(MARKER) or str(at.date()) < FIRST
+                or self.directory != PROJECT / ".local-runs" / single_run_name(at, code)
+                or state.get("scheduled_market_refresh", {}).get("formal") is False
+                or not isinstance(news.get("candidate_events"), list)):
+            return False
+        scope = scope_of(state)
+        if (scope.fund_code != code or scope.cutoff[:10] != str(at.date())
+                or getattr(self.preparation, "scope", None) != scope):
+            return False
+        # 与预测共用逐份原文、目录及回执复验。事项是否影响评分仍由 pending_events 独立决定。
+        proof = coverage(scope, notice, directory=self.directory)
+        return bool(proof and proof.get("catalog_basis") == "CURRENT_RESPONSE_MATCHED_ARCHIVE"
+                    and proof["coverage"]["end"] == str(at.date())
+                    and read(workflow_root() / "news/funds" / (code + ".json")) == news)
+
     def advice(self, state, final):
         from datetime import date, timedelta
 
@@ -215,7 +254,14 @@ class LocalDailyBackend:
             if rating.get("status") != "SCORED":
                 pending.append({"step": "COMPLETE_RATING", "status": rating.get("status", "UNAVAILABLE")})
             dependencies[code] = pending
+        execution = None
+        if getattr(self, "preparation", None) is not None:
+            execution = self.preparation.execution(state)
+            if execution["status"] != "VERIFIED":
+                dependencies[execution["code"]].append({"step": "EXECUTION_CONDITIONS", "status": "PENDING"})
         receipt = generate_advice(self, state["scope"], dependencies)
+        if execution is not None:
+            receipt["f03_execution"] = dict(execution, receipt_hash=digest(execution))
         for item in receipt["items"]:
             item["checklist_current_predictions"] = item["read_back"] and item["fund_code"] in dated_predictions
         return receipt
@@ -289,11 +335,12 @@ class LocalDailyBackend:
                     if (news.get("status") == "SUCCEEDED"
                         or self._notice_failures_reviewed(news, checked_notices.get(code)))
                     and news.get("catalog_complete")
-                    and news.get("coverage", {}).get("end", "") >= str(now().date())
+                    and self._rating_notice_current(code, news, checked_notices.get(code), state)
                     and (state is None or code in checked_notices)
                     else "FAILED"
                 )
                 item["candidate_events"] = pending_events(news.get("candidate_events", []))
+            assert_daily_budget(self.directory, now())
             result = workflow.ratings(lambda *args: None)
             # 正式查询独立读回；不得把更新器返回值当作列表已显示。
             result["scope"] = sorted(codes)
@@ -611,12 +658,21 @@ class LocalDailyBackend:
             rows = profiles(connection, scope) if scope else []
         if {row["fund_code"] for row in rows} != set(scope):
             raise ValueError("DAILY_HOLDING_PROFILE_MISSING")
-        return save_profiles(self.directory, rows)
+        return save_profiles(self.directory, rows, window=self.window)
+
+    def connect_research(self, state):
+        from app.services.fund_ready_runtime import connect
+
+        if getattr(self, "preparation", None) is None:
+            self.preparation = connect(self, state)
+            self._owns_preparation = self.preparation is not None
+        return self.preparation
 
     def supplements(self, state, profiles):
         from app.services.fund_daily_supplements import DailySupplements
 
-        return DailySupplements(self.directory, state, profiles)
+        self.connect_research(state)
+        return DailySupplements(self.directory, state, profiles, preparation=getattr(self, "preparation", None))
 
     def approve(self, code, review):
         from app.services import fund_daily_prediction_v2 as v2
@@ -795,9 +851,16 @@ class LocalDailyBackend:
                 raise ValueError("V2_CURRENT_MATERIALS_REQUIRED")
             # 零点窗口按已见证据版本重审。旧窗口仍把正式基准净值版本纳入身份。
             nav_hash = self.nav_input_hash(code)
+            assert_daily_budget(self.directory, now())
             packet = v2.freeze_request(folder, self.owner, code, horizon, self.window, handoff, nav_input_hash=nav_hash)
             from app.services.fund_daily_review import prepare_daily_review
 
+            assert_daily_budget(self.directory, now())
+            if getattr(self, "preparation", None) is not None:
+                if hasattr(self.preparation, "prepare_review"):
+                    return self.preparation.prepare_review(code, packet)
+                return prepare_daily_review(self.directory, packet, research=self.preparation.review_plan(code),
+                                            shadow=getattr(self.preparation, "shadow", None))
             return prepare_daily_review(self.directory, packet)
 
         from app.services import comprehensive_multi_prediction as multi
@@ -820,6 +883,7 @@ class LocalDailyBackend:
             if path.exists():
                 packet = read(path)
                 return {"path": str(path), "directory": str(folder), "input_hash": packet["input_hash"]}
+        assert_daily_budget(self.directory, now())
         result = (
             freeze_packet(folder, code, Path(handoff["materials_path"]))
             if horizon == "T1"
@@ -834,8 +898,10 @@ class LocalDailyBackend:
         if v2.adoption() is not None:
             if code not in owner_scope(self.settings, owner):
                 raise ValueError("OWNER_REMOVED_BEFORE_SAVE")
+            assert_daily_budget(self.directory, now())
             receipt = v2.import_reviewed_trial(
-                folder, owner, code, horizon, current_window, self.materials_input_hashes.get(code)
+                folder, owner, code, horizon, current_window, self.materials_input_hashes.get(code),
+                daily_directory=self.directory,
             )
             self.records = [r for r in self.records if r["fund_code"] != code] + v2.saved_records(
                 owner, [code], current_window["target_nav_date"]
@@ -848,6 +914,7 @@ class LocalDailyBackend:
 
         if code not in owner_scope(self.settings, owner):
             raise ValueError("OWNER_REMOVED_BEFORE_SAVE")
+        assert_daily_budget(self.directory, now())
         receipt_path = folder / "import-receipt.json"
         if receipt_path.exists():
             receipt = read(receipt_path)
@@ -857,13 +924,16 @@ class LocalDailyBackend:
                 if horizon == "T1"
                 else multi.import_review(folder / "input.json", folder / "review.json")
             )
+            assert_daily_budget(self.directory, now())
             versioned_save(receipt_path, receipt)
+        assert_daily_budget(self.directory, now())
         if horizon == "T1":
             archived = self.archive_one_day(code, owner, current_window["target_nav_date"], folder)
         else:
             archived = archive_multi(
                 self.core, self.settings, owner, code, receipt["prediction_id"], current_window["target_nav_date"]
             )
+        assert_daily_budget(self.directory, now())
         versioned_save(folder / "owner-archive.json", archived)
         from app.commands.fund_prediction_followthrough import saved_records
 

@@ -55,6 +55,13 @@ def select_revision(connection, data, deadline):
     )
     value_hash = digest(data)
     if previous and previous["input_identity"] == value_hash:
+        # 只允许同一份原始输入复用结果；历史版本损坏时不能改写或冒充一次更正。
+        from app.services.fund_prediction_snapshot_compat import check_reuse
+
+        try:
+            check_reuse(previous["identity_payload"], value_hash, data)
+        except (KeyError, TypeError, IndexError, AttributeError, ValueError, FileNotFoundError) as exc:
+            raise ValueError("REVISION_INPUT_HASH_MISMATCH") from exc
         if previous["result"]:
             verify_result(previous["result"], previous["revision_sequence"], value_hash)
         return dict(previous)

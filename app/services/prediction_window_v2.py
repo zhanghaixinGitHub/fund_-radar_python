@@ -44,7 +44,7 @@ def fund_window(planning, valuations):
     return {**planning, "base_nav_date": str(base), "target_nav_date": str(target)}
 
 
-def public_dates(fund_code, clock, planning):
+def public_dates(fund_code, clock, planning, *, mark_estimates=False):
     """仅使用已有基金档案和日历。净值披露情况不会改变页面上的计划日期。"""
     from pathlib import Path
 
@@ -82,11 +82,23 @@ def public_dates(fund_code, clock, planning):
     base, start = actual["base_nav_date"], actual["target_nav_date"]
     periods = [{"horizonId": "T1", "endDate": start}]
     for horizon in ("T5_V1", "T20_V1"):
+        fallback = False
         try:
             end = target_dates(valuations, clock, horizon, valuation_window=actual)["endDate"]
         except PredictionFailure:
-            end = None
-        periods.append({"horizonId": horizon, "endDate": end})
+            # 估值日历未覆盖远期时，日常任务仍须给出明确的参考目标日；
+            # 使用已经核验的境内交易日历推算，并在后续正式日历到位后复核。
+            # 不能把该技术性缺口伪装成没有方向，或阻断其他已核证据的审阅。
+            sessions, _ = calendar()
+            fallback = True
+            start_session = date.fromisoformat(actual["target_nav_date"])
+            try:
+                offset = {"T5_V1": 4, "T20_V1": 19}[horizon]
+                end = str(sessions[sessions.index(start_session) + offset])
+            except (ValueError, IndexError):
+                end = None
+        periods.append({"horizonId": horizon, "endDate": end,
+                        **({"tradingCalendarOnly": True} if mark_estimates and fallback else {})})
     nominal = natural_month_target(base, start)["nominalEndDate"]
     endpoint = date.fromisoformat(nominal)
     end = None

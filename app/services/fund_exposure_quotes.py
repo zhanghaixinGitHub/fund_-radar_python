@@ -59,15 +59,17 @@ def permission():
 class Provider:
     """按原权限访问公开证券行情；请求证据不保存 token，响应大小限制为 4 MB。"""
 
+    supported = frozenset({"daily", "daily_basic", "index_daily", "fund_daily", "fund_nav", "fund_share"})
+
     def __init__(self):
         self.source = permission()
         self.count = 0
         self.last = 0.0
         self.limit = initialize()["maximum_provider_requests_per_command"]
 
-    def query(self, api, params, fields):
+    def query(self, api, params, fields, *, recheck_since=None):
         if (
-            api not in {"daily", "daily_basic", "index_daily", "fund_daily", "fund_nav", "fund_share"}
+            api not in self.supported
             or api not in self.source["authorized_api_names"]
         ):
             raise ValueError("EXPOSURE_API_NOT_AUTHORIZED")
@@ -80,11 +82,17 @@ class Provider:
             refresh_recent = query_end >= (now().date() - timedelta(days=7)).strftime("%Y%m%d") and (
                 now() - datetime.fromisoformat(receipt["received_at"]) >= timedelta(minutes=30)
             )
+            # 当前批次查变不能命中截点前几分钟刚预取的首收原件。
+            if recheck_since is not None and datetime.fromisoformat(receipt["received_at"]) < recheck_since:
+                refresh_recent = True
             if datetime.fromisoformat(receipt["expires_at"]) > now() and not refresh_recent:
                 raw = _source_store.source_bytes(ROOT / receipt["file"])
                 if _source_store.content_digest(raw) != receipt["sha256"]:
                     raise ValueError("EXPOSURE_RAW_HASH_MISMATCH")
-                return json.loads(raw), receipt
+                cached = json.loads(raw)
+                # 兼容早期保留的空行情。保留原收据，允许外层在重试时刻重新请求。
+                if api != "index_daily" or cached["data"].get("items") != []:
+                    return cached, receipt
             if datetime.fromisoformat(receipt["expires_at"]) <= now():
                 raise ValueError("EXPOSURE_EVIDENCE_EXPIRED")
         if self.count >= self.limit:
@@ -118,6 +126,10 @@ class Provider:
             raise ValueError("EXPOSURE_PROVIDER_REJECTED")
         data = value.get("data") or {}
         if data.get("fields") != fields or not isinstance(data.get("items"), list) or len(data["items"]) >= 6000:
+            raise ValueError("EXPOSURE_SCHEMA_OR_TRUNCATION")
+        single_day = api in {"daily", "fund_daily"} and set(params) == {"ts_code", "trade_date"}
+        if (api == "index_daily" and data.get("has_more")) or (single_day and data.get("has_more") is not False):
+            # 被截断的响应不能成为本交易日的成功缓存，否则到期重试仍只会拿到同一残页。
             raise ValueError("EXPOSURE_SCHEMA_OR_TRUNCATION")
         sha, filename = blob(bytes(raw), "json")
         received = now()

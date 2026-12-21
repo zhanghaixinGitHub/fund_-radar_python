@@ -9,8 +9,10 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from app.services.daily_shared_freeze import check_pinned, pinned_inputs
 from app.services.daily_shared_inputs import shared_reads
 from app.services.direction_1d_protocol import digest
+from app.services.fund_daily_analysis import analysis_pass
 from app.services.fund_exposure_common import now, read, save
 from app.services.material_file_access import physical_path
 from app.services.prediction_review_v2 import policy_v2, validate_cross_horizons, validate_review_v2
@@ -114,7 +116,9 @@ def prepare_trial(directory, selection, *, holdings=None, clock=None):
     for row in entries:
         code, kind = row["fund_code"], row["source_kind"]
         path = local_path(row["source_path"])
+        hashes = pinned_inputs(selection, row, inventory["owner_hash"])
         source, data = load_source(path, kind)
+        check_pinned(hashes, "T1", source)
         if data["fund_code"] != code:
             raise ValueError("V2_SOURCE_FUND_MISMATCH")
         cutoff = data.get("as_of") or data.get("workflow_reviewed_at")
@@ -139,14 +143,17 @@ def prepare_trial(directory, selection, *, holdings=None, clock=None):
                 periods[horizon].update(status="RESOLVED", end_date=target, reason=None)
             elif horizon != "T1" and kind == "FROZEN":
                 sibling = path.parent.parent / horizon / "input.json"
-                if sibling.exists():
+                if physical_path(sibling).is_file():
                     original = read(sibling)
+                    check_pinned(hashes, horizon, original)
                     contents = original.get("input", {})
                     dates, other = contents.get("dates", {}), contents.get("data", {})
                     if (
                         original.get("format") != "CODEX_COMPREHENSIVE_MULTI_V1"
                         or digest(contents) != original.get("input_hash")
                         or other.get("fund_code") != code
+                        or hashes is not None and (contents.get("horizon_id") != horizon
+                                                  or digest(other) != source["input_hash"])
                         or dates.get("horizonId") != horizon
                         or dates.get("baseNavDate") != base
                         or dates.get("startDate") != target
@@ -171,6 +178,8 @@ def prepare_trial(directory, selection, *, holdings=None, clock=None):
                         source_hash=digest(original),
                         reason=None,
                     )
+                elif hashes is not None:
+                    raise ValueError("V2_PERIOD_ORIGINAL_MISSING")
             elif horizon == "M6_V1" and kind == "PARTIAL_MATERIALS":
                 from app.services.prediction_natural_month import natural_month_target
 
@@ -230,6 +239,7 @@ def checked_input(directory, entry):
     return packet, data
 
 
+@analysis_pass()
 def evaluate_trial(directory, reviews_file, *, holdings_provider=current_holdings, clock=None):
     """实际导入逐份审阅，先全部校验再落结果；不接受已清仓或其他账号的样本。"""
     directory = local_path(directory)
@@ -263,6 +273,8 @@ def evaluate_trial(directory, reviews_file, *, holdings_provider=current_holding
     results = []
     for packet, r in validated:
         review = r.model_dump()
+        if r.fund_analysis is None:
+            review.pop("fund_analysis", None)
         if r.estimated_target is None:
             review.pop("estimated_target")
         identity = digest({"packet": digest(packet), "review": review, "policy": manifest["policy_hash"]})

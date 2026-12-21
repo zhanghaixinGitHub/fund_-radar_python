@@ -3,13 +3,14 @@
 from collections import Counter
 from datetime import datetime
 from decimal import Decimal
-from functools import cache
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 
 from app.services.direction_1d_protocol import digest
 from app.services.fund_daily_originals import audit_supplement_originals
 from app.services.fund_daily_prediction import supplement_run_id
+from app.services.fund_daily_quality import quality_code, rating_breakdown
 from app.services.fund_daily_supplement_history import save_listing
 from app.services.fund_exposure_common import read
 from app.services.fund_materials_store import versioned_save
@@ -18,7 +19,7 @@ from app.services.prediction_window_v2 import is_midnight
 HORIZONS = {"T1", "T5_V1", "T20_V1", "M6_V1"}
 
 
-def publish_material_rows(directory, state, catalog, rows):
+def publish_material_rows(directory, state, catalog, rows, *, preserve_status=False):
     """一次锁内统一更新逐基金、总回执、待办和统计，保留全持仓范围。"""
     from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
     from app.services.fund_daily_supplements import record_supplement_summary, task_key
@@ -51,14 +52,21 @@ def publish_material_rows(directory, state, catalog, rows):
         "job_id": job, "window": window, "checked_at": state["checked_at"], "tasks": pending,
     })
     versioned_save(directory / "supplement-execution.json", result)
-    record_supplement_summary(directory, state, result)
+    record_supplement_summary(directory, state, result, preserve_status=preserve_status)
     return result
 
 
 def initialize_material_ledger(directory, state, supplements):
-    """只展开清单，首次未取件就明确记未执行；同日恢复保留已有逐项证据。"""
+    """展开清单，已有同轮月评原件先重放，未取件仍明确记未执行。"""
     supplements.prepare(state)
     catalog = read(directory / "supplement-catalog.json")
+    if state.get("scope") == ["008888"] and state.get("research_runtime"):
+        from app.services.fund_008888_formal_rating import initialize
+        from app.services.fund_daily_guard import collection_deadline
+
+        seeded = initialize(directory, state, supplements.preparation, catalog["tasks"], supplements.previous,
+                            deadline=collection_deadline(directory, state["window"]))
+        supplements.previous.update(seeded)
     rows = []
     for task in catalog["tasks"]:
         from app.services.fund_daily_supplements import task_key
@@ -74,35 +82,56 @@ def initialize_material_ledger(directory, state, supplements):
 
 def merge_worker_receipt(directory, state, receipt, *, project):
     """正式合并明确执行，拒绝串期、漏条和缺少独立原件摘要的成功自述。"""
+    from app.services.fund_daily_budget import assert_daily_budget
     from app.services.fund_daily_checklist_dates import public_by_cutoff
+    from app.services.fund_daily_evidence import strict_daily_evidence, validate_supplement_sources
     from app.services.fund_daily_profiles import (
         VERIFIED_SOURCE_RESULTS,
         read_checklist_profile,
         save_fund_receipts_checklist,
     )
+    from app.services.fund_daily_refresh import validate_reuse
     from app.services.fund_daily_supplements import task_key
-    from app.services.material_file_access import original_bytes
+    from app.services.fund_exposure_common import now
+    from app.services.material_file_access import original_bytes, physical_path
+    from app.services.prediction_daily_guidance import scheduled_information_cutoff
 
     code = receipt.get("fund_code")
     if (receipt.get("identity") != identity(state) or code not in state["scope"]
-            or not receipt.get("reviewed_by")):
+            or not isinstance(receipt.get("reviewed_by"), str) or not receipt["reviewed_by"].strip()):
         raise ValueError("COMMANDER_WORKER_RECEIPT_IDENTITY")
+    control = None
+    if quality_code(state):
+        from app.services.fund_daily_handoff import check_attempts, check_handoff, save_pending
+
+        current = now()
+        assert_daily_budget(directory, current)
+        control, handoff = check_handoff(directory, receipt, current)
+        if control is None:
+            return {"handoff": handoff}
     catalog = read(directory / "supplement-catalog.json")
     if catalog.get("job_id") != supplement_run_id(state) or catalog.get("window") != state["window"]:
         raise ValueError("COMMANDER_CATALOG_CHANGED")
     expected = {task_key(row): row for row in catalog["tasks"] if row["fund_code"] == code}
-    rows = receipt.get("items", [])
+    rows = [dict(item) for item in receipt.get("items", [])]
     if len(rows) != len(expected) or {task_key(row) for row in rows} != expected.keys():
         raise ValueError("COMMANDER_WORKER_RECEIPT_COVERAGE")
     allowed = set(VERIFIED_SOURCE_RESULTS) | {"NOT_ATTEMPTED", "REVIEW_REQUIRED", "NOT_PUBLISHED",
                                         "ACCESS_REQUIRED", "TEMPORARY_FAILURE", "MISMATCH", "ADDRESS_CHANGED"}
 
-    @cache
-    def original_hash(path):
-        # 回执绑定原始字节。一般资料读取可能返回已提取的正文，二者的摘要不同。
-        return sha256(original_bytes(path)).hexdigest()
+    strict = is_midnight(state["window"]) and strict_daily_evidence(
+        code, datetime.fromisoformat(state["checked_at"]), window=state["window"],
+    )
+    scheduled = scheduled_information_cutoff(state["window"], code) if strict else None
+
+    @lru_cache(maxsize=4)
+    def read_proof(path):
+        raw = original_bytes(path)
+        return raw, sha256(raw).hexdigest()
 
     for row in rows:
+        # 复查计划仅从本轮正式清单读取，不把模板里的提示和历史路径当作本轮证据。
+        row.pop("refresh_plan", None)
         if row.get("status") not in allowed or not all(row.get(k) for k in (
             "summary", "attempted_source", "next_source", "evidence_ref",
         )):
@@ -113,6 +142,8 @@ def merge_worker_receipt(directory, state, receipt, *, project):
         if row["status"] in VERIFIED_SOURCE_RESULTS and (cutoff := task.get("information_cutoff")):
             sources = row.get("public_sources")
             instant = datetime.fromisoformat(cutoff)
+            if strict and (instant.tzinfo is None or instant > scheduled):
+                raise ValueError("COMMANDER_WORKER_SOURCE_CUTOFF")
             if (not isinstance(sources, list) or not sources
                     or not all(isinstance(source, dict) and public_by_cutoff(source, instant) for source in sources)):
                 raise ValueError("COMMANDER_WORKER_SOURCE_CUTOFF")
@@ -121,22 +152,44 @@ def merge_worker_receipt(directory, state, receipt, *, project):
                 or at > datetime.fromisoformat(state["checked_at"])):
             raise ValueError("COMMANDER_WORKER_ITEM_DATE")
         proof = (project / row["evidence_ref"]).resolve()
-        if (not proof.is_relative_to(project.parent) or not proof.is_file()
+        if (row["status"] in VERIFIED_SOURCE_RESULTS and (
+                proof == (directory / "worker-evidence" / code / "observations" / "discovery.json").resolve()
+                or proof.is_relative_to((directory.parent / "daily-directory-samples").resolve()))):
+            raise ValueError("COMMANDER_DIRECTORY_IS_NOT_VERIFIED_EVIDENCE")
+        if (not proof.is_relative_to(project.parent) or not physical_path(proof).is_file()
                 or proof == (directory / "supplement-funds" / f"{code}.json").resolve()):
             raise ValueError("COMMANDER_WORKER_EVIDENCE_PATH")
-        if (not row.get("observations") or not row.get("evidence_sha256")
-                or original_hash(proof) != row["evidence_sha256"]):
+        original, checksum = read_proof(proof)
+        if not row.get("observations") or not row.get("evidence_sha256") or checksum != row["evidence_sha256"]:
             raise ValueError("COMMANDER_WORKER_EVIDENCE_HASH")
+        if strict and row["status"] in VERIFIED_SOURCE_RESULTS:
+            cutoff = task.get("information_cutoff")
+            validate_supplement_sources(row, code, datetime.fromisoformat(cutoff) if cutoff else None, proof, original)
+            validate_reuse(directory, task, row, scheduled)
         row["evidence_ref"] = str(proof)
+    if code == "008888":
+        from app.services.fund_008888_auto_receipts import accept_replacements
+        from app.services.fund_008888_auto_receipts import audit as audit_auto
+        from app.services.fund_008888_formal_rating import audit
+
+        accept_replacements(directory, state, rows)
+        audit_auto(directory, state, rows)
+        audit(directory, state, rows)
     source = read(directory / "source-rechecks.json")
     if source.get("job_id") != supplement_run_id(state):
         raise ValueError("COMMANDER_SOURCE_JOB_CHANGED")
+    if control is not None:
+        check_attempts(directory, code, receipt["identity"], receipt["dispatch"], rows)
     existing = [row for row in source["items"] if row["fund_code"] != code]
     # 旧台账可能没有档案快照，仍可合并回执；本轮有快照时同步刷新该基金的可见清单。
     profile = read_checklist_profile(directory, code) if (directory / "fund-profiles.json").is_file() else None
+    assert_daily_budget(directory, now())
     result = publish_material_rows(directory, state, catalog, existing + rows)
     if profile is not None:
         save_fund_receipts_checklist(directory, code, profile, state["window"], result["day"], rows)
+    if control is not None:
+        save_pending(directory, control, code, rows, handoff, now())
+        return {**result, "handoff": {**handoff, "status": "AWAITING_ACCEPT"}}
     return result
 
 
@@ -217,6 +270,16 @@ def business_result(receipt, state, code):
         dimension_partial = False
     partial = bool(rating_bound and rows[0].get("status") == checked[0].get("status") == "PARTIAL"
                    and (rows[0].get("partialScore") is not None or dimension_partial))
+    details = {}
+    if quality_code(state) and (scored or partial):
+        try:
+            details["rating_coverage"] = rating_breakdown(
+                code, rows[0], day=datetime.fromisoformat(state["checked_at"]).date())
+            if details["rating_coverage"]["kind"] != "完整分":
+                scored, partial = False, True
+        except (ArithmeticError, ValueError, TypeError, KeyError):
+            scored = partial = False
+            details["rating_issue"] = "当期实测权重不足或来源不符，不能以旧分或默认分通过。"
     advice = receipt.get("advice", {}) if bound else {}
     items = advice.get("items", [])
     reference = len(items) == 1 and reference_advice_delivered(items[0])
@@ -243,7 +306,7 @@ def business_result(receipt, state, code):
         and items[0].get("status") in {"INSUFFICIENT", "QUALIFIED"} and items[0].get("missing")
     )
     return {
-        "receipt_bound": bound, "rating_complete": scored,
+        "receipt_bound": bound, "rating_complete": scored, **details,
         "reviews_saved": four and all(row.get("review_complete") for row in periods),
         "predictions_complete": four and all(row.get("counts_as_dated_forecast") for row in periods),
         "advice_complete": advice_complete,
@@ -280,11 +343,20 @@ class Commander:
     def fingerprint(self, code):
         # 逐项状态、证据引用、重查条件和业务结果变化后，旧验收自动失效。
         path = self.directory / "supplement-funds" / f"{code}.json"
-        return digest({"ledger": read(path) if path.is_file() else None,
+        extra = {}
+        if quality_code(self.state):
+            for filename in ("supplement-catalog.json", "simulation-market-refresh.json", "fund-profiles.json"):
+                source = self.directory / filename
+                extra[filename] = digest(read(source)) if source.is_file() else None
+            extra["scheduled_market_refresh"] = digest(self.state.get("scheduled_market_refresh"))
+        return digest({**extra, "ledger": read(path) if path.is_file() else None,
                        "audit": self.audit.get("funds", {}).get(code), "business": self.business(code)})
 
     def snapshot(self, *, check_originals=False, original_storage=None):
+        from app.services.fund_daily_guard import closeout_action, collection_deadline
+
         funds = []
+        collection_end = collection_deadline(self.directory, self.state["window"]) if quality_code(self.state) else None
         broken = self.audit.get("status") == "RECEIPTS_INCOMPLETE"
         expired = bool(self.state["window"].get("deadline_at") and self.at >= datetime.fromisoformat(
             self.state["window"]["deadline_at"]
@@ -294,10 +366,14 @@ class Commander:
             counts = audit.get("counts", {})
             business = business_result(self.business(code), self.state, code)
             assigned = self.control["assignments"].get(code)
+            order = self.control.get("work_orders", {}).get(code)
+            pending_receipt = self.control.get("pending_receipts", {}).get(code)
             accepted = self.control["acceptances"].get(code, {})
             current_acceptance = accepted.get("fingerprint") == self.fingerprint(code)
             delivered = all(business[k] for k in ("rating_delivered", "predictions_delivered", "advice_delivered"))
-            if assigned:
+            if pending_receipt:
+                action = "VERIFY_RETURN"
+            elif assigned:
                 action = "COLLECT_WORKER"
             elif delivered:
                 action = "COMPLETE" if current_acceptance else "VERIFY_RETURN"
@@ -325,7 +401,15 @@ class Commander:
             else:
                 action = "RETURN_BUSINESS_GAPS"
             funds.append({"fund_code": code, "action": action, "worker": assigned,
+                          **({"dispatch": order} if order else {}),
+                          **({"pending_receipt": pending_receipt} if pending_receipt else {}),
                           "counts": counts, "remaining": audit.get("remaining", []), **business})
+            if collection_end:
+                row = funds[-1]
+                row.update(supplement_deadline_at=collection_end.isoformat(),
+                           supplement_closed=self.at >= collection_end)
+                if row["supplement_closed"]:
+                    row["action"] = closeout_action(row)
         pending = [row for row in funds if row["action"] != "COMPLETE"]
         actionable = any(row["action"] not in {"WAITING", "REVIEWED_NO_DIRECTION"} for row in pending)
         status = "MISSED_DEADLINE" if expired else "CONTINUE" if actionable else (
@@ -338,17 +422,25 @@ class Commander:
         live_bound = (verified.get("commander_identity") == self.binding
                       and verified.get("commander_fingerprint") == fingerprint)
         live_ok = live_bound and verified.get("holdings_results_verified") is True
+        quality = verified.get("daily_quality") if live_bound else None
+        if quality_code(self.state):
+            from app.services.fund_daily_quality_readback import quality_passed
+
+            live_ok = live_ok and not broken and quality_passed(self.state, quality)
         ready = not pending and not expired
         if original_storage is None and (check_originals or ready):
             original_storage = audit_supplement_originals(self.directory)
         storage_ok = original_storage is None or original_storage["status"] == "PASSED"
         if not storage_ok and not expired:
             status = "ORIGINAL_STORAGE_INCOMPLETE"
+        elif quality_code(self.state) and ready and not live_ok:
+            status = "VERIFY_REQUIRED" if not quality else "QUALITY_INCOMPLETE"
         return {
             "identity": self.binding, "checked_at": self.at.isoformat(), "status": status,
             "ready_for_final_check": ready and storage_ok,
             "can_finish": ready and storage_ok and live_ok, "fund_count": len(funds),
             "live_verified": bool(live_ok), "verification_fingerprint": fingerprint,
+            **({"daily_quality": quality} if quality_code(self.state) else {}),
             **({"announcement_check": verified["announcement_check"]}
                if live_bound and "announcement_check" in verified else {}),
             **({"advice_body_verified": verified["advice_body_verified"]}
@@ -365,29 +457,58 @@ class Commander:
             "advice_delivered": sum(row["advice_delivered"] for row in funds), "funds": funds,
         }
 
+    def _check_budget(self):
+        from app.services.fund_daily_budget import assert_daily_budget
+        from app.services.fund_exposure_common import now
+
+        assert_daily_budget(self.directory, now())
+
     def change(self, action, *, code=None, worker=None, reason=None, limit=5):
         if code is not None and code not in self.state["scope"]:
             raise ValueError("COMMANDER_FUND_OUTSIDE_RUN_SCOPE")
         if action not in {"dispatch", "accept", "release", "checkpoint", "finish"}:
             raise ValueError("COMMANDER_ACTION_INVALID")
+        single = quality_code(self.state)
+        if single and self.path.is_file() and self.control != read(self.path):
+            raise ValueError("COMMANDER_CONTROL_CHANGED")
         before = self.snapshot(check_originals=action == "finish")
+        self._check_budget()
+        details = {}
+        if single:
+            from app.services.fund_daily_handoff import complete_order, dispatch_order
+
+            if action == "checkpoint" and (order := self.control.get("work_orders", {}).get(single)):
+                details = {"assignment_id": order["assignment_id"], "worker": order["worker"], "fund_code": single}
         if action == "dispatch":
             if before["status"] == "MISSED_DEADLINE":
                 raise ValueError("COMMANDER_ORIGINAL_WINDOW_EXPIRED")
             active = self.control["assignments"]
-            if not code or not worker or not 1 <= limit <= 5:
+            if not code or not isinstance(worker, str) or not worker.strip() or not 1 <= limit <= 5:
                 raise ValueError("COMMANDER_DISPATCH_ARGUMENTS_REQUIRED")
             if code in active or worker in active.values():
                 raise ValueError("COMMANDER_DUPLICATE_ASSIGNMENT")
             if len(active) >= limit:
                 raise ValueError("COMMANDER_SUPPLEMENT_LIMIT")
+            if single:
+                from app.services.fund_daily_guard import WorkStopped, before_work
+                from app.services.fund_exposure_common import now
+
+                info = before_work(self.directory, now(), "dispatch", before)
+                if info.get("stop_new_work") or info.get("dispatch_allowed") is False:
+                    raise WorkStopped(info)
+                details = dispatch_order(self.directory, self.control, code, worker, self.at)
+                self.control.setdefault("work_orders", {})[code] = details
             active[code] = worker
             self.control["status"] = "OPEN"
         elif action == "accept":
             if not code:
                 raise ValueError("COMMANDER_FUND_REQUIRED")
+            if single and code in self.control["assignments"]:
+                details = complete_order(self.directory, self.control, code, action, self.at)
+            elif single and self.control["acceptances"].get(code, {}).get("fingerprint") == self.fingerprint(code):
+                return before
             self.control["acceptances"][code] = {
-                "fingerprint": self.fingerprint(code), "checked_at": self.at.isoformat(),
+                "fingerprint": self.fingerprint(code), "checked_at": self.at.isoformat(), **details,
             }
             self.control["assignments"].pop(code, None)
             self.control["status"] = "OPEN"
@@ -395,6 +516,8 @@ class Commander:
         elif action == "release":
             if not code or not reason:
                 raise ValueError("COMMANDER_RELEASE_REASON_REQUIRED")
+            if single and code in self.control["assignments"]:
+                details = complete_order(self.directory, self.control, code, action, self.at)
             self.control["assignments"].pop(code, None)
             self.control["acceptances"].pop(code, None)
             self.control["status"] = "OPEN"
@@ -416,8 +539,10 @@ class Commander:
             self.state["status"] = "CLOSED"
             versioned_save(self.directory / "run.json", self.state)
         self.control["events"].append({"action": action.upper(), "fund_code": code, "worker": worker,
-                                       "reason": reason, "at": self.at.isoformat()})
+                                       "reason": reason, "at": self.at.isoformat(), **details})
+        self._check_budget()
         versioned_save(self.path, self.control)
         snapshot = self.snapshot(original_storage=before["original_storage"] if action == "finish" else None)
+        self._check_budget()
         versioned_save(self.directory / "commander-next.json", snapshot)
         return snapshot

@@ -1,11 +1,62 @@
 """到期核对复用原综合预测已经核准的估值日历，不退回普通境内产品假设。"""
 
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import text
 
 from app.db.session import get_engine
+from app.services.direction_1d_protocol import ZONE
+from app.services.fund_f03_rating import history_eligibility
 from app.services.prediction_contract import PredictionFailure, fingerprint, policy_for_record, target_dates
+
+
+def is_estimated_target(record):
+    flags = ("estimated_target", "estimated_end_date", "estimatedTarget", "estimatedEndDate")
+    kinds = ("record_kind", "output_kind", "kind", "status", "endDateStatus", "endDateBasis")
+    return any(record.get(key) for key in flags) or any(
+        record.get(key) in {"ESTIMATED_OUTLOOK", "ESTIMATED_SAVED", "ESTIMATED"} for key in kinds)
+
+
+def outcome_inputs(prediction, data, *, start_day, end_day, due_before, now):
+    """按原预测实际日期核完整区间。日历缺首尾不能缩短区间，公告或接收晚于本次核查不能提前用。"""
+    if is_estimated_target(prediction) or end_day >= due_before:
+        raise PredictionFailure("OUTCOME_NOT_DUE", "OUTCOME", "预计日期或尚未到期，保留原预测待核")
+    calendar = data.get("calendar")
+    if (not calendar or not calendar.calendar_id or not calendar.source_hash
+            or not calendar.coverage_start <= start_day <= end_day <= calendar.coverage_end
+            or prediction.get("endDate") and (prediction["endDate"] != str(end_day)
+                                               or prediction.get("endDateStatus", "RESOLVED") != "RESOLVED")):
+        raise PredictionFailure("OUTCOME_CALENDAR_REQUIRED", "OUTCOME", "正式估值日历或原目标日期尚未核实")
+    dates = [d for d in calendar.sessions if start_day <= d <= end_day]
+    if not dates or dates[0] != start_day or dates[-1] != end_day:
+        raise PredictionFailure("OUTCOME_ENDPOINT_MISSING", "OUTCOME", "正式日历缺少原起点或目标日，不能退到相邻日期")
+    today = now.astimezone(ZONE).date()
+    selected = set(dates)
+    nav, known_by = {}, None
+    for row in data["navs"]:
+        day = row["nav_date"]
+        if day not in selected or row["updated_at"] > now:
+            continue
+        published = row.get("source_published_at")
+        announced = row.get("ann_date")
+        if published and published > now or announced and announced > today:
+            continue
+        value = row["unit_nav"]
+        if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+            raise PredictionFailure("OUTCOME_INVALID_NAV", "OUTCOME", "所需估值日缺少有效的实际净值")
+        if day in nav and nav[day] != value:
+            raise PredictionFailure("OUTCOME_NAV_CONFLICT", "OUTCOME", "同一估值日净值不一致，保留待核")
+        nav[day] = value
+        if day == end_day:
+            # 没有公开时间的旧记录仅以实际收到净值的日期作最迟可知日，不回填披露时刻。
+            received_day = row["updated_at"].astimezone(ZONE).date()
+            known_by = published.astimezone(ZONE).date() if published else announced or received_day
+    state = history_eligibility(dict(status="RESOLVED", end_date=end_day), day=today, official_end=dates[-1],
+                                nav_date=end_day if end_day in nav else None, published_on=known_by)
+    if state != "DUE_FOR_REVIEW" or start_day not in nav:
+        raise PredictionFailure("OUTCOME_WAITING_NAV", "OUTCOME", "首尾实际净值尚未到齐或日期不符")
+    return dates, nav
 
 
 def restored_calendar(prediction):
@@ -14,6 +65,9 @@ def restored_calendar(prediction):
     只用于历史结果核对；不采集、不生成、不修改原预测。普通旧方法返回None，
     缺失、错基金、原文摘要或日历发生变化时保留明确等待，不套用最新基金资料。
     """
+    # 先于待公布正式日历的补解析，以免把估算日期写入原预测的正式目标回执。
+    if is_estimated_target(prediction):
+        raise PredictionFailure("OUTCOME_ESTIMATED_ONLY", "OUTCOME", "预计日期只能作参考，继续等正式估值日")
     if prediction.get("generationMethod") != "COMPREHENSIVE":
         return None
     try:
