@@ -127,12 +127,19 @@ def daily(directory, cutoff, end, section=None):
                       for k, v in parts.items()})
     if section:
         selected = brief[section]
+        if section == "rolling" and parts[section].get("participation"):
+            selected = dict(selected, participation=parts[section]["participation"])
+            version = digest([version, selected["participation"]])
         if section == "companies" and len(json.dumps(selected, ensure_ascii=False).encode()) > 2450:
             selected.pop("operations", None)
         if len(json.dumps(selected, ensure_ascii=False).encode()) > 2450:
             selected = {"pending": "逐项结果过长，请核对本轮对应原件，不能凭摘要签收。"}
         return {"part": section, "summary": selected, "version": version, "formal": False}
-    return overview(brief, version)
+    result = overview(brief, version)
+    if stocks := parts.get("rolling", {}).get("participation"):
+        result["five_day"]["participation"] = stocks
+        result["version"] = digest([version, stocks])
+    return result
 
 
 def overview(brief, version):
@@ -159,6 +166,9 @@ def overview(brief, version):
                 review=[k for k, data in brief.items() if not data or "pending" in data or data.get("missing")
                         or data.get("gaps")],
                 limits="仅披露前十。请按项核依据和限制，不替代正式签收。")
+    if window.get("daily"):
+        output["five_day"]["daily"] = [r[:4] for r in window["daily"]]
+        output["five_day"]["columns"] = "区间复算日期、前十涨跌家数、估算贡献百分点。非逐日首收。"
     if window or verified:
         from app.services.fund_008888_round_view import signals
 

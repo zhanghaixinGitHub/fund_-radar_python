@@ -1,4 +1,4 @@
-"""手动采样三只基金的资源用量，不启动基金任务，不调用模型或交易服务。"""
+"""手动及登录巡检共用的资源采样，不启动基金任务，不调用模型或交易服务。"""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ from app.services.fund_daily_budget import GATE_ROOT
 from app.services.fund_daily_resource_periods import close_previous, execution, manual_roots, month_to_date, rerun_info
 from app.services.fund_daily_resource_phases import phase_usage
 from app.services.fund_daily_resource_view import disk_lines, dispatch, infrastructure, mib, token_details
-from app.services.fund_daily_storage import difference, snapshot
+from app.services.fund_daily_storage import difference, sample_window, snapshot
 from app.services.fund_daily_usage import READ_LIMIT, ZONE, usage
 from app.services.fund_exposure_common import PROJECT, _publish, now, read, save
 from app.services.prediction_trial_v2 import storage_check
@@ -135,6 +135,7 @@ def collect(project, gate, home, at, *, include_other=False, database_probe=None
         if rerun_issues:
             disk["issues"].extend(rerun_issues)
             disk["allocated"] = None
+            disk["core_allocated"] = None
             disk.pop("next_scope", None)
         u["observed"] = u["scheduled"] if u["scheduled"]["events"] else None
         paused = status and all(r["dispatch"] == "PAUSED" for r in status.values())
@@ -144,14 +145,14 @@ def collect(project, gate, home, at, *, include_other=False, database_probe=None
             u["status"] = "PARTIAL"
         else:
             u["status"] = "OBSERVED" if u["observed"] else "MISSING"
-        baseline = prior.get("first")
-        delta = difference(baseline, disk)
+        first, delta, window = sample_window(prior, disk)
         issues = set(u["issues"] + disk["issues"] + ["PRIOR/" + v for v in closed.get("issues", [])])
-        if baseline:
+        if window:
+            issues.add("EARLY_DISK_SAMPLE_INCOMPARABLE")
+        if prior.get("first") and (not window or window["comparable_first"]["at"] != disk["at"]):
             issues.update(delta["issues"])
-        first = baseline or {k: v for k, v in disk.items() if k != "index"}
         record = {"version": 3, "checked_at": at.isoformat(), "usage": u, "execution": status,
-                  "first": first, "latest": disk, "delta": delta,
+                  "first": first, "latest": disk, "delta": delta, **window,
                   "previous_day": closed, "prior_bytes_read": cost, "phases": phase_usage(gate, u),
                   "overnight": difference(closed.get("latest"), first),
                   "sample_count": prior.get("sample_count", 0) + 1}

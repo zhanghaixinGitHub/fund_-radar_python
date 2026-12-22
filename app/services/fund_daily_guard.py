@@ -196,9 +196,31 @@ def _headroom(info, ticket, usage):
                 new_work_tokens=available)
 
 
+def _allow_first_arm(ticket, usage, first):
+    """008888 新票只容许已核实的原会话尚未写入首笔计数。旧票仍按开票时的规则。"""
+    if (ticket.get("fund_code") != "008888" or ticket.get("token_reserve") != RESERVE_POLICY
+            or ticket.get("independent_rerun")):
+        return True
+    if (not first or ticket.get("enabled") is not True or usage.get("status") != "UNKNOWN"
+            or usage.get("total_tokens") is not None or usage.get("events") is not None
+            or usage.get("children") != 0 or usage.get("issues") != ["NO_CURRENT_COUNTER", "NO_MEASURED_USAGE"]):
+        return False
+    # 计量器先核派发和会话关系。首笔延迟必须有且仅有本轮主会话，不能把缺日志或半行当成延迟。
+    cursor = usage.get("cursor")
+    traces = cursor.get("traces") if isinstance(cursor, dict) else None
+    root = ticket.get("thread_id")
+    if not root or not isinstance(traces, dict) or set(traces) != {root}:
+        return False
+    trace = traces[root]
+    return (isinstance(trace, dict) and trace.get("thread") == root and trace.get("day") == ticket["day"]
+            and trace.get("identified") is True and trace.get("role") == "current" and trace.get("pending") == 0
+            and not trace.get("skip_remainder") and not trace.get("unverified") and not trace.get("models"))
+
+
 def _spend(data, ticket, at, action):
     old = data.get("summary", {})
-    usage = measure(ticket, at, previous=data.get("cursor"))
+    previous = data.get("cursor")
+    usage = measure(ticket, at, previous=previous)
     data["cursor"] = usage.get("cursor")
     info = {k: usage.get(k) for k in COUNTERS}
     info.update(status="OPEN", stop_new_work=False, checked_at=at.isoformat(), action=action,
@@ -214,7 +236,8 @@ def _spend(data, ticket, at, action):
         _pause(info, "PAUSED_TOKEN_LIMIT", "已达普通日用量线。停止新派工和补查，只收已有结果、验收并报告。")
     elif info["meter"] != "OBSERVED" or type(total) is not int:
         # 刚开始时宿主可能尚未写入首个计数。允许初始化，绑定后必须复核。
-        if action == "arm" and not ticket.get("identity"):
+        if (action == "arm" and not ticket.get("identity")
+                and _allow_first_arm(ticket, usage, not old and previous is None)):
             info.update(status="CONSERVE", reason="仅初始化并绑定原轮，等待可核实的用量。")
         else:
             _pause(info, "PAUSED_METER", "用量不完整或计数回退，不能按零继续。仅收尾并保留待办。")

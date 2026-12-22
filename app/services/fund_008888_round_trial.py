@@ -3,12 +3,14 @@
 import json
 import re
 from datetime import datetime
+from hashlib import file_digest
+from secrets import token_hex
 from time import monotonic
 
 from app.services.direction_1d_protocol import digest
 from app.services.fund_008888_budget_trial import require, review_check
 from app.services.fund_008888_daily_scope import FIRST
-from app.services.fund_008888_round_prepare import DAY, _original, cutoff_for, directory_for
+from app.services.fund_008888_round_prepare import DAY, PINNED_DAY, _original, cutoff_for, directory_for, evidence_path
 from app.services.fund_008888_round_view import signals, targets
 from app.services.fund_exposure_common import PROJECT, now, read
 from app.services.prediction_trial_v2 import save_once
@@ -104,8 +106,9 @@ def packet(prepared, window, *, day=DAY):
                 and startup["rating"] == numeric["score"] and startup["periods"] == model["targets"]
                 and all(model["nav_check"][k] == v for k, v in startup["nav"].items()), "DAILY_FOCUS")
         require(receipt["checks_passed"] and receipt["published"] is False, "RECEIPT_REVIEW")
-        model["local_receipts"] = dict(counts=receipt["counts"], top10=receipt["breadth"],
-                                       limits="本次对原件的独立核验。原轮未正式交接，待核与未执行项不算已证实。")
+        note = ("本次对原件的独立核验。原轮未正式交接，待核与未执行项不算已证实。" if day <= PINNED_DAY
+                else "本次为原件的独立核验，不代表正式交接。待核与未执行项不算已证实。")
+        model["local_receipts"] = dict(counts=receipt["counts"], top10=receipt["breadth"], limits=note)
         if receipt.get("work"):
             from app.services.fund_008888_supplement_review import signals as verified_signals
 
@@ -115,7 +118,33 @@ def packet(prepared, window, *, day=DAY):
     return model
 
 
-def start(trial, *, day=DAY):
+def _evidence_binding(directory, record, day):
+    """绑定启动时的隔离材料。原批及其他演练即使同日同资料，也不得相互串用。"""
+    files = {}
+    names = ("run.json", "fund-profiles.json", "supplement-catalog.json", "supplement-funds/008888.json",
+             "worker-evidence/008888/observations/discovery.json", "simulation-market-refresh.json")
+    for name in names:
+        path = directory / name
+        if day == DAY and not path.exists():
+            continue  # 20 日在绑定前已停止，没有该日的完整目录。
+        require(path.resolve() == path and path.is_file(), "ROUND_EVIDENCE_PATH")
+        with path.open("rb") as stream:
+            files[name] = file_digest(stream, "sha256").hexdigest()
+    return dict(version=1, formal=False, trial=record["trial"], day=day, directory=directory.name,
+                original=record["original"], model_hash=record["model_hash"], files=files)
+
+
+def retained_evidence(record, *, day):
+    """读回留存工作区，校验试跑编号、来源、模型输入及原始清单。"""
+    directory = evidence_path(record["evidence_directory"])
+    marker = directory / "round-isolation.json"
+    require(marker.resolve() == marker and marker.is_file(), "ROUND_EVIDENCE_PATH")
+    proof = _evidence_binding(directory, record, day)
+    require(proof == read(marker) and digest(proof) == record["evidence_hash"], "ROUND_EVIDENCE_CHANGED")
+    return directory
+
+
+def start(trial, *, day=DAY, keep_evidence=False):
     from app.services import fund_008888_round_prepare, fund_008888_round_rating
 
     begin = now()
@@ -124,7 +153,9 @@ def start(trial, *, day=DAY):
     require(not destination.exists(), "DUPLICATE_RUN")
     check_storage()
     before = _original_for(day)
-    prepared = fund_008888_round_prepare.prepare(review=fund_008888_round_rating.review, day=day)
+    evidence = evidence_path(".trial-008888-round-" + token_hex(6)) if keep_evidence else None
+    prepared = fund_008888_round_prepare.prepare(review=fund_008888_round_rating.review, day=day,
+                                                **({"evidence_directory": evidence} if evidence else {}))
     timing = prepared["timing"]
     require(timing["within_30_minutes"] is True and 0 <= timing["through_supplement_seconds"] < CLOCK_LIMIT,
             "SUPPLEMENT_TIME")
@@ -136,6 +167,11 @@ def start(trial, *, day=DAY):
                   prepared_seconds=elapsed, timing=timing, initialization=prepared["initialization"],
                   sources=prepared["versions"], rating=prepared["rating"], model=model, model_hash=digest(model))
     check_storage()
+    if evidence:
+        proof = _evidence_binding(evidence, record, day)
+        save_once(evidence / "round-isolation.json", proof)
+        record.update(evidence_directory=evidence.name, evidence_hash=digest(proof))
+        retained_evidence(record, day=day)
     save_once(destination / "input.json", record)
     require(read(destination / "input.json") == record, "INPUT_READBACK")
     return model
@@ -155,6 +191,8 @@ def _validate(model, result):
 
 
 def _matches_day(record, day):
+    if "evidence_directory" in record or "evidence_hash" in record:
+        retained_evidence(record, day=day)
     return day == DAY or (record["model"]["cutoff"] == cutoff_for(day).isoformat()
                          and record["sources"]["original"] == record["original"])
 

@@ -40,6 +40,18 @@ def make_review(data, *, horizon="T1"):
     return review, template
 
 
+@pytest.mark.parametrize("horizon", phase.PERIODS)
+def test_missing_nav_version_needs_independent_case_at_each_horizon(horizon):
+    data = inputs("008888")
+    data["source_manifest"] = {"unregistered_nav_dates": ["2026-12-21"]}
+    review, template = make_review(data, horizon=horizon)
+    assert "nav_version" in template["fund_analysis"][horizon]["gap_cases"]
+    phase.validate_period(data, review)
+    review.fund_analysis.gap_cases.pop("nav_version")
+    with pytest.raises(ValueError, match="DAILY_ANALYSIS_GAP_MAPPING:nav_version"):
+        phase.validate_period(data, review)
+
+
 @pytest.mark.parametrize("code", sorted(topics.TOPICS))
 def test_profiles_keep_previous_date_and_expand_once(code):
     data = inputs(code)

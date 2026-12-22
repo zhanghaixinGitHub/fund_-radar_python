@@ -43,7 +43,7 @@ def _reconcile(ctx, value, operations):
               and Decimal(flows["operatingCashflow"]["current_cny"]) == Decimal(price["cash_cny"]), "CONFLICT")
 
 
-def calculate(ctx, window, at, *, extra=None):
+def calculate(ctx, window, at, *, extra=None, fresh_batch=None):
     from app.services import fund_008888_notice_watch as notices
     from app.services import fund_008888_operations_watch as operations
 
@@ -52,7 +52,7 @@ def calculate(ctx, window, at, *, extra=None):
     if window.get("available_at"):
         check(datetime.fromisoformat(window["available_at"]) <= at, "LATE")
     try:
-        signals = notices.scan(ctx, at)
+        signals = notices.scan(ctx, at, **({"fresh_batch": fresh_batch} if fresh_batch else {}))
         check(signals["evidence_eligible"] is False and all(
             c["code"] in ctx["weights"] for c in signals["candidates"]))
     except INVALID:
@@ -62,6 +62,8 @@ def calculate(ctx, window, at, *, extra=None):
     orders = {c["code"] for c in signals["candidates"] if c["category"] == "ORDER_REVISION"}
     try:
         opts = {} if extra is None else {"extra": extra}
+        if fresh_batch:
+            opts["fresh_batch"] = fresh_batch
         facts = operations.analyze(ctx, at, pending_reports=reports, pending_orders=orders, **opts)
     except INVALID:
         facts = _unavailable("经营")
@@ -196,7 +198,13 @@ def daily_view(directory, cutoff, end, *, home=HOME, expand=False):
     if window["status"] == "CAPTURED":
         window = rolling._confirmed(Proofs(home.parent).path("windows", digest(ctx)), window)
     extra = {}
-    info, value, facts = calculate(ctx, window, cutoff, **({"extra": extra} if expand else {}))
+    options = {"extra": extra} if expand else {}
+    if state.get("sandbox_008888") == "FRESH_V1":
+        from app.services.fund_008888_sandbox_identity import bound
+
+        bound(directory, state)
+        options["fresh_batch"] = directory
+    info, value, facts = calculate(ctx, window, cutoff, **options)
     result = dict(brief=compact(info, value, facts), formal=False, sources={"evidence": digest(info)})
     if expand:
         from app.services.fund_008888_supplement_operations import evaluate

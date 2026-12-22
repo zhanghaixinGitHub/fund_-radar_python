@@ -31,6 +31,8 @@ def prepare(data, *, inputs=None, reviews=(), statuses=None):
     for horizon in PERIODS:
         row = draft.get(horizon, {})
         keys = metric_gaps(report, horizon)
+        if code == "008888" and (data.get("source_manifest") or {}).get("unregistered_nav_dates"):
+            keys.add("nav_version")
         keys.update("check." + key for key, check in row.get("checks", {}).items()
                     if check.get("status") in {"LIMITED", "MISSING"})
         keys.update("item." + key for key, topic in prompts.items() if topic["status"] == "LIMITED")

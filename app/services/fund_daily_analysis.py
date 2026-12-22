@@ -115,6 +115,9 @@ def validate_period(data, review):
         if key in limited and topic.status != "LIMITED":
             raise ValueError("DAILY_ANALYSIS_TOPIC_HAS_GAPS:" + key)
     required = required_gaps(report, review)
+    if code == "008888" and (data.get("source_manifest") or {}).get("unregistered_nav_dates"):
+        # 只读演练能看到上游净值，但缺预测版本登记时，四个周期都要独立说明影响。
+        required.add("nav_version")
     if set(section.gap_cases) != required:
         raise ValueError("DAILY_ANALYSIS_GAP_MAPPING:" + ",".join(sorted(required ^ set(section.gap_cases))))
     for key, index in section.gap_cases.items():
@@ -123,7 +126,7 @@ def validate_period(data, review):
         case = review.sensitivity_cases[index]
         if case.kind != "EVIDENCE_GAP" or not set(case.refs) <= read_refs:
             raise ValueError("DAILY_ANALYSIS_GAP_NOT_EVIDENCE:" + key)
-        group, name = key.split(".", 1)
+        group, _, name = key.partition(".")
         related = (section.topics[name].refs if group == "item" else
                    review.checks[name].refs if group == "check" else [])
         if related and set(related).isdisjoint(case.refs):

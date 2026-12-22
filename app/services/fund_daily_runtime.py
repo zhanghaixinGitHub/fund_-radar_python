@@ -227,7 +227,7 @@ class LocalDailyBackend:
                     and read(workflow_root() / "news/funds" / (code + ".json")) == news)
 
     def advice(self, state, final):
-        from datetime import date, timedelta
+        from datetime import date, datetime, timedelta
 
         from app.services.fund_daily_advice import generate_advice
         from app.services.fund_rating_pipeline import _period_covered
@@ -255,13 +255,25 @@ class LocalDailyBackend:
                 pending.append({"step": "COMPLETE_RATING", "status": rating.get("status", "UNAVAILABLE")})
             dependencies[code] = pending
         execution = None
+        estimate = False
         if getattr(self, "preparation", None) is not None:
             execution = self.preparation.execution(state)
-            if execution["status"] != "VERIFIED":
+            if execution["status"] == "ESTIMATED":
+                from app.services.fund_008888_research_estimate import validate
+                from app.services.fund_f03_preparation import scope_of
+
+                scope = scope_of(state)
+                validate(execution, digest(scope.keys()), scope.fund_code, datetime.fromisoformat(scope.cutoff))
+                estimate = True
+            elif execution["status"] != "VERIFIED":
                 dependencies[execution["code"]].append({"step": "EXECUTION_CONDITIONS", "status": "PENDING"})
-        receipt = generate_advice(self, state["scope"], dependencies)
+        receipt = generate_advice(self, state["scope"], dependencies, **({"alipay_estimate": True} if estimate else {}))
         if execution is not None:
             receipt["f03_execution"] = dict(execution, receipt_hash=digest(execution))
+            if estimate and receipt.get("reports_read_back"):
+                from app.services.fund_008888_research_estimate import verify_current
+
+                verify_current(self.directory, state, receipt["f03_execution"])
         for item in receipt["items"]:
             item["checklist_current_predictions"] = item["read_back"] and item["fund_code"] in dated_predictions
         return receipt

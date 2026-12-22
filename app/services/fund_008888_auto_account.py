@@ -312,7 +312,7 @@ def _report_matches(directory, scope, business, report, at):
     item, = business["advice"]["items"]
     execution = dict(business["advice"]["f03_execution"])
     version = execution.pop("receipt_hash")
-    if (version != digest(execution) or execution["status"] != "VERIFIED"
+    if (version != digest(execution) or execution["status"] not in {"VERIFIED", "ESTIMATED"}
             or execution["binding"] != digest(scope.keys()) or execution["code"] != CODE
             or item["fund_code"] != report["fundCode"] or item["read_back"] is not True
             or item["inputs_current"] is not True or report["fundCode"] != CODE
@@ -323,6 +323,13 @@ def _report_matches(directory, scope, business, report, at):
             or not datetime.fromisoformat(scope.cutoff) <= datetime.fromisoformat(report["generatedAt"])
             <= at < datetime.fromisoformat(report["validUntil"])):
         return False
+    if execution["status"] == "ESTIMATED":
+        from app.services.fund_008888_research_estimate import reference_report, verify_current
+
+        if not reference_report(report) or item.get("missing") != report["missingOptionalFactors"]:
+            return False
+        verify_current(directory, read(directory / "run.json"), business["advice"]["f03_execution"], clock=lambda: at)
+        return True
     # 重读原五项执行凭证。重查纸面条款不能替代原渠道或证明当前版本仍有效。
     latest = AccountReaders(directory, clock=lambda: at).account_reader(scope)
     return (not latest.get("pending") and digest(latest["business_version"]) == execution["version"]

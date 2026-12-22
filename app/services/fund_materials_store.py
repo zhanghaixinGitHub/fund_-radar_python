@@ -44,6 +44,13 @@ def _save_versions(path, value, share):
             # 权威当前路径不变；完整来源路径参与摘要，避免同名基金文件混淆。
             evidence["source_path"] = str(path.resolve())
             archive = PROJECT / ".local-runs" / "material-version-archives" / (digest(evidence) + ".json")
+            if "008888-fresh" in path.parts:
+                from app.services.fund_008888_sandbox_identity import folder
+
+                root = next(p for p in path.parents if p.parent.name == "008888-fresh")
+                if root != folder(root.parent.parent.name, root.name) or path.resolve() != path:
+                    raise ValueError("FRESH_ARCHIVE_PATH")
+                archive = root / "versions" / (digest(evidence) + ".json")
         if not location_exists(archive):
             save(archive, evidence, share_materials=share)
     return save(path, value, replace=True, share_materials=share)

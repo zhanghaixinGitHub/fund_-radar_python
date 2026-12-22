@@ -58,6 +58,26 @@ function Test-FundSupplementClosed {
     return ($Guard.supplement_closed -eq $true -or $Guard.supplement_allowed -eq $false)
 }
 
+function Write-FundLaunchResult {
+    param($Result, [string]$Reason)
+    if ($FundCode -eq '008888' -and $Result.before_new_work -eq 'STOP' -and $locked) {
+        # A memory receipt cannot change the gate decision or expose the raw error.
+        $Result['startup_memory'] = 'UNCONFIRMED'
+        try {
+            if ($Reason -cmatch '\A[A-Z0-9_]{1,90}\z' -and $stage -ne 'session') {
+                $receipt = & $pythonExe -B -m app.commands.fund_daily_start_memory --stage $stage --reason $Reason 2>&1
+                if ($LASTEXITCODE -eq 0 -and $receipt -is [string] -and
+                    $receipt -cin @('RECORDED','ALREADY_RECORDED')) {
+                    $Result['startup_memory'] = $receipt
+                }
+            }
+        } catch {
+            $Result['startup_memory'] = 'UNCONFIRMED'
+        }
+    }
+    $Result | ConvertTo-Json -Depth 12 -Compress
+}
+
 $stage = 'session'
 $diagnostic = @{}
 $workspaceKey = $PSScriptRoot.ToUpperInvariant() -replace '[^A-Z0-9]', '_'
@@ -82,8 +102,9 @@ try {
     $ticket = Read-FundArmResult
     if ($expected.initialize) {
         if ($ticket.guard.stop_new_work -or (Test-FundSupplementClosed $ticket.guard)) {
-            @{fund_code=$FundCode; stage='arm'; guard=$ticket.guard.status; prior=$expected.prior;
-              before_new_work='STOP'; initialized=$false} | ConvertTo-Json -Depth 4 -Compress
+            $reason = if ($ticket.guard.stop_new_work) { $ticket.guard.status } else { 'SUPPLEMENT_CLOSED' }
+            Write-FundLaunchResult @{fund_code=$FundCode; stage='arm'; guard=$ticket.guard.status; prior=$expected.prior;
+              before_new_work='STOP'; initialized=$false} $reason
             return
         }
         if ($ticket.identity -or (Test-Path -LiteralPath (Join-Path $expected.run_dir 'run.json'))) {
@@ -100,7 +121,8 @@ try {
     }
     if (!$ticket.identity) { throw 'DAILY_START_NOT_BOUND' }
     if ($expected.no_position) {
-        @{fund_code=$FundCode; status='NO_POSITIVE_POSITION'; before_new_work='STOP'} | ConvertTo-Json -Compress
+        Write-FundLaunchResult @{fund_code=$FundCode; status='NO_POSITIVE_POSITION';
+            before_new_work='STOP'} 'NO_POSITIVE_POSITION'
         return
     }
     if (!$ticket.guard.stop_new_work) {
@@ -140,11 +162,13 @@ try {
         $short.commander = @{status=$status.status; action=$status.funds[0].action; counts=$status.funds[0].counts;
                              next_action=$status.next_action}
     }
-    $short | ConvertTo-Json -Depth 12 -Compress
+    $reason = if ($ticket.guard.stop_new_work) { $ticket.guard.status } else { $focus.guard.status }
+    Write-FundLaunchResult $short $reason
 } catch {
     $code = $_.Exception.Message
     if ($code -cnotmatch '\A(DAILY_START|FOCUS)_[A-Z0-9_]{1,80}\z') { $code = 'DAILY_START_FAILED' }
-    (@{stage=$stage; error=$code; before_new_work='STOP'} + $diagnostic) | ConvertTo-Json -Compress
+    $reason = if ($diagnostic.guard) { $diagnostic.guard } else { $code }
+    Write-FundLaunchResult (@{stage=$stage; error=$code; before_new_work='STOP'} + $diagnostic) $reason
     exit 1
 } finally {
     [Console]::OutputEncoding = $encoding

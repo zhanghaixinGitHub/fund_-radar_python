@@ -37,7 +37,11 @@ def _batch(scope, row, cutoff, *, directory=None):
     proof = Path(row["evidence_ref"])
     root = proof.parent.parent if directory is None else Path(directory).absolute()
     path = root / "supplement-funds" / (code + ".json")
-    _check(path.is_absolute() and path.resolve() == path and root.parent == PROJECT / ".local-runs")
+    _check(path.is_absolute() and path.resolve() == path)
+    if root.parent != PROJECT / ".local-runs":
+        from app.services.fund_008888_sandbox_identity import bound
+
+        _check(code == "008888" and directory is not None and scope_of(bound(root)) == scope)
     if proof != path:
         # 合并后 evidence_ref 指向独立核查文件。只接受同一轮同一份额的凭证，仍逐一验原始来源。
         _check(directory is not None and stamp(row["information_cutoff"]) == stamp(cutoff))

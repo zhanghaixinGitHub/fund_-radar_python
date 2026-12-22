@@ -318,6 +318,19 @@ class Preparation:
         cutoff = datetime.fromisoformat(scope.cutoff)
         through = datetime.fromisoformat(account["advice_as_of"])
         require(cutoff <= through <= self.clock(), "EXECUTION_TIME")
+        if account.get("research_estimate") is not None:
+            from app.services.fund_008888_research_estimate import CONFIRMED_PLATFORM, MISSING, validate
+
+            require(scope.fund_code == "008888" and account.get("pending") == ["advice_conditions"]
+                    and "trade_conditions" not in account, "ESTIMATE_SCOPE")
+            estimate = account["research_estimate"]
+            result.update(status="ESTIMATED", advice_only=True, execution_approved=False,
+                          platform=CONFIRMED_PLATFORM, missing=list(MISSING), estimate=estimate,
+                          conditions=digest(estimate), checked_at=through.isoformat(),
+                          version=digest(account["business_version"]),
+                          overlap=overlap(account["positions"], owner_hash=scope.owner_hash, as_of=through))
+            validate(result, digest(scope.keys()), scope.fund_code, cutoff)
+            return result
         if account.get("pending"):
             return dict(result, missing=account["pending"])
         if scope.fund_code == "017437":

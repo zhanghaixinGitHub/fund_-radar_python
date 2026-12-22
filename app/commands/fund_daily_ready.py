@@ -7,7 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 from app.db.session import get_nav_sample_storage_engine
-from app.services.direction_1d_protocol import digest
+from app.services.daily_shared_inputs import check_object_path
+from app.services.direction_1d_protocol import ZONE, digest
 from app.services.fund_daily_prediction_v2 import adoption
 from app.services.fund_daily_scope import select_single_holding, single_run_name
 from app.services.fund_evidence_index import PILOT
@@ -26,12 +27,35 @@ from app.services.prediction_daily_guidance import scheduled_information_cutoff
 from app.services.prediction_window_v2 import window
 
 
+def _account_state(directory, owner, code, at, current):
+    """已有日批必须用它自己的编号读本轮凭据。未派发的临时编号只存在于内存中。"""
+    path = directory / "run.json"
+    check_object_path(LOCAL, directory, path)
+    if not path.exists():
+        require(not (directory / "supplement-catalog.json").exists()
+                and not (directory / "supplement-funds" / f"{code}.json").exists(), "READY_ORPHAN_RECEIPTS")
+        return dict(checked_at=at.isoformat(), owner_user_id=owner, scope=[code], scope_hash=digest([code]),
+                    scope_selection=select_single_holding(code, [code]), window=current,
+                    supplement_run_id="preflight-" + at.date().isoformat() + "-" + code)
+    state = read(path)
+    checked = datetime.fromisoformat(state["checked_at"])
+    day = at.astimezone(ZONE).date()
+    selected = [] if state.get("status") == "NO_POSITIVE_POSITION" else [code]
+    require(state.get("owner_user_id") == owner and state.get("window") == current
+            and state.get("scope") == selected and state.get("scope_hash") == digest(selected)
+            and state.get("scope_selection") == select_single_holding(code, selected)
+            and checked.tzinfo is not None and checked.astimezone(ZONE).date() == day and checked <= at
+            and state.get("checklist_day", str(day)) == str(day), "READY_EXISTING_CONTEXT")
+    # Preparation.bind 会在传入对象上复算月评，预检只操作独立顶层副本。
+    return dict(state)
+
+
 def _account(owner, code, at, current):
-    state = dict(checked_at=at.isoformat(), owner_user_id=owner, scope=[code], scope_hash=digest([code]),
-                 scope_selection=select_single_holding(code, [code]), window=current,
-                 supplement_run_id="preflight-" + at.date().isoformat() + "-" + code)
-    scope = scope_of(state)
     directory = LOCAL / single_run_name(at, code)
+    state = _account_state(directory, owner, code, at, current)
+    if not state["scope"]:
+        return None, dict(positive=False, skipped="NO_POSITIVE_POSITION")
+    scope = scope_of(state)
     readers = AccountReaders(directory)
     if not readers.positions(scope)["positive"]:
         return scope, dict(positive=False, skipped="NO_POSITIVE_POSITION")

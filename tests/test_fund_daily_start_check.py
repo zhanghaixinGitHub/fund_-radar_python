@@ -55,6 +55,86 @@ def test_dispatch_fails_closed(launch, change):
         check.inspect_start(CODE)
 
 
+@pytest.fixture
+def early(launch, monkeypatch):
+    at = datetime.fromisoformat("2026-12-22T00:27:40.739000+08:00")
+    launch.execute("UPDATE automation_runs SET created_at=?, status='IN_PROGRESS'", (int(at.timestamp() * 1000),))
+    launch.commit()
+    monkeypatch.setattr(check, "now", lambda: at)
+    monkeypatch.setattr(check, "sleep", lambda _: pytest.fail("未核实原派发不得等待"))
+    return at.replace(minute=30, second=0, microsecond=0)
+
+
+@pytest.mark.parametrize("lead", [139.261, 130.166, 119, 0.001])
+def test_early_wakeup_waits_in_one_cli_invocation(early, lead, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(check, "now", lambda: early - timedelta(seconds=lead))
+
+    def wait(seconds):
+        assert not (check.PROJECT / ".local-runs").exists()
+        calls.append(seconds)
+        monkeypatch.setattr(check, "now", lambda: early)
+
+    monkeypatch.setattr(check, "sleep", wait)
+    monkeypatch.setattr(check, "_prior", lambda root, code, at: calls.append(at))
+    assert check.main(["--fund-code", CODE]) == 0
+    expected = json.loads(capsys.readouterr().out)
+    assert calls == [lead, early]
+    assert expected["day"] == "2026-12-22" and expected["initialize"] is True
+    assert not Path(expected["run_dir"]).exists()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE automation_runs SET status='PENDING_REVIEW'",
+    "UPDATE automation_runs SET status='ERROR'",
+    "UPDATE automation_runs SET status='CANCELED'",
+    "UPDATE automation_runs SET thread_id='other'",
+    "UPDATE automations SET status='PAUSED'",
+    "INSERT INTO automation_runs SELECT * FROM automation_runs",
+])
+@pytest.mark.parametrize("during", [False, True])
+def test_early_dispatch_invalid_before_or_during_wait(early, launch, monkeypatch, change, during):
+    def invalidate(_):
+        launch.execute(change)
+        launch.commit()
+        if during:
+            monkeypatch.setattr(check, "now", lambda: early)
+
+    if during:
+        monkeypatch.setattr(check, "sleep", invalidate)
+    else:
+        invalidate(None)
+    with pytest.raises(ValueError, match="DAILY_START_DISPATCH_MISMATCH"):
+        check.inspect_start(CODE)
+
+
+@pytest.mark.parametrize("change", ["clock", "day", "thread", "replaced", "ticket"])
+def test_wait_never_moves_to_another_batch(early, launch, monkeypatch, change):
+    def wake(_):
+        resumed = {"clock": early - timedelta(seconds=1), "day": early + timedelta(days=1)}.get(change, early)
+        monkeypatch.setattr(check, "now", lambda: resumed)
+        if change == "thread":
+            monkeypatch.setenv("CODEX_THREAD_ID", "another-thread")
+        if change == "replaced":
+            launch.execute("UPDATE automation_runs SET created_at=created_at+1")
+            launch.commit()
+        if change == "ticket":
+            path = check.PROJECT / ".local-runs/daily-recovery/funds" / CODE / "armed.json"
+            versioned_save(path, {"day": str(early.date()), "enabled": False})
+
+    monkeypatch.setattr(check, "sleep", wake)
+    with pytest.raises(ValueError, match="DAILY_START_(SESSION_OR_TIME|DISPATCH_MISMATCH|CLOSED_OR_CHANGED)"):
+        check.inspect_start(CODE)
+
+
+def test_early_wait_is_only_for_008888(early, monkeypatch):
+    for other in ("002112", "017437"):
+        with pytest.raises(ValueError, match="DAILY_START_SESSION_OR_TIME"):
+            check.inspect_start(other)
+    monkeypatch.setattr(check, "now", lambda: early)
+    assert check.inspect_start(CODE)["initialize"]
+
+
 def test_no_takeover_or_reinitialization(launch):
     first = check.inspect_start(CODE)
     directory = Path(first["run_dir"])
@@ -140,6 +220,7 @@ if stage == 'start_check':
 elif stage == 'arm':
     info.update(identity={'job_id':'job'} if armed else None,enabled=True,thread_id='scheduled-thread',
                 armed_at='start',guard={'stop_new_work':mode in ('stop','firststop'),
+                                         'status':'PAUSED_METER' if mode in ('stop','firststop') else 'OPEN',
                                          'supplement_closed':mode=='firstlate','supplement_allowed':mode!='firstdenied'})
 elif stage == 'prediction':
     assert sys.argv[1:] == ['--initialize-only','--single-fund','008888']
@@ -172,6 +253,7 @@ elif stage == 'focus':
             info.update(local={'summary':{'rating':{'score':'46.2'}}})
             if mode=='combinedstop':
                 info['before_new_work']='STOP'
+                info['guard']['status']='PAUSED_TOKEN_RESERVE'
             if mode=='combinedlate':
                 info['before_new_work']='EXISTING_ONLY'
     if mode=='late':
@@ -181,6 +263,14 @@ sys.exit(2 if stage=='commander' else 0)
 """
     for name in ("start_check", "arm", "prediction", "commander", "focus"):
         (modules / f"fund_daily_{name}.py").write_text(stub, encoding="utf-8")
+    (modules / "fund_daily_start_memory.py").write_text("""
+import os, sys
+from pathlib import Path
+Path("note.txt").write_text(" ".join(sys.argv[1:]))
+if os.environ["SCENARIO"] == "failure":
+    sys.exit("sensitive")
+print("RECORDED")
+""", encoding="utf-8")
     shell = "powershell.exe" if scenario == "combinedps5" else shutil.which("pwsh.exe") or "powershell.exe"
     policy = ["-ExecutionPolicy", "RemoteSigned"] if shell == "powershell.exe" else []
     run = subprocess.run([shell, "-NoProfile", "-NonInteractive", *policy, "-File", str(script), "-FundCode", CODE],
@@ -190,6 +280,16 @@ sys.exit(2 if stage=='commander' else 0)
     assert (modules.parents[1] / "steps.txt").read_text().strip() == steps
     assert len(run.stdout) < (8192 if full else 1500) and b"sensitive" not in run.stdout
     result = json.loads(run.stdout.decode("utf-8-sig"))
+    note = modules.parents[1] / "note.txt"
+    if result.get("before_new_work") == "STOP":
+        assert result["startup_memory"] == ("UNCONFIRMED" if scenario == "failure" else "RECORDED")
+        assert note.is_file()
+        if scenario == "guard":
+            assert note.read_text() == "--stage prediction --reason PAUSED_TOKEN_LIMIT"
+        if scenario == "combinedstop":
+            assert note.read_text() == "--stage focus --reason PAUSED_TOKEN_RESERVE"
+    else:
+        assert not note.exists() and "startup_memory" not in result
     if scenario not in ("failure", "diagnostic", "guard", "empty"):
         assert result["prior"] == {"pending": 3}
     if scenario in ("stop", "firststop", "firstlate", "firstdenied", "failure", "empty", "diagnostic", "guard"):

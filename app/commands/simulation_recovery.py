@@ -17,6 +17,15 @@ def main(argv=None):
             result = {"storage_checked_at": recovery.check_storage().isoformat()}
         elif args.apply:
             result = recovery.run_cycle()
+            # 已退出账户锁。只在原登录巡检取样，统计故障不能把已完成的账户检查报为失败。
+            try:
+                from app.services.fund_daily_resource_watch import after_recovery
+
+                after_recovery()
+            except (recovery.StorageStop, OSError):
+                raise
+            except Exception as error:
+                result = dict(result, resource_check=type(error).__name__)
         else:
             result = recovery._read(recovery.ROOT / "latest.json").get("summary", {"status": "NO_REPORT"})
         print(json.dumps(result, ensure_ascii=True))

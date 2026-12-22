@@ -190,8 +190,14 @@ def _check_market_refresh(directory, state, code):
 
 
 @analysis_pass()
-def verify_quality(directory, state, business, advice):
+def verify_quality(directory, state, business, advice, *, release_reader=None):
     """每个环节分别给出退回原因，存储异常由外层立即停写。"""
+    if release_reader is not None:
+        from app.services.fund_008888_sandbox_identity import bound
+
+        bound(directory, state)
+    elif "sandbox_008888" in state:
+        raise ValueError("DAILY_SANDBOX_RELEASE_READER_REQUIRED")
     code = quality_code(state)
     cutoff = scheduled_information_cutoff(state["window"], code)
     issues = []
@@ -216,7 +222,8 @@ def verify_quality(directory, state, business, advice):
             and row.get("announcement_evidence_current") and row.get("advice_body_current") for row in advice
         ):
             raise ValueError("DAILY_ADVICE_RELEASE_MISMATCH")
-        frozen, cases, adopted_at = _read_release(code, release_id)
+        reader = _read_release if release_reader is None else release_reader
+        frozen, cases, adopted_at = reader(code, release_id)
         if code == "017437" and not any(
             row.get("fund_code") == code and row.get("constraints_current") and row.get("forecast_adopted_at")
             and datetime.fromisoformat(row["forecast_adopted_at"]) == adopted_at
@@ -239,7 +246,16 @@ def verify_quality(directory, state, business, advice):
             assessment = readback(frozen["data"], cases, job_id=supplement_run_id(state))
             analysis["f03"] = assessment
             verify_rating(result["rating"], assessment)
-            verify_execution(business["advice"]["f03_execution"], scope_hash, code, cutoff, assessment)
+            execution = business["advice"]["f03_execution"]
+            verify_execution(execution, scope_hash, code, cutoff, assessment)
+            if execution["status"] == "ESTIMATED":
+                from app.services.fund_008888_research_estimate import NOTE, verify_current
+                from app.services.fund_daily_advice import reference_advice_delivered
+
+                item, = business["advice"]["items"]
+                require(item.get("fund_code") == code and reference_advice_delivered(item)
+                        and item["missing"].count(NOTE) == 1, "ESTIMATE_ADVICE")
+                verify_current(directory, state, execution)
         value = {"release_id": release_id, "periods": sorted(HORIZONS), "market": market, "analysis": analysis}
         if "published_view" in frozen:
             value["binding"] = release_binding(

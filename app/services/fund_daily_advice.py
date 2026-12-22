@@ -86,6 +86,11 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                     matched = (matched and value.get("dailyReferenceAdvice") is True
                                and value.get("missingOptionalFactors") == item["missing"]
                                and value.get("reassessmentConditions") == item["reassessment_conditions"])
+                estimate = (receipt.get("f03_execution") or {}).get("status") == "ESTIMATED"
+                if estimate or (value or {}).get("alipayEstimate"):
+                    from app.services.fund_008888_research_estimate import reference_report
+
+                    matched = matched and estimate and reference_advice_delivered(item) and reference_report(value)
                 applicable, applicability = False, "UNVERIFIED"
                 if matched and backend is not None:
                     try:
@@ -93,6 +98,8 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                             + f"/internal/v1/holding-advice/users/{owner}/funds/{code}/current")
                         applicability = (live or {}).get("applicability", "UNVERIFIED")
                         applicable = bool(live and live.get("reportId") == report_id and applicability == "CURRENT")
+                        if estimate:
+                            applicable = applicable and reference_report(live)
                     except Exception:
                         applicability = "READ_FAILED"
                 check = {"fund_code": code, "report_id": report_id, "read_back": matched,
@@ -125,12 +132,17 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
     return rows
 
 
-def generate_advice(backend, scope, dependencies, *, engine_factory=core_engine):
+def generate_advice(backend, scope, dependencies, *, engine_factory=core_engine, alipay_estimate=False):
     """同轮评分和四周期处理之后执行；未齐的依赖不能借旧建议冒充完成。
 
     每只独立失败，正式接口保存的原文必须与数据库一致。相同输入由正式接口
     复用原报告；这里保留真实生成时间，不改旧报告日期制造新增。
     """
+    if alipay_estimate and (alipay_estimate is not True or scope != ["008888"]):
+        raise ValueError("DAILY_ADVICE_ESTIMATE_SCOPE")
+    params = {"dailyReference": "true"}
+    if alipay_estimate:
+        params["alipayEstimate"] = "true"
     rows = []
     engine = engine_factory()
     try:
@@ -151,7 +163,7 @@ def generate_advice(backend, scope, dependencies, *, engine_factory=core_engine)
                 response = backend.client.post(
                     backend.settings.core_service_base_url
                     + f"/internal/v1/holding-advice/users/{backend.owner}/funds/{code}/generate",
-                    params={"dailyReference": "true"},
+                    params=params,
                     timeout=90,
                 )
                 response.raise_for_status()
@@ -168,6 +180,11 @@ def generate_advice(backend, scope, dependencies, *, engine_factory=core_engine)
                     ).scalar_one()
                 if saved != value:
                     raise ValueError("DAILY_ADVICE_DATABASE_READBACK_MISMATCH")
+                if alipay_estimate or value.get("alipayEstimate"):
+                    from app.services.fund_008888_research_estimate import reference_report
+
+                    if not alipay_estimate or not reference_report(value):
+                        raise ValueError("DAILY_ADVICE_ESTIMATE_MISMATCH")
                 personal = value.get("personalSnapshot") or {}
                 rating = value.get("ratingSnapshot") or {}
                 diagnosis = value.get("diagnosisSnapshot") or {}

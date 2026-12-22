@@ -224,6 +224,11 @@ def aggregate_business(directory, state, *, fund_code=None):
                   "items": preserve(previous.get("items", []), updated) + [
                       item for current in updated.values() for item in current.get("items", [])
                   ]}
+        if section == "advice" and state["scope"] == ["008888"]:
+            # 结束核验还会独立读回建议。估算标记必须随本批更新，不能从上一版建议继承。
+            execution = updated.get("008888", {}).get("f03_execution") or {}
+            if execution.get("status") == "ESTIMATED":
+                result["f03_execution"] = execution
         if section == "ratings":
             result["readback"] = preserve(previous.get("readback", []), updated) + [
                 item for current in updated.values() for item in current.get("readback", [])

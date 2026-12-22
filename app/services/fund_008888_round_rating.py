@@ -98,11 +98,11 @@ def _roundtrip(summary):
 
 def review(directory, cutoff, *, options=None):
     """仅接收本轮已核的原始评分输入，独立调用时从同一持仓的只读事务取得。"""
-    from app.services.fund_008888_round_prepare import DAYS, cutoff_for
+    from app.services.fund_008888_round_prepare import cutoff_for
 
     directory = Path(directory)
     day = cutoff.astimezone(ZONE).date().isoformat()
-    _require(day in DAYS and cutoff.tzinfo is not None and cutoff == cutoff_for(day)
+    _require(cutoff.tzinfo is not None and cutoff == cutoff_for(day)
              and directory == directory.resolve()
              and directory == PROJECT / ".local-runs" / f"daily-prediction-{cutoff_for(day):%Y%m%d}-fund-{CODE}"
              and (cutoff == FIRST or options is not None))

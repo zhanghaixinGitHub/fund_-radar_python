@@ -158,6 +158,47 @@ def test_chip_higher_precision_is_replayed_without_replacing_first(case, monkeyp
             fresh.proofs.check_bytes(fresh.proofs.put("checks", row))
 
 
+def test_chip_last_return_digit_must_recompute_from_both_closes(case, monkeypatch):
+    monkeypatch.setattr(receipts, "PRECISION_FROM", datetime.fromisoformat(CUTOFF))
+    symbol = "980017.SZ"
+    case.quote = [12795.17, 12953.1409, -1.2196, 67351017.514]
+    first = stage(case, "008888", symbol)
+    case.quote = [12795.1709, 12953.1409, -1.2195, 67351017.51409]
+    target = scope("008888")
+    found = consume(case, target, symbol)
+    assert found["status"] == "REUSED_VERIFIED" and found["evidence_sha256"] == first["raw_sha256"]
+    ref = found["evidence_index_ref"]
+    with case.conn.begin():
+        fresh = case.open_sources()
+        assert fresh.store.verify(target, ref["receipt_id"]) == ref
+        assert fresh.cached(symbol, DAY, cutoff=LATER)[1]["sha256"] == first["raw_sha256"]
+        row = common.read(next((case.directory / "checks").glob("*.json")))
+        proof = row["comparison"]
+        assert proof["method"] == "CHIP_FIRST_PRECISION_V2" and proof["selected"] == first["raw_sha256"]
+        assert proof["fields"]["pct_chg"] == {"original": "-1.2196", "observed": "-1.2195"}
+        proof["fields"].pop("pct_chg")
+        with pytest.raises(Unavailable, match="VERSION_CHANGED"):
+            fresh.proofs.check_bytes(fresh.proofs.put("checks", row))
+
+
+@pytest.mark.parametrize("symbol,first_rate,changed", [
+    ("980017.SZ", -1.2196, [12795.17, 12953.1409, -1.2195, 67351017.51409]),
+    ("980017.SZ", -1.2196, [12795.1701, 12953.1409, -1.2195, 67351017.51409]),
+    ("980017.SZ", -1.2196, [12795.1709, 12953.1409, -1.2197, 67351017.51409]),
+    ("980017.SZ", -1.2194, [12795.1709, 12953.1409, -1.2195, 67351017.51409]),
+    ("980017.SZ", -1.2196, [12795.1709, 12953.1408, -1.2195, 67351017.51409]),
+    ("980017.SZ", -1.2196, [12795.1709, 12953.1409, -1.2195, 67351017.51509]),
+    ("000300.SH", -1.2196, [12795.1709, 12953.1409, -1.2195, 67351017.51409]),
+])
+def test_chip_changed_return_alone_or_conflicting_input_is_rejected(case, monkeypatch, symbol, first_rate, changed):
+    monkeypatch.setattr(receipts, "PRECISION_FROM", datetime.fromisoformat(CUTOFF))
+    case.quote = [12795.17, 12953.1409, first_rate, 67351017.514]
+    stage(case, "008888", symbol)
+    case.quote = changed
+    assert consume(case, scope("008888"), symbol)["status"] != "REUSED_VERIFIED"
+    assert not (case.directory / "checks").exists()
+
+
 @pytest.mark.parametrize("symbol,changed,new_rule", [
     ("980017.SZ", [12953.1409, 12932.8406, 0.157, 79024503.46406], False),
     ("000300.SH", [12953.1409, 12932.8406, 0.157, 79024503.46406], True),

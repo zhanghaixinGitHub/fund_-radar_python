@@ -172,6 +172,11 @@ def maintain(scope, *, options, directory, budget, clock):
         local = PROJECT / ".local-runs"
         directory = Path(directory).resolve()
         root = (local if directory.is_relative_to(local) else directory) / "stage4-rating-receipts"
+        if code == "008888" and directory.name == "batch" and directory.parent.parent.name == "008888-fresh":
+            from app.services.fund_008888_sandbox_identity import bound
+
+            bound(directory)
+            root = directory / "stage4-rating-receipts"
         if code == "002112" and options.get("available", {}).get("_debon_review") == "RECEIPTS_V1":
             # 已按本月原始分页核过的不再查。损坏、无权或时间不符时保持原错误。
             tasks = [t for t in tasks if checks.get(t[0], {}).get("status") in (None, "NOT_COLLECTED")]

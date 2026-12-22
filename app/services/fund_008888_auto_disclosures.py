@@ -51,12 +51,13 @@ def _discovery(directory, state, cutoff):
     return doc
 
 
-def _catalog(doc, code, cutoff):
+def _catalog(doc, code, cutoff, sample_root=None):
     """把本次查询和原始缓存逐行对上。日期不明、跨页截断或晚发条目都不能证明没变。"""
     entry = doc["details"]["samples"]["notice_catalog_" + code]
     url = CATALOG_URL + f"?fundcode={code}&pageIndex=1&pageSize=100&type=0"
     key = digest([url, [cutoff.isoformat(), ""], "pilot-v3"])[:32]
-    cache = PROJECT / ".local-runs/daily-directory-samples" / str(cutoff.date()) / cutoff.strftime("%H%M")
+    root = sample_root or PROJECT / ".local-runs"
+    cache = root / "daily-directory-samples" / str(cutoff.date()) / cutoff.strftime("%H%M")
     saved = read(cache / (key + ".json"))
     at = company._time(entry["observed_at"])
     _require(entry["status"] == "SAMPLE" and entry["group"] == "companies" and entry["url"] == url
@@ -370,6 +371,13 @@ def collect(directory, state, tasks, *, guard):
     window = state["window"]
     cutoff = scope.scheduled_information_cutoff(window, CODE)
     _require(state["scope"] == [CODE] and scope.active(CODE, window), "SCOPE")
+    sample_root = PROJECT / ".local-runs"
+    fresh = state.get("sandbox_008888") == "FRESH_V1"
+    if fresh:
+        from app.services.fund_008888_sandbox_identity import bound
+
+        _require(identity(bound(directory)) == identity(state), "SAMPLE_BINDING")
+        sample_root = directory.parent
     failures = {}
 
     def attempt(key, fn, *args):
@@ -390,7 +398,7 @@ def collect(directory, state, tasks, *, guard):
         for code in (CODE, ETF):
             if code == ETF and not fields.intersection(COMPANIES | {"TARGET:159995", "prediction_exposure"}):
                 continue
-            if pair := attempt("catalog_" + code, _catalog, doc, code, cutoff):
+            if pair := attempt("catalog_" + code, _catalog, doc, code, cutoff, *((sample_root,) if fresh else ())):
                 catalogs[code] = pair
         if fields - {"NOTICES", "VALUATION_CALENDAR"}:
             book = attempt("portfolio", _portfolio, directory, profile, doc, cutoff)
@@ -415,7 +423,7 @@ def collect(directory, state, tasks, *, guard):
                         notices[key] = attempt(key, _notice, row, items.get(key), cutoff)
     extra = {}
     if fields.intersection(COMPANIES) and book and {CODE, ETF} <= reports.keys():
-        extra["companies"] = attempt("company_review", supplements.companies, PROJECT / ".local-runs",
+        extra["companies"] = attempt("company_review", supplements.companies, sample_root,
                                      doc, book, cutoff, guard)
         extra["fund_notices"] = attempt("fund_notices", _fund_notices, catalogs, notices, cutoff, guard)
     if "discovery_basics" in fields and CODE in reports:

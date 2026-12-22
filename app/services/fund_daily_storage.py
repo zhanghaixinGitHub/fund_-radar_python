@@ -142,11 +142,15 @@ def snapshot(project, at, *, prior=None, sessions=None, reruns=None):
         data = inventory(roots, seen=seen)
     except (FileNotFoundError, PermissionError) as error:
         data = {"issues": [type(error).__name__], "buckets": {}, "scope": sorted(roots), "allocated": None}
-    extra = expand(project, at, prior or {}, seen, sessions or {})
+    # 扩展区超限不应抹去单独点清的业务批次和启动包。两种范围绝不互相代替。
+    data["core_allocated"] = data["allocated"]
+    policy = "selected-v5"
+    cached = prior if prior and prior.get("scope", [])[:1] == [policy] else {}
+    extra = expand(project, at, cached, seen, sessions or {})
     data["buckets"].update(extra.pop("buckets"))
     data["issues"].extend(extra.pop("issues"))
     data.update(extra)
-    data["scope"] = ["selected-v3", *sorted(roots), *sorted(extra_roots(project))]
+    data["scope"] = [policy, *sorted(roots), *sorted(extra_roots(project))]
     data["allocated"] = None if data["issues"] else sum(
         c["allocated"] for row in data["buckets"].values() for c in row.values()
     )
@@ -161,7 +165,7 @@ def snapshot(project, at, *, prior=None, sessions=None, reruns=None):
             continue
         checked_empty = False
         break
-    if checked_empty and data["allocated"] is not None and not reruns:
+    if checked_empty and data["core_allocated"] is not None and not reruns:
         data["next_scope"] = {
             "scope_day": str(tomorrow), "scope": data["scope"],
             "allocated": sum(row["allocated"] for row in data["buckets"].get("runtime", {}).values()),
@@ -186,11 +190,13 @@ def difference(first, end):
     overnight = first["scope_day"] != end["scope_day"]
     if overnight:
         first = first.get("next_scope") or {}
+    core_only = overnight and first.get("runtime_only")
+    size = end.get("core_allocated", end.get("allocated")) if core_only else end.get("allocated")
     if (first.get("scope_day") != end["scope_day"] or first.get("scope") != end["scope"]
-            or first.get("allocated") is None or end.get("allocated") is None):
+            or first.get("allocated") is None or size is None):
         result["issues"].append("SCOPE_INCOMPARABLE")
         return result
-    if overnight and first.get("runtime_only"):
+    if core_only:
         # 昨晚已核过今日批次目录为空，只与相同的启动包、日志和今日三批次比较。
         size = sum(v for k, v in _sizes(end).items() if k in CODES or k == "runtime")
     else:
@@ -207,3 +213,18 @@ def difference(first, end):
     result["accounted_net"] = result["sample_net"] + (result["sessions_net"] or 0)
     result["unassigned"] = result["drive_net"] - result["accounted_net"]
     return result
+
+
+def sample_window(prior, disk):
+    """原首点始终保留。首点有缺测时，另从首个完整同口径样本算区间，不反推早段。"""
+    point = {k: v for k, v in disk.items() if k != "index"}
+    first = prior.get("first") or point
+    start = prior.get("comparable_first", first)
+    if start.get("allocated") is None or start["scope"] != disk["scope"]:
+        start = point if disk["allocated"] is not None else first
+    delta = difference(start, disk)
+    extra = {}
+    if start is not first:
+        extra["comparable_first"] = start
+        extra["before_comparable"] = difference(first, start)
+    return first, delta, extra

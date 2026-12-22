@@ -53,7 +53,7 @@ def navs(c, code, source_id, start, end):
     ]
 
 
-def observe(c, code, source_row, rows, now):
+def observe(c, code, source_row, rows, now, *, existing_only=False, missing_versions=None):
     """旧库首次加入时只记现在读取；同值版本重用且不续期，后来修订追加。"""
     result = []
     for row in rows:
@@ -67,24 +67,25 @@ def observe(c, code, source_row, rows, now):
             "source_id": str(source_row["source_id"]),
         }
         h = digest(payload)
-        c.execute(
-            text("""
+        if not existing_only:
+            c.execute(
+                text("""
           INSERT INTO
           direction_1d_source_version(version_id,fund_code,source_id,kind,business_date,content_hash,payload,received_at,expires_at)
           VALUES(:id,:code,:source,'NAV',:day,:hash,CAST(:payload AS jsonb),:now,:expires)
           ON CONFLICT(fund_code,source_id,kind,business_date,content_hash) DO NOTHING
         """),
-            {
-                "id": uuid4(),
-                "code": code,
-                "source": source_row["source_id"],
-                "day": row["nav_date"],
-                "hash": h,
-                "payload": canonical(payload),
-                "now": now,
-                "expires": now + timedelta(days=source_row["retention_days"]),
-            },
-        )
+                {
+                    "id": uuid4(),
+                    "code": code,
+                    "source": source_row["source_id"],
+                    "day": row["nav_date"],
+                    "hash": h,
+                    "payload": canonical(payload),
+                    "now": now,
+                    "expires": now + timedelta(days=source_row["retention_days"]),
+                },
+            )
         version = (
             c.execute(
                 text("""SELECT version_id,received_at,expires_at FROM direction_1d_source_version
@@ -92,8 +93,17 @@ def observe(c, code, source_row, rows, now):
                 {"code": code, "source": source_row["source_id"], "day": row["nav_date"], "hash": h},
             )
             .mappings()
-            .one()
+            .one_or_none()
         )
+        if (existing_only and missing_versions is not None
+                and (version is None or version["received_at"] > now)):
+            # 截点后新登记的行仍算当时未登记。不能返回给预测或倒填首次收取时间。
+            missing_versions.append(payload["nav_date"])
+            continue
+        if version is None:
+            raise ValueError("NAV_VERSION_MISSING")
+        if existing_only and version["received_at"] > now:
+            raise ValueError("NAV_VERSION_AFTER_CUTOFF")
         if version["expires_at"] <= now:
             raise ValueError("EVIDENCE_EXPIRED")
         result.append(

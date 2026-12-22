@@ -396,9 +396,17 @@ def companies(root, doc, book, cutoff, guard):
     stocks = {s["code"][:6]: s for s in book["top10"]}
     _check(len(stocks) == len(book["top10"]) == 10, "TEN_STOCKS")
     found, conflicts, queries = _query_index(root, doc, stocks, cutoff)
-    index, blocked, trace, gaps = _history(root, doc["identity"], stocks, cutoff, guard)
-    comparison = _previous(root, doc["identity"], book, stocks, cutoff, found, guard)
-    if root == company.ROOT.parent.resolve():
+    fresh = root.parent.name == "008888-fresh"
+    if fresh:
+        from app.services.fund_008888_sandbox_identity import bound
+        from app.services.fund_daily_commander import identity
+
+        _check(identity(bound(root / "batch")) == doc["identity"], "SAMPLE_BINDING")
+        index, blocked, trace, gaps, comparison = {}, set(), [], ["NO_HISTORY_IN_FRESH_BATCH"], None
+    else:
+        index, blocked, trace, gaps = _history(root, doc["identity"], stocks, cutoff, guard)
+        comparison = _previous(root, doc["identity"], book, stocks, cutoff, found, guard)
+    if fresh or root == company.ROOT.parent.resolve():
         guard()
         try:
             _financials(index, blocked, stocks, found, cutoff)

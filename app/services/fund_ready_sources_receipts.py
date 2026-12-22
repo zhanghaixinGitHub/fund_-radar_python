@@ -164,6 +164,23 @@ def original(item, *, allow_empty=False):
 PRECISION_FROM = datetime(2026, 12, 19, 9, 40, tzinfo=ZONE)
 
 
+def _chip_return_precision(old, new, changes):
+    """仅收盘精度增加引起的末位进位。两版各自按同一昨收复算，拒绝半格边界。"""
+    unit = Decimal("0.0001")
+    if "close" not in changes or old["pre_close"] != new["pre_close"]:
+        return False
+    previous = Decimal(old["pre_close"])
+    before, after = (Decimal(row["pct_chg"]) for row in (old, new))
+    if abs(after - before) != unit or before * after <= 0:
+        return False
+    for row, rate in ((old, before), (new, after)):
+        # 交叉相乘判定是否严格落在四位小数的舍入区间内，不用原解析器的宽容差。
+        delta = (Decimal(row["close"]) - previous) * 100
+        if rate.as_tuple().exponent != -4 or abs(delta - rate * previous) * 2 >= unit * previous:
+            return False
+    return True
+
+
 def _chip_precision(first, current, binding, parsed, bodies):
     # 仅比较首收已显示的位数。不能把后来增加的精度写进首收，也不放宽其他指数的复核。
     diff = "VERSION_CHANGED"
@@ -178,6 +195,11 @@ def _chip_precision(first, current, binding, parsed, bodies):
     for i, key in enumerate(FIELDS):
         if old[key] == new[key]:
             continue
+        if key == "pct_chg":
+            check(_chip_return_precision(old, new, changes), diff)
+            changes[key] = dict(original=old[key], observed=new[key])
+            bodies[1]["data"]["items"][0][i] = bodies[0]["data"]["items"][0][i]
+            continue
         places = {"close": 2, "amount": 3}.get(key)
         check(places is not None, diff)
         before, after = Decimal(old[key]), Decimal(new[key])
@@ -189,7 +211,8 @@ def _chip_precision(first, current, binding, parsed, bodies):
         changes[key] = dict(original=old[key], observed=new[key])
         bodies[1]["data"]["items"][0][i] = bodies[0]["data"]["items"][0][i]
     check(changes, diff)
-    return dict(method="CHIP_FIRST_PRECISION_V1", fields=changes, selected=first["sha256"])
+    method = "CHIP_FIRST_PRECISION_V2" if "pct_chg" in changes else "CHIP_FIRST_PRECISION_V1"
+    return dict(method=method, fields=changes, selected=first["sha256"])
 
 
 def same_response(first, current, *, binding=None):

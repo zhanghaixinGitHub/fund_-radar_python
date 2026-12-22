@@ -132,10 +132,20 @@ def local_review(directory, cutoff, as_of):
     if "quotes" not in groups:
         return None
     binding = replay.identity(state)
-    _check(directory.parent == PROJECT / ".local-runs" and binding["scope"] == [CODE]
-           and replay._time(replay.scope_of(state).cutoff) == cutoff and str(cutoff.date()) >= auto.FIRST,
+    fresh = state.get("sandbox_008888") == "FRESH_V1"
+    _check((fresh or directory.parent == PROJECT / ".local-runs") and binding["scope"] == [CODE]
+           and replay._time(replay.scope_of(state).cutoff) == cutoff
+           and (str(cutoff.date()) >= auto.FIRST or fresh and str(cutoff.date()) == "2026-12-21"),
            "LOCAL_SCOPE")
-    armed, _, limit, _ = _session(directory, binding, cutoff, as_of)
+    if fresh:
+        from app.services.fund_008888_sandbox_identity import bound
+
+        bound(directory, state)
+        armed = replay._time(state["created_at"])
+        limit = min(armed + timedelta(minutes=30), replay._time(binding["window"]["deadline_at"]), as_of)
+        _check(cutoff <= armed <= limit <= replay._time(state["checked_at"]), "FRESH_TIME")
+    else:
+        armed, _, limit, _ = _session(directory, binding, cutoff, as_of)
     checked = replay._time(groups["quotes"]["at"])
     _check(armed <= checked <= limit, "LOCAL_TIME")
     ledger = read(directory / "supplement-funds" / f"{CODE}.json")

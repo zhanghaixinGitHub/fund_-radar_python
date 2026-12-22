@@ -35,7 +35,6 @@ REVIEW_FROM = datetime(2026, 12, 17, 20, 36, tzinfo=ZONE)
 PAIRS = {CODE: ETF, "012630": "159801", "012970": "159813"}
 QUARTER = {CODE: ("MATERIALS", "market-maintenance"), ETF: ("TARGET:159995", "prediction-lookthrough")}
 BASE = PROJECT / ".local-runs"
-LEDGER = BASE / "daily-prediction-20261216-fund-008888/supplement-funds/008888.json"
 ISSUERS = BASE / "008888-company-operations-20261204/verified-evidence.json"
 # 这是脚本适用的已复核版本。重出报告或历史收件时间改变一律重新核查。
 REPORT_REFS = "b054fe71206482278cc04219161e10d27b4fc4727de4de434b679eb5c9ae2415"
@@ -140,16 +139,51 @@ def _combine(direct, etf):
 
 
 def _disclosed(cutoff):
-    ledger = read(LEDGER)
-    _check(ledger["fund_code"] == CODE, "LEDGER")
-    selected = [r for r in ledger["items"] if r["field"] in {v[0] for v in QUARTER.values()}]
-    refs = {r["field"]: r["observations"]["source"] for r in selected}
-    _check(len(selected) == len(refs) == 2 and digest(refs) == REPORT_REFS, "REPORT_REFERENCE")
-    data, reports = {}, {}
+    """直接按两只基金的档案定位原始披露，保留同一组固定版本和首收时刻的校验。"""
+    root = Path(get_settings().fund_material_directory)
+    data, reports, refs = {}, {}, {}
+    for code, (field, subdir) in QUARTER.items():
+        data[code] = _local(root / f"{code}.json")
+        report = max(data[code]["reports"], key=lambda row: row["endDate"])
+        catalog = _local(root / subdir / "funds" / f"{code}.json")
+        article = report["sourceArticleId"]
+        item = catalog["entries"][article]
+        _check(catalog["fund_code" if code == CODE else "target_fund_code"] == code
+               and item["report_id"] == report["id"] and item["entry"]["id"] == article
+               and item["status"] == "PUBLISHED" and not item["issues"]
+               and item["fingerprint"] == digest(item["entry"]), "REPORT_REGISTRATION")
+        refs[field] = item["source"]
+    _check(len(refs) == 2 and digest(refs) == REPORT_REFS, "REPORT_REFERENCE")
     for code, (field, _) in QUARTER.items():
-        data[code] = _local(Path(get_settings().fund_material_directory) / f"{code}.json")
         reports[code] = _quarter(code, data[code], refs[field], cutoff)
     return _combine(reports[CODE], reports[ETF]), data[CODE]["companies"]
+
+
+def identity_report(proof, reviewed):
+    """两份管理人估值公告的身份引文来自同一季报。按原文和首收登记重建单篇核对材料。"""
+    _check(digest(proof) == "b3238906a31655b637319f09cd9818638fa0557b75a91747fe251e4b2b1b54b3",
+           "IDENTITY_REFERENCE")
+    root = Path(get_settings().fund_material_directory) / QUARTER[CODE][1]
+    catalog = _local(root / "funds" / f"{CODE}.json")
+    article = proof["document_id"].removeprefix("manual20261028:quarter:")
+    item = catalog["entries"][article]
+    report = item["source"]
+    key = report["sha256"]
+    _check(catalog["fund_code"] == CODE and key == item["report_id"] and item["entry"]["id"] == article
+           and item["status"] == "PUBLISHED" and not item["issues"] and item["fingerprint"] == digest(item["entry"])
+           and report["url"] == BODY_URL and report["params"] == announcement_params(article)
+           and re.fullmatch("[a-f0-9]{64}", key) and report["file"] == f"sources/{key}.json", "IDENTITY_REPORT")
+    _dates(report["published_on"], report["received_at"], reviewed)
+    path = root / report["file"]
+    data = _raw(path, key, 512 * 1024)["data"]
+    _check(article == data["art_code"] == report["article_id"] and report["published_on"] == data["notice_date"][:10]
+           and any(s["stock"] == CODE and s["short_name"].endswith("联接C") for s in data["security"]),
+           "IDENTITY_ARTICLE")
+    body = data["notice_content"]
+    document = dict(id=proof["document_id"], kind="REPORT", codes=[CODE], body=body, body_hash=digest(body),
+                    available_at=report["received_at"], published_date=report["published_on"],
+                    url=BODY_URL, raw_sha256=key)
+    return dict(fund_code=CODE, documents=[document])
 
 
 def _monthly(cutoff, exposure):

@@ -267,4 +267,12 @@ def daily_view(directory, cutoff, end, *, home=HOME):
                    columns="交易日、前十上涨及下跌家数、贡献百分点、样本增减万份、估算万元",
                    daily=rows, limits="区间实收，不补签单日首收。按各自当日单位净值估算，非实际现金或行业净流入。",
                    gaps=result["gaps"][:3])
-    return dict(brief=compact, sources={"window": digest(result)}, formal=False)
+    return dict(brief=compact, sources={"window": digest(result)}, formal=False,
+                participation=participation(details["top10"]["five_day"]))
+
+
+def participation(five):
+    """逐股首尾复算已由 calculate 核验。缺行情者不入表，也不把已列小计当全体。"""
+    return dict(columns="披露前十代码、五日涨跌%、估算贡献百分点。按首尾价，非全行业或基金收益。",
+                rows=[[code[:6], row["change_pct"], row["contribution_pp"]]
+                      for code, row in sorted(five["by_stock"].items())])

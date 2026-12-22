@@ -55,6 +55,16 @@ def failure(error):
     }
 
 
+def _reference_dates(code, dates):
+    """跨年参考日与已核估值日分开，遵循严格审阅和发布已有的 ESTIMATED_OUTLOOK 契约。"""
+    if (code == "008888" and dates.get("horizonId") in {"T5_V1", "T20_V1"}
+            and dates.get("endDateStatus") == "ESTIMATED"
+            and dates["startDate"] >= "2026-12-21"
+            and date.fromisoformat(dates["endDate"]).year > date.fromisoformat(dates["startDate"]).year):
+        return dict(dates, estimatedEndDate=dates["endDate"], endDate=None, endDateStatus="UNVERIFIED")
+    return dates
+
+
 def _missing_dates(horizon, current, reason):
     """保留待核状态；半年名义日期只表示六个月，不表示真实估值日。"""
     nominal = str(add_months(date.fromisoformat(current["base_nav_date"]), 6)) if horizon == "M6_V1" else None
@@ -134,10 +144,24 @@ def _partial_calendar_materials(at, code, material_path, material, current, cale
     return data
 
 
-@shared_reads()
 def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_provider=current_holdings, clock=None,
                    evidence_plans=None):
     """逐只冻结当前持仓。失败保留缺口；成功清单可以直接交给第二版 prepare。"""
+    return _freeze_sources(directory, codes=codes, analysis_requests=analysis_requests,
+                           holdings_provider=holdings_provider, clock=clock, evidence_plans=evidence_plans)
+
+
+@shared_reads()
+def _freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_provider=current_holdings,
+                    clock=None, evidence_plans=None, sandbox=None):
+    """正式和隔离共用日期、源校验、封包和读回。隔离只替换存储与已核材料的读取。"""
+    verify_binding, registered, snapshot = verified_batch, registered_materials, prepare
+    if sandbox is not None:
+        from app.services.fund_008888_sandbox_freeze import FreshScope
+
+        if type(sandbox) is not FreshScope or not evidence_plans or set(evidence_plans) != {"008888"}:
+            raise ValueError("FRESH_INVALID_FREEZE")
+        verify_binding, registered, snapshot = sandbox.verify, sandbox.materials, sandbox.snapshot
     requested_directory = Path(directory).absolute()
     directory = local_path(directory)
     if directory.exists():
@@ -170,13 +194,13 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
         raise ValueError("V2_SOURCE_OUTSIDE_CURRENT_HOLDINGS")
     if evidence_plans is not None and set(evidence_plans) != set(selected):
         raise ValueError("F02_FREEZE_PLAN_SCOPE")
-    shared_inputs = enabled_for(requested_directory, funds=selected, owner_hash=inventory["owner_hash"],
-                                window=current, strict=True)
+    shared_inputs = (sandbox is not None or enabled_for(
+        requested_directory, funds=selected, owner_hash=inventory["owner_hash"], window=current, strict=True))
     if evidence_plans is not None:
         if len(selected) != 1:
             raise ValueError("F02_SINGLE_SHARED_RUN_REQUIRED")
         # 新整包写入也必须经过同一批次核验，不能利用回切绕过正式证据绑定。
-        batch_id = verified_batch(requested_directory, fund_code=selected[0], owner_hash=inventory["owner_hash"],
+        batch_id = verify_binding(requested_directory, fund_code=selected[0], owner_hash=inventory["owner_hash"],
                                   window=current)
     rows, selection = [], []
     for code in selected:
@@ -189,7 +213,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
         }
         preparing_materials = False
         try:
-            handoff = registered_materials(code, at=at)
+            handoff = registered(code, at=at)
             if not handoff:
                 raise ValueError("V2_REGISTERED_MATERIALS_REQUIRED")
             material_path = Path(handoff["materials_path"])
@@ -209,7 +233,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                 raise ValueError("V2_SOURCE_REQUEST_MATERIALS_CHANGED")
             # 共用准备器保留全部来源状态；第二版区分基金基准与历史个股缺口。
             preparing_materials = True
-            data = prepare(at, code, material_path, planning=current) if early else prepare(at, code, material_path)
+            data = snapshot(at, code, material_path, planning=current) if early else snapshot(at, code, material_path)
             preparing_materials = False
             if data.get("fund_code") != code or any(
                 data.get("window", {}).get(k) != current[k] for k in ("base_nav_date", "target_nav_date")
@@ -237,7 +261,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                 calendar, calendar_failure = None, failure(error)
             if early and calendar is not None:
                 if valuation_window != current:
-                    data = prepare(at, code, material_path, planning=valuation_window, valuations=calendar)
+                    data = snapshot(at, code, material_path, planning=valuation_window, valuations=calendar)
                     if data.get("materials_hash") != digest(material):
                         raise ValueError("V2_SOURCE_PREPARED_MATERIAL_HASH_MISMATCH")
                 data["planning_window"] = current
@@ -311,6 +335,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
                                 "missingEvidence": failure(error),
                             }
                             reason = None
+                dates = _reference_dates(code, dates)
                 contents = {
                     "data": data,
                     "dates": dates,
@@ -329,7 +354,7 @@ def freeze_sources(directory, *, codes=None, analysis_requests=None, holdings_pr
             write_inputs(source.parent.parent, packets, use_shared=shared_inputs, row=row)
             if evidence_plans is not None:
                 row["source_ready"] = False
-                if batch_id != verified_batch(requested_directory, fund_code=code, owner_hash=inventory["owner_hash"],
+                if batch_id != verify_binding(requested_directory, fund_code=code, owner_hash=inventory["owner_hash"],
                                               window=current):
                     raise ValueError("F02_DAILY_BINDING_CHANGED")
                 expected_cutoff = daily_information_cutoff(current, at, code)

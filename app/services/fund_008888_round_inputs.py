@@ -74,7 +74,12 @@ def _rating(directory, scope, cutoff):
     from app.services.fund_f03_rating import plan_rating
 
     options = AccountReaders(directory).rating_options(scope)
-    numeric = _calculate(scope, cutoff, options)
+    if directory.name == "batch" and directory.parent.parent.name == "008888-fresh":
+        from app.services.fund_008888_sandbox_prepare import fresh_rating
+
+        numeric = fresh_rating(directory, scope, cutoff, options, verify=True)[0]
+    else:
+        numeric = _calculate(scope, cutoff, options)
     rows = [[d["name"], d["score"], d["weight"], d["state"]] for d in numeric["dimensions"]]
     details = {}
     if options.get("available", {}).get("_chip_formula"):

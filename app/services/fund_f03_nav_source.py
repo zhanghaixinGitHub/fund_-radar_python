@@ -103,6 +103,12 @@ class Pages:
         self.transport, self.guard = transport, guard
         self.receipts = []
 
+    def _save_raw(self, raw):
+        return blob(raw, "json")[0]
+
+    def _read_raw(self, sha):
+        return source_bytes(ROOT / "raw" / (sha + ".json"))
+
     def get(self, source, api, params):
         self.guard()
         grant = self.grants.get(source)
@@ -118,7 +124,7 @@ class Pages:
             raw, status, at = self.transport(grant, api, params)
             if at.tzinfo is None or not grant.verified <= at <= now():
                 raise RuntimeError("NAV_RECEIPT_TIME_INVALID")
-            sha, _ = blob(raw, "json")
+            sha = self._save_raw(raw)
             save(path, {"request": query, "sha256": sha, "http": status, "received_at": at.isoformat()})
         proof = read(path)
         if proof["request"] != query or not re.fullmatch("[a-f0-9]{64}", proof["sha256"]):
@@ -128,7 +134,7 @@ class Pages:
             raise RuntimeError("NAV_RECEIPT_TIME_INVALID")
         if received + timedelta(days=grant.retention) <= now():
             raise SourceIssue("RETENTION_EXPIRED")
-        raw = source_bytes(ROOT / "raw" / (proof["sha256"] + ".json"))
+        raw = self._read_raw(proof["sha256"])
         if sha256(raw).hexdigest() != proof["sha256"]:
             raise RuntimeError("NAV_RAW_CHANGED")
         self.receipts.append({"request_sha256": key, "receipt_sha256": digest(proof), "source": source,

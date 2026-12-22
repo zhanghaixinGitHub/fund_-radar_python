@@ -477,11 +477,20 @@ def _validate(root, code, entry, source, value):
     document = None
     material = None
     if proof:
-        material = read(Path(proof["materials_path"]))
+        expected_hash = proof["materials_hash"]
+        if (code == "008888" and value["scope"] == "MANAGER_CONDITIONAL_VALUATION"
+                and entry["id"] in {"AN202611211831914967", "AN202612031832319215"}):
+            from app.services.fund_008888_exposure import identity_report
+
+            # 原身份锚点、所引季报、全文和真实首收时刻分别核验，不依赖历史日批的打包目录。
+            material = identity_report(proof, reviewed)
+            expected_hash = "5a89a36292b6f441f36cde25450e7c8dbbd80a226a8d240b1f17f68c383303dd"
+        else:
+            material = read(Path(proof["materials_path"]))
         document = next((d for d in material["documents"] if d["id"] == proof["document_id"]), None)
         if (
             material.get("fund_code") != code
-            or digest(material) != proof["materials_hash"]
+            or digest(material) != expected_hash
             or not document
             or code not in document.get("codes", [])
             or digest(document["body"]) != document["body_hash"]

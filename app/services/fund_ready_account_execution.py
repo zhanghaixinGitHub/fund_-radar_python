@@ -113,7 +113,22 @@ def _positions(held, scope, at):
 
 def execution(directory, scope, held, cutoff, clock):
     verified = _conditions(directory, scope, cutoff, clock()) if scope.fund_code in held else None
-    return _checked(scope, held, cutoff, clock, verified)
+    current = _checked(scope, held, cutoff, clock, verified)
+    if scope.fund_code != "008888" or verified or current.get("pending") != ["advice_conditions"]:
+        return current
+    from app.services.fund_008888_research_estimate import evidence
+
+    # 保留渠道待核状态。公开条款仅能补充研究建议，不能替代已提交但不合格的渠道凭证。
+    at = clock()
+    estimate = evidence(directory, scope, held, cutoff, at)
+    if not estimate:
+        return current
+    positions = _positions(held, scope, at)
+    if positions is None:
+        return dict(current, pending=["advice_conditions", "disclosed_overlap"])
+    versions = {row["fund_code"]: (row["version"], row["shares"], row["weights"]) for row in positions}
+    return dict(current, positions=positions, research_estimate=estimate, advice_as_of=clock().isoformat(),
+                business_version=digest([held, estimate, versions]))
 
 
 def _checked(scope, held, cutoff, clock, verified):
@@ -171,11 +186,20 @@ def _checked(scope, held, cutoff, clock, verified):
 def stage_conditions(directory, scope, held, cutoff, clock, *, receipt, terms, public_sources, summary):
     """从已审阅的本轮完整工单生成新证明。原始网页只引用，不覆写、复制或自动核准。"""
     directory = directory.resolve()
-    code = scope.fund_code
     at = clock()
     _require(directory.parent == PROJECT / ".local-runs" and cutoff <= at
              and at.astimezone(ZONE).date() == cutoff.date(), "DIRECTORY")
     assert_daily_budget(directory, at)
+    result, proof, raw, path = _reviewed_conditions(directory, scope, held, cutoff, clock, at, receipt=receipt,
+                                                    terms=terms, public_sources=public_sources, summary=summary)
+    assert_daily_budget(directory, clock())
+    _save_conditions(path, proof, raw)
+    return result
+
+
+def _reviewed_conditions(directory, scope, held, cutoff, clock, at, *, receipt, terms, public_sources, summary):
+    """校验原件、账本及全部工单，只返回候选数据。目录和运行预算由各入口单独把关。"""
+    code = scope.fund_code
     state = read(directory / "run.json")
     catalog = read(directory / "supplement-catalog.json")
     _require(scope_of(state).keys() == scope.keys() and receipt.get("identity") == identity(state)
@@ -223,7 +247,10 @@ def stage_conditions(directory, scope, held, cutoff, clock, *, receipt, terms, p
     validate_reuse(directory, index[key], row, cutoff)
     verified = (proof, sha, at, _originals(row, code, at, cutoff=cutoff))
     _require(not _checked(scope, held, cutoff, clock, verified).get("pending"), "INCOMPLETE")
-    assert_daily_budget(directory, clock())
+    return result, proof, raw, path
+
+
+def _save_conditions(path, proof, raw):
     # Windows 长路径必须与实际写入、读回使用同一路径。并发生成同名证明也要逐字节复核。
     if not physical_path(path).exists():
         try:
@@ -232,4 +259,3 @@ def stage_conditions(directory, scope, held, cutoff, clock, *, receipt, terms, p
             if not physical_path(path).is_file():
                 raise
     _require(original_bytes(path) == raw, "PROOF_READBACK")
-    return result

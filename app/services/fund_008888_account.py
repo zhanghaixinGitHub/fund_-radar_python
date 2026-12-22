@@ -13,6 +13,8 @@ from app.services.fund_f03_domestic import overlap
 CODE = "008888"
 TRADE_FROM = {CODE: date(2026, 12, 18), "002112": date(2026, 12, 19)}
 SETTLED_FROM = date(2026, 12, 20)
+CONFIRMED_PLATFORM = "支付宝"
+PLATFORM_FROM = date(2026, 12, 22)
 
 
 def trade_review_active(code, cutoff):
@@ -182,9 +184,12 @@ def template(state, code):
     from app.services.fund_f03_preparation import scope_of
 
     scope = scope_of(state)
-    if not trade_review_active(code, datetime.fromisoformat(scope.cutoff)):
+    cutoff = datetime.fromisoformat(scope.cutoff)
+    if not trade_review_active(code, cutoff):
         return {}
-    return {"trade_review": dict(channel="", summary="", public_sources=[], submit=False,
+    # 21 日用户确认办理平台。只给此后 008888 新工单提示，五项结论仍须逐项核实。
+    channel = CONFIRMED_PLATFORM if code == CODE and cutoff.astimezone(ZONE).date() >= PLATFORM_FROM else ""
+    return {"trade_review": dict(channel=channel, summary="", public_sources=[], submit=False,
                                  checks={k: dict(source_ref="", result="", checked_at="") for k in CONDITIONS})}
 
 

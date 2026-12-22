@@ -166,6 +166,13 @@ class AccountReaders:
                         and self.directory.name.startswith(".trial-008888-round-")
                         and self.directory.resolve() == self.directory):
                     attach(session, scope, cutoff, result, isolated=True)
+                elif (cutoff == REPLAY and self.directory.name == "batch"
+                      and self.directory.parent.parent.name == "008888-fresh"):
+                    from app.services.fund_008888_sandbox_identity import bound
+                    from app.services.fund_f03_preparation import scope_of
+
+                    _require(scope_of(bound(self.directory)).keys() == scope.keys(), "FRESH_SCOPE")
+                    attach(session, scope, cutoff, result, isolated=True)
             return result
 
     def references(self, scope):

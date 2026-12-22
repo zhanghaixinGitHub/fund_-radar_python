@@ -163,7 +163,7 @@ def _supplement(path, binding, cutoff, at, stocks):
     return checked, rows
 
 
-def scan(ctx, at, *, root=PROJECT / ".local-runs"):
+def scan(ctx, at, *, root=PROJECT / ".local-runs", fresh_batch=None):
     """按同一账户、同版披露和本轮截点读后续线索。样本没有命中也不证明没有公告。"""
     result = dict(status="UNAVAILABLE", latest_checked_at=None, candidates=[], gaps=[], evidence_eligible=False)
     gaps = result["gaps"]
@@ -192,12 +192,20 @@ def scan(ctx, at, *, root=PROJECT / ".local-runs"):
                 blocked.add(token)
             found[token] = version, day, _categories(title)
 
-    for folder in sorted(root.glob("daily-prediction-????????-fund-008888")):
-        day = folder.name.split("-")[2]
+    if fresh_batch:
+        from app.services.fund_008888_sandbox_identity import bound
+        from app.services.fund_exposure_common import now
+
+        binding = company.identity(bound(fresh_batch))
+        _check(binding["owner_hash"] == ctx["owner_hash"]
+               and company.scheduled_information_cutoff(binding["window"], CODE) == at, "FRESH_BATCH")
+        root = fresh_batch.parent
+    for folder in ([fresh_batch] if fresh_batch else sorted(root.glob("daily-prediction-????????-fund-008888"))):
+        day = at.strftime("%Y%m%d") if fresh_batch else folder.name.split("-")[2]
         if not re.fullmatch("[0-9]{8}", day) or not baseline.strftime("%Y%m%d") <= day <= at.strftime("%Y%m%d"):
             continue
         try:
-            binding, cutoff = _batch(folder, ctx)
+            binding, cutoff = (binding, at) if fresh_batch else _batch(folder, ctx)
             if cutoff > at:
                 continue
         except INVALID:
@@ -208,7 +216,8 @@ def scan(ctx, at, *, root=PROJECT / ".local-runs"):
         discovery = obs / "discovery.json"
         if discovery.is_file():
             try:
-                samples, symbols, observed = _discovery(discovery, binding, book, cutoff, at)
+                # 新取得的目录只用于排查修订。逐条公开时间仍由 _sample 对照原截点。
+                samples, symbols, observed = _discovery(discovery, binding, book, cutoff, now() if fresh_batch else at)
                 for key, sample in samples.items():
                     if key == "notices" or key.startswith("notices_"):
                         try:

@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import sleep
 
 from app.services.direction_1d_protocol import digest
 from app.services.fund_daily_budget import runtime_deadline
@@ -32,8 +33,33 @@ def _dispatch(code, thread, at):
     if (len(rows) != 1 or rows[0][:2] != (code, thread) or type(rows[0][2]) is not int
             or not int(start.timestamp() * 1000) <= rows[0][2] <= int(at.timestamp() * 1000)
             or Path(rows[0][3]) != PROJECT.parent or rows[0][4] in ("ACCEPTED", "ARCHIVED", "CANCELLED", "FAILED")
+            or (code == "008888" and rows[0][4] not in ("IN_PROGRESS", "RUNNING"))
             or rows[0][5] != "ACTIVE"):
         raise ValueError("DAILY_START_DISPATCH_MISMATCH")
+    return rows[0][2]
+
+
+def _scheduled_session(code):
+    """008888 提前唤醒时仅等原派发。等待前关闭只读连接，到点重新核对，再读取票据。"""
+    check_scheduled_runner(code)
+    thread, at = os.getenv("CODEX_THREAD_ID", ""), now().astimezone(ZONE)
+    if code not in CODES or not ID.fullmatch(thread):
+        raise ValueError("DAILY_START_SESSION_OR_TIME")
+    due = plan(at.date(), code)
+    if at >= due:
+        _dispatch(code, thread, at)
+        return thread, at
+    if code != "008888":
+        raise ValueError("DAILY_START_SESSION_OR_TIME")
+
+    created = _dispatch(code, thread, at)
+    sleep((due - at).total_seconds())
+    resumed = now().astimezone(ZONE)
+    if resumed < due or resumed.date() != due.date() or os.getenv("CODEX_THREAD_ID") != thread:
+        raise ValueError("DAILY_START_SESSION_OR_TIME")
+    if _dispatch(code, thread, resumed) != created:
+        raise ValueError("DAILY_START_DISPATCH_MISMATCH")
+    return thread, resumed
 
 
 def _prior(root, code, at):
@@ -62,11 +88,7 @@ def _prior(root, code, at):
 
 
 def inspect_start(code):
-    check_scheduled_runner(code)
-    thread, at = os.getenv("CODEX_THREAD_ID", ""), now().astimezone(ZONE)
-    if code not in CODES or not ID.fullmatch(thread) or at < plan(at.date(), code):
-        raise ValueError("DAILY_START_SESSION_OR_TIME")
-    _dispatch(code, thread, at)
+    thread, at = _scheduled_session(code)
     root = PROJECT / ".local-runs"
     directory = root / single_run_name(at, code)
     gate = root / "daily-recovery/funds" / code

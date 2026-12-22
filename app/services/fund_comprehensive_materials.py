@@ -149,7 +149,8 @@ def verified_gold_close_observation(document, code, as_of):
         from app.services.fund_prediction_gold_recovery import gold_rows
 
         received = datetime.fromisoformat(document["available_at"])
-        if received.tzinfo is None or not datetime.combine(date.fromisoformat(day), time(15, 30), ZONE) <= received <= as_of:
+        session_close = datetime.combine(date.fromisoformat(day), time(15, 30), ZONE)
+        if received.tzinfo is None or not session_close <= received <= as_of:
             return False
         raw = source_bytes(Path(document["raw_path"]))
         if len(raw) > 3_000_000 or content_digest(raw) != document["raw_sha256"]:
@@ -242,7 +243,7 @@ def verified_official_intraday_observation(document, code, as_of):
         return False
 
 
-def prepare(now, code: str, materials_path=None, *, planning=None, valuations=None) -> dict:
+def prepare(now, code: str, materials_path=None, *, planning=None, valuations=None, existing_only=False) -> dict:
     """冻结该基金的公开资料与真实数据库时钟；缺少投向/行情/公告时不生成方向。
 
     资料包使用既有 hash/payload 格式。正文、发布时间、关联投向及行情由本机采集
@@ -293,6 +294,10 @@ def prepare(now, code: str, materials_path=None, *, planning=None, valuations=No
         ]
         fact.update(source=sources[0], sources=sources)
     with get_engine().begin() as connection:
+        if existing_only:
+            from sqlalchemy import text as sql_text
+
+            connection.execute(sql_text("SET TRANSACTION READ ONLY"))
         source = repo.source(connection)
         profiles = repo.profiles(connection, [code])
         if not profiles or profiles[0]["status"] != "ACTIVE":
@@ -308,7 +313,9 @@ def prepare(now, code: str, materials_path=None, *, planning=None, valuations=No
             valuation_status = assess_vietnam_valuation(profile, material, by_id, w, as_of=now)
             if not valuation_status["supported"]:
                 raise ValueError("COMPREHENSIVE_VN_CONTRACT_CALENDAR_REQUIRED")
-        elif not verified_domestic_window(profile, material, by_id, w, calendar_only=early) and not verified_qdii_window(
+        elif not verified_domestic_window(
+            profile, material, by_id, w, calendar_only=early
+        ) and not verified_qdii_window(
             profile, material, by_id, w, as_of=now, calendar_only=early
         ):
             raise ValueError("COMPREHENSIVE_CALENDAR_POLICY_REQUIRED")
@@ -323,7 +330,11 @@ def prepare(now, code: str, materials_path=None, *, planning=None, valuations=No
             for row in rows
             if row["updated_at"] <= now and (row.get("ann_date") is None or row["ann_date"] <= now.date())
         ]
-        observed = repo.observe(connection, code, source, rows, now) if rows else []
+        options = {"existing_only": True} if existing_only else {}
+        missing_versions = []
+        if existing_only and early and code == "008888":
+            options["missing_versions"] = missing_versions
+        observed = repo.observe(connection, code, source, rows, now, **options) if rows else []
     from app.services.fund_material_nav import supplement_nav
 
     try:
@@ -358,6 +369,8 @@ def prepare(now, code: str, materials_path=None, *, planning=None, valuations=No
         "stock_market_applicable": material.get("stock_market_applicable", True),
         "calendar_evidence": deepcopy(material.get("calendar_evidence")),
     }
+    if missing_versions:
+        data["source_manifest"]["unregistered_nav_dates"] = missing_versions
     if nav_proof is not None:
         data["nav_provenance"] = {
             "mode": "PER_ROW_PROVENANCE",

@@ -446,14 +446,14 @@ def _add_event(items, blocked, event):
     return 0
 
 
-def _events(ctx, at, stocks, period, sources, gaps):
+def _events(ctx, at, stocks, period, sources, gaps, *, fresh_batch=None):
     items, blocked, pending, unverified = {}, set(), set(), set()
     revised_orders, revised_reports = set(), set()
     duplicates, checked_at, through = 0, None, None
     last_listing = {}
     # 仅查当前持仓披露期以来的签收索引。同一只基金可复核前一日证据，不读取整轮结论。
-    for folder in sorted(ROOT.glob("daily-prediction-????????-fund-008888")):
-        day = folder.name.split("-")[2]
+    for folder in ([fresh_batch] if fresh_batch else sorted(ROOT.glob("daily-prediction-????????-fund-008888"))):
+        day = at.strftime("%Y%m%d") if fresh_batch else folder.name.split("-")[2]
         if not period.strftime("%Y%m%d") <= day <= at.strftime("%Y%m%d"):
             continue
         path = folder / "worker-evidence/008888/derived/checked-events.json"
@@ -473,7 +473,7 @@ def _events(ctx, at, stocks, period, sources, gaps):
         for symbol, stock in stocks.items():
             try:
                 receipt, rows = _catalog_events(listings[symbol[:6]], stock, checked, cutoff)
-                if receipt["missing"]:
+                if receipt["missing"] and not fresh_batch:
                     try:
                         current = listings[symbol[:6]]["receipt"]
                         receipt["crosscheck"] = _prior_catalog(ctx, stock, current, receipt, rows, cutoff)
@@ -551,7 +551,7 @@ def _group(rows, period, key, value):
                 if any(r.get(period) for r in rows) else None)
 
 
-def analyze(ctx, at, *, pending_reports=(), pending_orders=(), extra=None):
+def analyze(ctx, at, *, pending_reports=(), pending_orders=(), extra=None, fresh_batch=None):
     """读取已核持仓版本，逐只复算累计与当季。缺资料时不补零，也不覆盖旧结果。"""
     brief = dict(period=None, verified_companies=0, quarter_companies=0, events=[])
     rows, gaps, sources = {}, [], {}
@@ -571,7 +571,15 @@ def analyze(ctx, at, *, pending_reports=(), pending_orders=(), extra=None):
     previous_end = date(at.year, (at.month - 1) // 3 * 3 + 1, 1) - timedelta(days=1)
     if period < previous_end:
         gaps.append("已经跨季，当前结果仅对应已核的披露期，不能代表新一季。")
-    events, meta = _events(ctx, at, stocks, period, sources["events"], gaps)
+    params = {}
+    if fresh_batch:
+        from app.services.fund_008888_sandbox_identity import bound
+
+        binding = company.identity(bound(fresh_batch))
+        _check(binding["owner_hash"] == ctx["owner_hash"]
+               and company.scheduled_information_cutoff(binding["window"], "008888") == at, "FRESH_BATCH")
+        params["fresh_batch"] = fresh_batch
+    events, meta = _events(ctx, at, stocks, period, sources["events"], gaps, **params)
     if pending_reports or pending_orders:
         meta["revised_reports"] = sorted(set(meta["revised_reports"]) | set(pending_reports))
         meta["revised_orders"] = sorted(set(meta["revised_orders"]) | set(pending_orders))

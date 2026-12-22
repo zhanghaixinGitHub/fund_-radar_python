@@ -123,6 +123,34 @@ def close_previous(gate, home, day, current):
     return result, verified["threads"], verified["bytes_read"]
 
 
+def _paused(row):
+    return row.get("dispatch") == "PAUSED" and row.get("count") == 0 and row.get("stop") == "UNCONFIRMED"
+
+
+def _usage_confirmed(record, closed):
+    """仅核定时用量。停票是已知终态，不是业务通过。磁盘和数据库缺测仍由原日报单列。"""
+    runs = record.get("execution", {})
+    daily = record["usage"]
+    if (set(runs) != CODES or daily.get("status") != "OBSERVED" or daily.get("issues")
+            or closed.get("issues") or closed.get("pending")):
+        return False
+    dispatched = False
+    for code, row in runs.items():
+        # 只豁免计划时刻已证实暂停且没有派发的任务，不能用当前配置倒推历史。
+        if _paused(row):
+            continue
+        if row.get("dispatch") != "DISPATCHED" or row.get("count") != 1 or row.get("stop") not in TERMINAL:
+            return False
+        # 其他基金或子会话有用量，不能替代本次派发的主会话和次日逐只补记。
+        if not any(r.get("role") == "scheduled" and r.get("code") == code and r.get("stop") == row["stop"]
+                   and r.get("batch") and r.get("main", {}).get("events") for r in daily.get("runs", {}).values()):
+            return False
+        if not closed.get("funds", {}).get(code, {}).get("main", {}).get("events"):
+            return False
+        dispatched = True
+    return dispatched
+
+
 def month_to_date(gate, current):
     """最多读取一个月的统计，不读会话和原件。用已有的相邻水位，不把空白日计作零。"""
     end = date.fromisoformat(current["usage"]["day"])
@@ -152,10 +180,9 @@ def month_to_date(gate, current):
                 if value["events"]:
                     target[key] = target.get(key, 0) + value["total_tokens"]
         runs = record.get("execution", {})
-        if runs and all(v["dispatch"] == "PAUSED" for v in runs.values()):
+        if set(runs) == CODES and all(_paused(v) for v in runs.values()):
             paused.append(str(day))
-        if (not corrected or record["issues"] or not runs or not measured["events"]
-                or any(v["stop"] not in TERMINAL for v in runs.values())):
+        if not corrected or not measured["events"] or not _usage_confirmed(record, after):
             unconfirmed.append(str(day))
         if measured["events"]:
             count += 1

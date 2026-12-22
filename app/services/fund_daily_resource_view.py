@@ -56,7 +56,7 @@ def disk_lines(data):
              "1 MiB 为 1,048,576 字节。净变化允许为负。", "",
              "| 选定范围 | 文件数 | 逻辑长度 | 已分配空间 | 区间分配净变化 |", "|---|---:|---:|---:|---:|"]
     comparable = net["sample_net"] is not None
-    start = data["first"]["buckets"] if comparable else {}
+    start = data.get("comparable_first", data["first"])["buckets"] if comparable else {}
     for name in sorted(disk["buckets"].keys() | start.keys()):
         groups = disk["buckets"].get(name, {})
         first = start.get(name, {})
@@ -78,18 +78,30 @@ def disk_lines(data):
                      f"| {mib(net['sessions_net'])} |")
     else:
         lines.extend(["", "未取得可归属的会话文件样本。"])
+    if early := data.get("before_comparable"):
+        lines.extend(["", f"最早采样为 {data['first']['at']}。至 {early['to']} 的项目净增缺测，"
+                      "保留原始首点，只从同范围首次完整采样开始计量。"])
     if net["from"]:
+        scope = "可比项目文件" if net["sessions_net"] is None else "可比项目文件和已绑定会话"
         lines.extend(["", f"采样区间 {net['from']} 至 {net['to']}。整盘净变化 **{mib(net['drive_net'])}**，"
-                      f"可比项目文件和已绑定会话合计变化 **{mib(net['accounted_net'])}**，"
+                      f"{scope}净变化 **{mib(net['accounted_net'])}**，"
                       f"未归因差额 **{mib(net['unassigned'])}**。"])
     else:
-        lines.extend(["", "仅有首个采样点，净增缺测。"])
+        lines.extend(["", "尚无两个可比的采样点，净增缺测。"])
     if disk.get("absent"):
         lines.append("本次未找到的目录有" + "、".join(LABELS[n] for n in disk["absent"]) + "。")
+    if disk.get("remaining_shards"):
+        lines.append(f"已列出但本次未核完的分区有 {disk['remaining_shards']} 个。未核部分保留缺测。")
+    for name, stats in disk.get("temporary_directories", {}).items():
+        unit = "用例目录" if name == "tests" else "顶层目录"
+        lines.append(f"{LABELS[name]}已查看的当日{unit}，抽中 {stats['selected']} 个，"
+                     f"未抽中 {stats['skipped']} 个。")
     lines.extend(["", f"按文件身份去重。此次复用 {disk['reused_partitions']} 个未变分区，"
                   f"额外检查 {disk['entries_checked']:,} 个目录项、{disk['files_checked']:,} 个文件的元数据。",
                   "覆盖当天三只基金的原批次、已绑定重跑、运行目录、部分日志及缓存。"
-                  "共享区与原件只取固定 00 样本和当天新建对象，临时区只查当天新建的顶层项。"
+                  "共享区与原件核固定 00 样本和当天新建对象。临时区只查当天新建的顶层项。"
+                  "开发暂存按目录、测试暂存按批次内的用例目录固定抽样约十六分之一，"
+                  "另外计入直接文件，不推算其余目录的占用。"
                   "未覆盖的历史目录、其他测试路径、盘内其他应用、会话范围变化和采样时差都可能进入差额。"
                   "不能据此判断全盘每天增长量或可释放空间。"])
     if net.get("accounted_net") is not None and net["accounted_net"] > 100 * MIB:

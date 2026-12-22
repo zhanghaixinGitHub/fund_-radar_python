@@ -199,10 +199,19 @@ def verify_execution(receipt, binding, code, cutoff, assessment):
 
     record = dict(receipt)
     require(record.pop("receipt_hash") == digest(record) and record["binding"] == binding
-            and record["code"] == code and record["status"] == "VERIFIED"
+            and record["code"] == code and record["status"] in {"VERIFIED", "ESTIMATED"}
             and stamp(record["checked_at"]) >= stamp(cutoff), "EXECUTION_READBACK")
     hashed(record["version"])
     advice = assessment["outputs"]["advice"]
+    if record["status"] == "ESTIMATED":
+        from app.services.fund_008888_research_estimate import validate
+
+        validate(record, binding, code, cutoff)
+        require(advice["eligible"] and not advice["blocked"], "ADVICE_EVIDENCE")
+        assessment["execution_estimate"] = dict(platform=record["platform"], advice_only=True,
+                                                 execution_approved=False, missing=list(record["missing"]))
+    elif code == "008888":
+        require(not {"estimate", "advice_only", "execution_approved"} & record.keys(), "EXECUTION_READBACK")
     if code == "017437":
         periods = record["cross_market"]
         require(set(periods) == set(PERIODS) and all(set(row) == set(CROSS_MARKET_FIELDS)

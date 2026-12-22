@@ -100,6 +100,11 @@ def _calendar_check(scope, window, row):
 
 def research_plan(directory, scope, window, store):
     pairs = current_rows(directory, scope, window)
+    return _research_plan_from_pairs(directory, scope, window, store, pairs)
+
+
+def _research_plan_from_pairs(directory, scope, window, store, pairs):
+    """正式入口只传原始清单。隔离演练用自己的授权库和逐行核过的同批映射。"""
     verified, items, slots = [], [], []
     quotes = {}
     notice = valuation = None
