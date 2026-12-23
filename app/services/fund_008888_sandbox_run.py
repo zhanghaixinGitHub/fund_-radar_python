@@ -175,6 +175,12 @@ def _model_answer(root, receipt, context, *, create):
         _record(path, result)
     result = _load(root, "model-response.json")
     marker = _load(root, "model-start.json")
+    if result.get("provider") == "codex_app_server" or marker.get("provider") == "codex_app_server":
+        from app.services.fund_008888_desktop_business import verify_response
+
+        require(version == 4 and frozen["context"] == context, "DESKTOP_CONTEXT")
+        verify_response(root, receipt, context, marker, result)
+        return result
     require(result["provider"] == "codex_exec" and result["requested_model"] == model.MODEL
             and result["reasoning_effort"] == model.EFFORT and result["model_hash"] == digest(context)
             and result["request_digest"] == marker["request"] == digest(question) and marker["trial"] == root.name

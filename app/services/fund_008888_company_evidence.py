@@ -123,7 +123,9 @@ def _portfolio(directory, worker, cutoff, as_of):
     profile = read(directory / "fund-profiles.json")[CODE]
     frozen = profile["market_portfolio"]
     _require(_time(profile["market_cutoff"]) == cutoff and frozen == _verified(profile, cutoff), "FROZEN_SCOPE")
-    holdings, _ = _disclosed(cutoff)
+    from app.services.fund_008888_document_watch import active_book
+
+    holdings = active_book(cutoff) or _disclosed(cutoff)[0]
     if check is not None:
         _require(check["holdings"] == holdings, "HOLDINGS_CONFLICT")
     stocks = {row["code"]: row for row in holdings["top10"]}

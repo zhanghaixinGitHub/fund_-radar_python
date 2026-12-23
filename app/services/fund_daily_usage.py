@@ -14,6 +14,7 @@ from app.services.fund_daily_run_audit import CODES, ZONE, _session_path
 READ_LIMIT = 32 * 1024 * 1024
 MAX_LINE = 256 * 1024
 KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")
+NATIVE_START = "2026-12-24"
 
 
 def _vector(raw):
@@ -32,7 +33,17 @@ def _warn(cursor, reason):
         cursor["issues"].append(reason)
 
 
-def _consume(row, cur, day, *, until=None, recent=False):
+def _included(target, info):
+    # 原生用量先到时，随后 token_count 仍可能补充已含子会话的声明。
+    included = info.get("included_thread_ids")
+    if info.get("includes_child_usage") is True:
+        target["included_children"] = "all"
+    elif isinstance(included, list) and target.get("included_children") != "all":
+        matched = (t for t in included[:LIMIT] if isinstance(t, str) and ID.fullmatch(t))
+        target["included_children"] = sorted(set(target.get("included_children", [])).union(matched))[:LIMIT]
+
+
+def _consume(row, cur, day, *, until=None, recent=False, native=False):
     obj = json.loads(row)
     body = obj["payload"]
     if obj["type"] == "session_meta":
@@ -42,7 +53,11 @@ def _consume(row, cur, day, *, until=None, recent=False):
     elif obj["type"] == "turn_context":
         model = body.get("model")
         cur["model"] = model if isinstance(model, str) and re.fullmatch(r"[\w.-]{1,80}", model) else "unknown"
-    elif obj["type"] == "event_msg" and body.get("type") == "token_count" and body.get("info") is not None:
+    elif native and recent and obj["type"] == "response_item" and body.get("type") == "function_call":
+        # 只保留动作是否为工具等待，不保留命令、参数或返回内容。
+        cur["pending_wait"] = body.get("name") == "wait"
+    elif ((obj["type"] == "event_msg" and body.get("type") == "token_count" and body.get("info") is not None)
+          or (native and obj["type"] == "token_usage_record")):
         if not cur["identified"]:
             raise PermissionError("RESOURCE_THREAD_UNIDENTIFIED")
         stamp = datetime.fromisoformat(obj["timestamp"])
@@ -55,12 +70,34 @@ def _consume(row, cur, day, *, until=None, recent=False):
         if local.date() > day:
             # 前一日补记只到北京时间午夜，下一天从本条记录起接续。
             return "ROLLOVER"
+        direct = obj["type"] == "token_usage_record"
+        if direct:
+            if body.get("thread_id") != cur["thread"] or body.get("session_id", cur["thread"]) != cur["thread"]:
+                raise PermissionError("RESOURCE_THREAD_MISMATCH")
+            # 每次请求、当轮、整个线程是三个口径。只用线程累计量作水位，不把三者相加。
+            info = body
+            total = _vector(body.get("thread_token_usage"))
+            last = _vector(body.get("usage"))
+            if not last:
+                total = None
+        else:
+            info = body["info"]
+            total = _vector(info.get("total_token_usage"))
+            last = _vector(info.get("last_token_usage"))
+        if native and total:
+            # 同一笔可能先记原生用量，也可能先记延迟事件。只认已核的相同累计明细及相同增量。
+            # 最多留八个数字水位，跨多笔迟到仍可核对。更早的未知回退照原规则停止。
+            for prior, delta, before, origin in cur.get("watermarks", ()):
+                if total == prior and (direct != origin or total == cur.get("last")):
+                    if last is not None and last != delta:
+                        _warn(cur, "COUNTER_CONFLICT")
+                    else:
+                        _included(cur["split"] if before else cur, info)
+                    return
         if cur.get("last_at") and local < datetime.fromisoformat(cur["last_at"]):
             # 迟到旧事件的累计值不能倒灌当前水位，否则后续相同用量会再次记入。
             _warn(cur, "OUT_OF_ORDER")
             return
-        info = body["info"]
-        total = _vector(info.get("total_token_usage"))
         if not total:
             cur["unverified"] = True
             _warn(cur, "INVALID_COUNTER")
@@ -76,7 +113,7 @@ def _consume(row, cur, day, *, until=None, recent=False):
         if local.date() != day:
             return
         if old is None:
-            if total != _vector(info.get("last_token_usage")):
+            if total != last:
                 _warn(cur, "MISSING_BASELINE")
                 return
             delta = total
@@ -87,6 +124,9 @@ def _consume(row, cur, day, *, until=None, recent=False):
                 return
         if not delta[-1]:
             return
+        if direct and last != delta:
+            _warn(cur, "COUNTER_CONFLICT")
+            return
         cur["last_at"] = local.isoformat()
         target = cur
         split = cur.get("split")
@@ -95,13 +135,11 @@ def _consume(row, cur, day, *, until=None, recent=False):
         # 仅为启用提前预留的新票保存本段最近三个有效增量。重复上报、早于派发或晚于截点的不计。
         if recent and target is cur:
             cur["recent_main_tokens"] = [*cur.get("recent_main_tokens", [])[-2:], delta[-1]]
-        # 汇总声明只影响同一批次。原调度已包括子树，不代表手动重跑也汇总过。
-        included = info.get("included_thread_ids")
-        if info.get("includes_child_usage") is True:
-            target["included_children"] = "all"
-        elif isinstance(included, list) and target.get("included_children") != "all":
-            matched = (t for t in included[:LIMIT] if isinstance(t, str) and ID.fullmatch(t))
-            target["included_children"] = sorted(set(target.get("included_children", [])).union(matched))[:LIMIT]
+            if native:
+                cur["last_was_wait"] = cur.pop("pending_wait", False) and delta[2] <= 128
+        if native:
+            cur["watermarks"] = [*cur.get("watermarks", [])[-7:], [total, delta, target is not cur, direct]]
+        _included(target, info)
         counts = target["models"].setdefault(cur["model"], {})
         for k, v in zip(KEYS, delta, strict=True):
             counts[k] = counts.get(k, 0) + v
@@ -121,7 +159,7 @@ def _anchor(stream, pos):
     return hashlib.sha256(stream.read(min(128, pos))).hexdigest()
 
 
-def scan_trace(path, thread, day, previous, budget, *, split=None, until=None, recent=False):
+def scan_trace(path, thread, day, previous, budget, *, split=None, until=None, recent=False, native=False):
     """只结算完整行。按偏移和末段摘要续读，截断或替换后从头重算，绝不叠加旧结果。"""
     cur = deepcopy(previous) if previous else {}
     if cur and (cur["thread"] != thread or cur["day"] not in {str(day), str(day - timedelta(days=1))}):
@@ -161,6 +199,8 @@ def scan_trace(path, thread, day, previous, budget, *, split=None, until=None, r
                     cur.pop("skip_remainder")
                 continue
             watch = any(x in line[:220] for x in (b'"session_meta"', b'"token_count"', b'"turn_context"'))
+            if native and (b'"token_usage_record"' in line[:220] or recent and b'"function_call"' in line[:220]):
+                watch = True
             if not line.endswith(b"\n"):
                 while line and not line.endswith(b"\n") and stream.tell() < end:
                     line = stream.readline(min(MAX_LINE, end - stream.tell()))
@@ -174,7 +214,7 @@ def scan_trace(path, thread, day, previous, budget, *, split=None, until=None, r
                     cur["unverified"] = True
             elif watch:
                 try:
-                    result = _consume(line, cur, day, until=until, recent=recent)
+                    result = _consume(line, cur, day, until=until, recent=recent, native=native)
                     if result == "CUTOFF":
                         cur["cutoff"] = True
                         break
@@ -223,7 +263,9 @@ def usage(home, day, previous, *, manual=None, include_other=False, budget=READ_
                     issues.append(f"{code}/TRACE_PATH_INVALID")
                     continue
                 cursor = previous.get(tid) or (carry or {}).get(tid)
-                cur, cost = scan_trace(path, tid, day, cursor, budget, split=split)
+                native = (code == "008888" and str(day) >= NATIVE_START and role in {"scheduled", "child"}
+                          and split is None)
+                cur, cost = scan_trace(path, tid, day, cursor, budget, split=split, native=native)
             except (FileNotFoundError, PermissionError) as exc:
                 budget -= getattr(exc, "bytes_read", 0)
                 issues.append(f"{code}/TRACE_INACCESSIBLE")

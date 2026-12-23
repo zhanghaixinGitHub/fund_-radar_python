@@ -1,7 +1,9 @@
 """008888 的目标 ETF 和同版披露的前十只股票。仅收取单证券单日原件。"""
 
 import json
+import re
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from hashlib import sha256
 from time import monotonic
 
@@ -10,6 +12,7 @@ import httpx
 from app.core.config import get_settings
 from app.integrations.source_request_budget import wait_for_tushare_slot
 from app.repositories import fund_evidence_index as repo
+from app.services import fund_008888_document_watch as documents
 from app.services import fund_evidence_index as index
 from app.services import fund_exposure_quotes as quotes
 from app.services.direction_1d_protocol import ZONE, calendar, canonical, digest
@@ -40,7 +43,7 @@ from app.services.material_file_access import original_bytes
 from app.services.prediction_trial_v2 import storage_check
 
 CODE, TARGET = "008888", "159995.SZ"
-# 这是本次核准的范围上限。实际派工名单只从当期两份披露的相同持股中提取。
+# 原始披露的核准名单。换季或更正后只由两份均已核验的当期报告决定名单。
 SYMBOLS = (TARGET, "688256.SH", "002371.SZ", "688012.SH", "603986.SH", "688008.SH", "688981.SH", "688041.SH",
            "688498.SH", "688072.SH", "300604.SZ")
 FIRST_CUTOFF = datetime(2026, 12, 18, 0, 30, tzinfo=ZONE)
@@ -51,12 +54,29 @@ LIMIT = 64 * 1024
 INVALID = (ValueError, TypeError, LookupError, ArithmeticError, AttributeError, FileNotFoundError)
 
 
-def _roster(at):
-    disclosed, _ = _disclosed(at)
+def disclosed_book(at):
+    return documents.active_book(at) or _disclosed(at)[0]
+
+
+def _book_roster(disclosed, at, *, original=False):
     symbols = [TARGET, *(r["code"] for r in disclosed["top10"])]
     check(disclosed["target"] == "159995" and disclosed["basis"] == "DISCLOSED_ONLY"
-          and len(symbols) == len(SYMBOLS) and set(symbols) == set(SYMBOLS), "WRONG_SHARE")
+          and len(symbols) == len(set(symbols)) == 11 and set(disclosed["reports"]) == {CODE, "159995"}
+          and all(re.fullmatch(r"(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ)", s) for s in symbols[1:])
+          and (not original or set(symbols) == set(SYMBOLS)), "WRONG_SHARE")
+    check(all(stamp(r["received_at"]) <= stamp(at) for r in disclosed["reports"].values()), "LATE")
     return dict(as_of=disclosed["as_of"], reports=disclosed["reports"], symbols=symbols)
+
+
+def _roster(at):
+    active = documents.active_book(at)
+    return _book_roster(active if active is not None else _disclosed(at)[0], at, original=active is None)
+
+
+def symbols_at(at):
+    """无批次上下文时，按行情首收窗口查当时核准的范围。仍由首收绑定核对原始披露版本。"""
+    active = documents.active_book(at)
+    return tuple(_book_roster(active, at)["symbols"]) if active is not None else SYMBOLS
 
 
 def _owner(code=CODE):
@@ -65,7 +85,9 @@ def _owner(code=CODE):
     return digest(owner)
 
 
-def _query(symbol, day, symbols=SYMBOLS):
+def _query(symbol, day, symbols=None):
+    if symbols is None:
+        symbols = symbols_at(datetime.combine(date.fromisoformat(day), time(17), ZONE))
     check(symbol in symbols and date.fromisoformat(day).isoformat() == day, "WRONG_BASIS")
     return dict(api="fund_daily" if symbol == TARGET else "daily",
                 params=dict(ts_code=symbol, trade_date=day.replace("-", "")), fields=list(FIELDS))
@@ -236,7 +258,7 @@ def _collect(period, live, budget=None, *, book=None):
         for symbol in roster["symbols"]:
             if live:
                 budget()
-            query = _query(symbol, day, book.symbols)
+            query = _query(symbol, day, roster["symbols"])
             try:
                 check(owner is not None, "DENIED")
                 grant = _grant(session.connection(), query["api"], at)
@@ -252,7 +274,7 @@ def _collect(period, live, budget=None, *, book=None):
                         check(cfg.tushare_api_url == URL and cfg.tushare_token.get_secret_value().strip()
                               and location_exists(quotes.ROOT / "plan.json"), "NO_PERMISSION")
                         provider = quotes.Provider()
-                        provider.limit = min(len(book.symbols), provider.limit)
+                        provider.limit = min(len(roster["symbols"]), provider.limit)
                     _capture(proofs, provider, owner, roster, query, grant, cutoff, budget, book)
                     row = _read_row(proofs, query, grant, owner, roster, now(), cutoff, book)
                 rows[symbol] = dict(api=query["api"], **row)
@@ -314,7 +336,7 @@ def _entity(symbol):
     return "fund:159995" if symbol == TARGET else "company:" + symbol
 
 
-def parse(raw, *, symbols=SYMBOLS):
+def parse(raw, *, symbols=None):
     """目标 ETF 保留交易所价格口径，股票只记录该证券的日线，均不推算持仓。"""
     check(0 < len(raw) <= LIMIT, "TRUNCATED")
     values = json.loads(raw, object_pairs_hook=_unique)["data"]["items"][0]
@@ -342,7 +364,11 @@ class ChipQuotes:
     def routes(self, scope):
         if scope.fund_code != self.code or stamp(scope.cutoff) < stamp(self.first_cutoff):
             return {}
-        return {"CLOSE:" + sym: [Route(TS, "EXCHANGE_CN", self.permit, self.consume)] for sym in self.symbols}
+        try:
+            symbols = self.roster(scope)["symbols"] if self.code == CODE else self.symbols
+        except INVALID:
+            return {}
+        return {"CLOSE:" + sym: [Route(TS, "EXCHANGE_CN", self.permit, self.consume)] for sym in symbols}
 
     def task_symbols(self, scope, profile):
         """旧批次沿用原清单，新轮先核本份额目标、原始披露和本轮冻结的持仓版本。"""
@@ -365,7 +391,9 @@ class ChipQuotes:
             return ()
 
     def roster(self, scope):
-        key = scope.keys()["cutoff"]
+        return self._roster_for(scope.keys()["cutoff"])
+
+    def _roster_for(self, key):
         check(stamp(self.first_cutoff) <= key and key not in self.blocked, "DENIED")
         if key not in self.rosters:
             self.rosters[key] = self.roster_at(datetime.fromisoformat(key).astimezone(ZONE))
@@ -377,15 +405,16 @@ class ChipQuotes:
         check(scope.fund_code == self.code and digest(owner_id()) == scope.owner_hash, "DENIED")
         check(cutoff <= at and at.date() == cutoff.date() and cutoff.time() == time(0, 30), "LATE")
         check(task["required_date"] == required_session(cutoff), "WRONG_BASIS")
-        query = _query(task["field"].split(":")[1], task["required_date"], self.symbols)
+        query = _query(task["field"].split(":")[1], task["required_date"], self.roster(scope)["symbols"])
         _grant(self.conn, query["api"], cutoff)
         return True
 
     def _context(self, scope, field, period):
         symbol = field.removeprefix("CLOSE:")
-        query = _query(symbol, period, self.symbols)
+        roster = self.roster(scope)
+        query = _query(symbol, period, roster["symbols"])
         grant = _grant(self.conn, query["api"], scope.cutoff)
-        binding = _binding(query, grant, scope.owner_hash, self.roster(scope), self)
+        binding = _binding(query, grant, scope.owner_hash, roster, self)
         item, raw, expires = _first(self.proofs, binding, grant, self.clock(), scope.cutoff, self)
         if location_exists(_latest(query)):
             latest = read(_latest(query))
@@ -422,7 +451,8 @@ class ChipQuotes:
         binding = value["binding"]
         first, fresh = receipt(value["original_receipt"]), receipt(value["observation"])
         day = date.fromisoformat(first["params"]["trade_date"]).isoformat()
-        query = _query(first["params"]["ts_code"], day, self.symbols)
+        symbols = self._roster_for(binding["cutoff"])["symbols"] if self.code == CODE else self.symbols
+        query = _query(first["params"]["ts_code"], day, symbols)
         grant = _grant(self.conn, query["api"], binding["cutoff"])
         check(grant["version"] == value["grant"] and first["sha256"] == value["raw_sha256"]
               and fresh["sha256"] == value["observed_sha256"] and binding["fund_code"] == self.code
@@ -487,9 +517,10 @@ class ChipQuotes:
                            disclosed=disclosed, version=digest(roster))
         params = dict(provider=TS, domain=self.domain, resource=query["api"], entity=link, market="CN",
                       field=field, basis="PRICE", period=day, kind="QUOTE")
+        parser = partial(self.parser, symbols=roster["symbols"]) if self.code == CODE else self.parser
         version = index.register(self.conn, **params, raw=raw, checksum=item["sha256"], size=len(raw),
                                  locator=digest(item), parser=self.codec[0], rule=self.codec[1],
-                                 parse=self.parser, url=URL,
+                                 parse=parser, url=URL,
                                  happened_at=datetime.combine(date.fromisoformat(day), time(15), ZONE))
         live = [v for v in index.candidates(self.conn, **params) if not repo.changed_inputs(self.conn, v)]
         check(live == [version], "AMBIGUOUS")
@@ -500,7 +531,7 @@ class ChipQuotes:
         checked = self._recheck(scope, version, dict(source, source_id=fact["source_version_id"]))
 
         result = index.certify(self.conn, scope, version, domain=self.domain, purpose="PREDICTION",
-                               read_raw=self.raw, parsers={self.codec: self.parser}, authorize=self.authorize,
+                               read_raw=self.raw, parsers={self.codec: parser}, authorize=self.authorize,
                                recheck=lambda *_: checked,
                                read_publication=self.service._publication, clock=self.clock())
         ref, proof = index.inspect_use(self.conn, scope, result)

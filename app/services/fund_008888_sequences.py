@@ -13,7 +13,6 @@ from app.integrations.fund_pilot_markets import index_quotes
 from app.services import fund_008888_quotes as quotes
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_008888_daily_scope import FIRST, trading_day
-from app.services.fund_008888_exposure import _disclosed
 from app.services.fund_evidence_index import stamp
 from app.services.fund_exposure_common import PROJECT, now, read
 from app.services.fund_ready_sources_receipts import DEFAULT_DIRECTORY, path_for, receipt, required_session
@@ -145,9 +144,12 @@ def _observations(folder, identity, days, cutoff, as_of, sources):
            and _time(packet["observed_at"]) <= as_of and packet["evidence_eligible"] is False)
     samples = packet["details"]["samples"]
     out, moves = {}, {}
+    expected = None
     for name in SAMPLES:
         try:
             rows, source = _sample_rows(samples[name], name, days, as_of)
+            if name in {"valuation", "moneyflow"} and expected is None:
+                expected = set(quotes.symbols_at(cutoff)) - {TARGET}
             if name == "sector":
                 out["sector"] = _flows(rows, days)
             elif name in ("index", "etf_close"):
@@ -160,7 +162,7 @@ def _observations(folder, identity, days, cutoff, as_of, sources):
                 points = _unique(rows, lambda r: (r["trade_date"], r["symbol"]))
                 moves = {key: r["CHANGE_RATE"] for key, r in points.items()}
                 watch = {r["symbol"] for r in packet["details"]["portfolio"]["watch"]}
-                _check(watch == {s[:6] for s in quotes.SYMBOLS if s != TARGET})
+                _check(watch == {s[:6] for s in expected})
                 out["watch"] = _breadth(moves, watch, days[-5:])
             elif name == "constituents":
                 members = _unique(rows, lambda r: r["symbol"])
@@ -169,7 +171,7 @@ def _observations(folder, identity, days, cutoff, as_of, sources):
                 out["fixed_last_roster"] = _breadth(moves, members, days[-5:])
             else:
                 stocks = _unique(rows, lambda r: r["security"])
-                _check(set(stocks) == set(quotes.SYMBOLS) - {TARGET}
+                _check(set(stocks) == expected
                        and all(r["trade_date"] == days[-1] for r in rows) and samples[name]["api"] == "moneyflow")
                 out["watch_classified_net_10k_cny"] = float(sum(_number(r["net_mf_amount_10k_cny"]) for r in rows))
             sources["sample_" + name] = source
@@ -244,7 +246,7 @@ def _holdings(directory, cutoff, as_of):
     _check(_time(profile["market_cutoff"]) == cutoff and profile["target_funds"] == ["159995"]
            and frozen["fund_code"] == CODE and frozen["share"] == "C" and frozen["target"] == "159995"
            and frozen["basis"] == "DISCLOSED_ONLY" and not frozen["weight_missing"])
-    holdings, _ = _disclosed(cutoff)
+    holdings = quotes.disclosed_book(cutoff)
     roster = dict(as_of=holdings["as_of"], reports=holdings["reports"],
                   symbols=[TARGET, *(r["code"] for r in holdings["top10"])])
     _check(set(frozen["reports"]) == set(holdings["reports"]) == {CODE, "159995"}
@@ -267,7 +269,7 @@ def _local_points(row, symbol, days, grant, roster, scope, cutoff, as_of, points
     local = row["observations"]["local_check"]
     _check(local["remote_recheck"] is False and local["grant"] == grant["version"])
     for day in reversed(days[-5:]):
-        query = quotes._query(symbol, day)
+        query = quotes._query(symbol, day, roster["symbols"])
         binding = quotes._binding(query, grant, scope["owner_hash"], roster)
         day_end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), time(0, 30), ZONE)
         item, raw, _ = quotes._first(proof_store, binding, grant, max(now(), as_of), min(day_end, cutoff))
@@ -292,12 +294,15 @@ def _series(directory, identity, days, cutoff, as_of, sources, *, local=None):
            and holdings["full_portfolio"] is False)
     stocks = _unique(holdings["top10"], lambda r: r["code"])
     target_weight = _number(holdings["target_fund_pct"])
-    _check(set(stocks) == set(quotes.SYMBOLS) - {TARGET} and 0 < target_weight <= 100
+    _check(len(stocks) == 10 and set(stocks) == set(quotes.symbols_at(cutoff)) - {TARGET} and 0 < target_weight <= 100
            and sum(_number(v["combined_pct"]) for v in stocks.values()) == _number(holdings["covered_pct"]) <= 100)
+    # 只有当期两层均明确完整披露，未持有的一侧才可为零。旧档和仅披露前十的口径仍须逐股双边核实。
+    complete = cutoff >= FIRST and holdings.get("both_layers_complete") is True
     for stock in stocks.values():
+        direct = _number(stock["direct_pct"])
         via = target_weight * _number(stock["etf_pct"]) / 100
-        _check(via == _number(stock["via_etf_pct"]) > 0
-               and via + _number(stock["direct_pct"]) == _number(stock["combined_pct"]) > via)
+        _check(via == _number(stock["via_etf_pct"]) >= 0 and direct >= 0
+               and via + direct == _number(stock["combined_pct"]) > 0 and (complete or min(via, direct) > 0))
     roster = dict(as_of=holdings["as_of"], reports=holdings["reports"], symbols=[TARGET, *stocks])
     for code in (CODE, "159995"):
         report = roster["reports"][code]
@@ -321,9 +326,9 @@ def _series(directory, identity, days, cutoff, as_of, sources, *, local=None):
     for row in verified.values():
         try:
             symbol = row["field"].split(":")[1]
-            if symbol not in quotes.SYMBOLS:
+            if symbol not in roster["symbols"]:
                 continue
-            query = quotes._query(symbol, days[-1])
+            query = quotes._query(symbol, days[-1], roster["symbols"])
             api = query["api"]
             if api not in grants:
                 grants[api] = quotes._current(api)
@@ -348,7 +353,8 @@ def _series(directory, identity, days, cutoff, as_of, sources, *, local=None):
                    and cutoff <= _time(check["observed_at"]) <= _time(check["checked_at"])
                    <= _time(row["attempted_at"]))
             for day in reversed(days[-5:]):
-                query = quotes._query(symbol, day)
+                # 沿用本批披露版本查各日首收。若换季前只有旧版本绑定，仍保留缺口，不给新区间补签。
+                query = quotes._query(symbol, day, roster["symbols"])
                 binding = quotes._binding(query, {"version": check["grant"]}, scope["owner_hash"], roster)
                 proof = read(DEFAULT_DIRECTORY / quotes.SECTION / (digest(binding) + ".json"))
                 item = receipt(proof["receipt"])

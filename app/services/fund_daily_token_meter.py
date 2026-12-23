@@ -9,10 +9,11 @@ from pathlib import Path
 from app.services.direction_1d_protocol import digest
 from app.services.fund_daily_resource_tokens import ID, LIMIT, _tree, segments
 from app.services.fund_daily_run_audit import CODES, ZONE, _reader, _session_path
-from app.services.fund_daily_usage import KEYS, READ_LIMIT, scan_trace, totals
+from app.services.fund_daily_usage import KEYS, NATIVE_START, READ_LIMIT, scan_trace, totals
 
 RESERVE_POLICY = "RECENT_MAIN_3_V2"
-RESERVE_POLICIES = ("RECENT_MAIN_3_V1", RESERVE_POLICY)
+WAIT_POLICY = "RECENT_MAIN_3_V3"
+RESERVE_POLICIES = ("RECENT_MAIN_3_V1", RESERVE_POLICY, WAIT_POLICY)
 
 
 def _ticket(ticket, at):
@@ -123,8 +124,10 @@ def measure(ticket, at, *, home=None, previous=None, budget=READ_LIMIT):
                 sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CORRUPT}:
             raise OSError("TOKEN_INDEX_STORAGE_FAILURE") from exc
         return _result({}, {}, ["UNVERIFIED_DISPATCH_OR_THREAD"], 0)
+    native = (code == "008888" and ticket["day"] >= NATIVE_START and ticket.get("token_reserve") == WAIT_POLICY
+              and not ticket.get("independent_rerun"))
     binding = digest([str(home), code, root, armed, start, ticket.get("run_dir"),
-                      bool(ticket.get("independent_rerun"))])
+                      bool(ticket.get("independent_rerun")), *([WAIT_POLICY] if native else [])])
     old = _previous(previous, binding, at)
     split = dict(since=start.isoformat(), before=True, role="before", root=root, code=code)
     reserve = (code == "008888" and ticket.get("token_reserve") in RESERVE_POLICIES
@@ -141,7 +144,7 @@ def measure(ticket, at, *, home=None, previous=None, budget=READ_LIMIT):
             if path is None:
                 raise ValueError
             cur, cost = scan_trace(path, tid, armed.date(), old.get(tid), budget - used, split=split, until=at,
-                                   recent=reserve and tid == root)
+                                   recent=reserve and tid == root, native=native)
         except (PermissionError, FileNotFoundError, ValueError, TypeError, KeyError, OverflowError) as exc:
             used += getattr(exc, "bytes_read", 0)
             issues.append("TRACE_UNVERIFIED")
@@ -163,4 +166,6 @@ def measure(ticket, at, *, home=None, previous=None, budget=READ_LIMIT):
     result = _result(traces, parents, issues, used, dict(body, digest=digest(body)))
     if reserve and result["status"] == "OBSERVED":
         result["recent_main_tokens"] = traces[root].get("recent_main_tokens", [])
+        if native:
+            result["last_was_wait"] = traces[root].get("last_was_wait") is True
     return result

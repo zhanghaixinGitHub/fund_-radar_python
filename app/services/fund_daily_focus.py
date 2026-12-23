@@ -47,6 +47,22 @@ def short_view(result):
         return result
     result = dict(result, local=dict(local))
     local = result["local"]
+    if local.get("part") == "documents":
+        # 明细只展示能容纳的前几条，保留总数、未通过标记和完整版本。
+        values = local["summary"] = dict(local["summary"])
+        rows = values["items"] = list(values.get("items", []))
+        values["truncated"] = True
+        while rows and not _fits(result):
+            rows.pop()
+        for key in ("sources", "portfolio", "impacts"):
+            if _fits(result):
+                break
+            values.pop(key, None)
+        return result
+    if "documents" in local:
+        local["documents"] = {k: v for k, v in local["documents"].items() if k not in ("as_of", "impacts")}
+        if _fits(result):
+            return result
     if "signals" in local:
         # 先去除与 signals 重复的可选概览，保留五日行情和按项查询。
         original = dict(local)
@@ -79,7 +95,7 @@ def short_view(result):
         local["summary"] = {"groups": sorted(local["summary"]), "query": "--section local --field checks.<group>"}
     elif "query" in local:
         # 分项超长时仍可按原入口查看，不能把缺省项解释为已经核齐。
-        result["local"] = {k: local[k] for k in ("version", "formal", "query", "limits") if k in local}
+        result["local"] = {k: local[k] for k in ("version", "formal", "query", "limits", "documents") if k in local}
         result["local"]["review"] = "概览过长，请按分项查看。"
     return result
 
@@ -152,6 +168,30 @@ def _excerpt(value):
     return value[:140] + ("…" if len(value) > 140 else "")
 
 
+def _documents(directory, cutoff, *, expand):
+    """仅展示本轮截点前的巡检线索。目录标题和核验计数不能代替正式原件签收。"""
+    from app.services.fund_008888_document_watch import daily_view
+
+    try:
+        data = daily_view(directory, cutoff, expand=expand)
+        if not data or datetime.fromisoformat(data["as_of"]) >= cutoff:
+            return {}
+        result = {k: data[k] for k in ("as_of", "new", "revised", "verified", "pending", "gaps", "impacts", "version")}
+        result["evidence_eligible"] = False
+        if expand:
+            result["sources"] = {k: _excerpt(v) for k, v in data.get("sources", {}).items()}
+            result["portfolio"] = {k: v for k, v in data.get("portfolio", {}).items()
+                                   if k in ("period", "changed", "count", "status")}
+            fields = ("entity", "kind", "title", "status", "reason", "published_on", "change", "doc_id", "impact")
+            result["items"] = [{k: _excerpt(row[k]) for k in fields if k in row} for row in data.get("items", [])]
+        else:
+            result["query"] = "--section local --field documents"
+        return result
+    except (AttributeError, KeyError, TypeError, ValueError, FileNotFoundError):
+        # 只隔离这份参考资料，不能抹去已读回的行情、持仓等摘要。
+        return {"review": "公告及政策记录需复核", "evidence_eligible": False}
+
+
 def _detail(item, task):
     return {
         "field": item["field"], "required_date": item.get("required_date"), "status": item["status"],
@@ -178,7 +218,7 @@ def focus(run_dir, fund_code, *, section="overview", offset=0, field=None, requi
     if section == "local":
         from app.services.fund_008888_supplement_review import CHECK_GROUPS
 
-        allowed = {None, "market", "valuation", "companies", "nav", "fees", "rolling", "fundamentals",
+        allowed = {None, "market", "valuation", "companies", "nav", "fees", "rolling", "fundamentals", "documents",
                    "round", "round.rating", "round.account", "checks", *("checks." + k for k in CHECK_GROUPS)}
         if fund_code != "008888" or required_date or field not in allowed:
             raise ValueError("FOCUS_QUERY")
@@ -247,7 +287,11 @@ def focus(run_dir, fund_code, *, section="overview", offset=0, field=None, requi
         cutoff = datetime.fromisoformat(scope.cutoff)
         end = min(now(), datetime.fromisoformat(guard["supplement_deadline_at"]))
         try:
-            if section == "local" and field and field.startswith("checks"):
+            if section == "local" and field == "documents":
+                details = _documents(directory, cutoff, expand=True)
+                result["local"] = dict(part=field, formal=False, version=digest(details), summary=details or {
+                    "review": "本轮截点前没有可核的公告及政策记录", "evidence_eligible": False})
+            elif section == "local" and field and field.startswith("checks"):
                 from app.services.fund_008888_supplement_review import checks_view
 
                 result["local"] = checks_view(state, ledger["items"], field)
@@ -262,6 +306,12 @@ def focus(run_dir, fund_code, *, section="overview", offset=0, field=None, requi
                 result["local"] = daily(directory, cutoff, end, field)
         except ValueError:
             result["local"] = {"formal": False, "review": "本轮原件存在冲突或尚未核齐。"}
+        if not field and (docs := _documents(directory, cutoff, expand=False)):
+            # 同数量的更正也必须改变版本，避免 --if-version 误报未变化。
+            local = dict(result["local"])
+            local["version"] = digest([local.get("version"), docs])
+            docs.pop("version", None)
+            result["local"] = dict(local, documents=docs)
         # 计算期间可能触及截止或该轮已结束。短摘要不得继续给出旧派工提示。
         guard, ticket = _guard(directory), _ticket(directory, binding, fund_code)
         result.update(header(fund_code, binding["day"], ticket, guard))

@@ -12,6 +12,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from app.services.direction_1d_protocol import ZONE, digest
+from app.services.fund_008888_schedule import PENDING
 from app.services.fund_daily_quality import CODES
 from app.services.fund_daily_scope import single_run_name
 from app.services.prediction_daily_guidance import FUND_SCHEDULE_START, scheduled_information_time
@@ -23,6 +24,42 @@ MAX_TRACE_BYTES = 32 * 1024 * 1024
 
 def plan(day, code):
     return datetime.combine(day, scheduled_information_time(day, code), ZONE)
+
+
+def calendar_status(code, day):
+    """只对 008888 的新计划生效，旧批次仍是每天派发。"""
+    if code == "008888":
+        from app.services import fund_008888_schedule as schedule
+
+        if day >= schedule.EFFECTIVE:
+            return schedule.day_status(day)
+    return None
+
+
+def schedule_matches(code, due, rule, *, current_config=False):
+    """核当前调度配置。周内是否休市另按基金日历核实。"""
+    from app.services.fund_008888_schedule import EFFECTIVE
+
+    target = {"FREQ=DAILY", f"BYHOUR={due.hour}", f"BYMINUTE={due.minute}"}
+    if not isinstance(rule, str):
+        return False
+    # 前一天已执行的批次仍按旧规核实。当晚切换后的当前配置也可接受下一天起的周频。
+    transition = current_config and due.date() == EFFECTIVE - timedelta(days=1)
+    if code != "008888" or (due.date() < EFFECTIVE and not transition):
+        return set(rule.split(";")) == target
+    if transition and set(rule.split(";")) == target:
+        return True
+    fields = {}
+    for part in rule.removeprefix("RRULE:").split(";"):
+        name, sep, value = part.partition("=")
+        if not sep or name in fields or not value:
+            return False
+        fields[name] = value
+    days = fields.pop("BYDAY", "").split(",")
+    return (sorted(days) == ["FR", "MO", "TH", "TU", "WE"]
+            and fields.pop("INTERVAL", "1") == "1" and fields.pop("BYSECOND", "0") == "0"
+            and fields.pop("WKST", "MO") in {"MO", "TU", "WE", "TH", "FR", "SA", "SU"}
+            and fields == {"FREQ": "WEEKLY", "BYHOUR": str(due.hour), "BYMINUTE": str(due.minute)})
 
 
 def _reader(path):
@@ -46,7 +83,7 @@ def _session_path(home, raw, thread_id):
     return None
 
 
-def _thread_trace(home, thread_id, at):
+def _thread_trace(home, thread_id, at, *, block_check=False):
     """仅解析轮次元数据，不保存会话正文。限制路径、总读取量和单行长度。"""
     if not re.fullmatch(r"[a-zA-Z0-9-]{8,80}", thread_id):
         return {}
@@ -62,6 +99,7 @@ def _thread_trace(home, thread_id, at):
     if path is None:
         return {}
     started, turn, models, partial, aborted = None, None, [], False, False
+    identified, completed, activity, failed = False, None, False, False
     with path.open("rb") as stream:
         # 一次定时派发对应首个主轮次。其后人工继续的轮次不回填原轮模型。
         while stream.tell() < MAX_TRACE_BYTES:
@@ -69,7 +107,7 @@ def _thread_trace(home, thread_id, at):
             if not line:
                 break
             head = line[:180]
-            watch = any(key in head for key in (b'"session_meta"', b'"turn_context"', b'"task_started"',
+            watch = block_check or any(key in head for key in (b'"session_meta"', b'"turn_context"', b'"task_started"',
                                                 b'"task_complete"', b'"turn_aborted"'))
             if not line.endswith(b"\n"):
                 partial |= watch
@@ -81,11 +119,30 @@ def _thread_trace(home, thread_id, at):
             try:
                 obj = json.loads(line)
                 stamp = datetime.fromisoformat(obj["timestamp"])
-                if stamp.tzinfo is None or stamp > at:
+                if stamp.tzinfo is None:
+                    partial |= block_check
+                    continue
+                if stamp > at:
                     continue
                 body = obj["payload"]
-                if obj["type"] == "session_meta" and body.get("id") != thread_id:
-                    return {}
+                if obj["type"] == "session_meta":
+                    if body.get("id") != thread_id:
+                        return {}
+                    identified = True
+                if block_check:
+                    if obj["type"] == "event_msg":
+                        # 实测拦截也写入 turn_context 和 thread_settings_applied，只说明选用了哪套配置。
+                        # 请求失败可能没有 token_count，仍会有已提交的消息或 task_complete.error。
+                        failed |= body.get("type") in {"error", "stream_error"} or body.get("error") is not None
+                        partial |= body.get("type") in {"item_completed", "user_message"}
+                        activity |= (body.get("type") == "token_count" and body.get("info") is not None
+                                     or body.get("type") in {"agent_message", "agent_reasoning"}
+                                     or bool(body.get("last_agent_message")))
+                    elif obj["type"] == "response_item":
+                        activity |= body.get("role") == "assistant" or body.get("type") in {
+                            "reasoning", "function_call", "custom_tool_call", "web_search_call"}
+                    elif obj["type"] == "turn_context" and (not turn or body.get("turn_id") != turn):
+                        partial = True
                 if obj["type"] == "event_msg":
                     if body.get("type") == "task_started":
                         if turn and turn != body.get("turn_id"):
@@ -93,6 +150,10 @@ def _thread_trace(home, thread_id, at):
                         turn, started = body.get("turn_id"), stamp.astimezone(ZONE)
                     elif turn and body.get("type") in {"task_complete", "turn_aborted"} and body.get("turn_id") == turn:
                         aborted = body.get("type") == "turn_aborted"
+                        completed = stamp
+                        if block_check:
+                            # 结束事件之后也可能补写用量，到下一轮开始为止一并核对。
+                            continue
                         break
                 if obj["type"] == "turn_context" and turn and body.get("turn_id") == turn:
                     model = body.get("model")
@@ -105,6 +166,9 @@ def _thread_trace(home, thread_id, at):
             except (ValueError, KeyError, TypeError, AttributeError):
                 partial = True
         partial |= stream.tell() >= MAX_TRACE_BYTES
+    if block_check:
+        return dict(identified=identified, started=started, completed=completed, partial=partial,
+                    activity=activity, failed=failed or aborted)
     return {"task_started_at": started.isoformat() if started else None, "models": models, "partial": partial,
             "turn_aborted": aborted}
 
@@ -170,10 +234,10 @@ def windows_power_intervals(at):
             for stop, boot in pairwise(events) if stop["id"] == 13 and boot["id"] == 12]
 
 
-def _local_receipt(path):
+def _local_receipt(path, limit=262144):
     with path.open("rb") as stream:
-        raw = stream.read(262145)
-    if len(raw) > 262144:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("DAILY_AUDIT_RECEIPT_TOO_LARGE")
     record = json.loads(raw)
     if set(record) != {"hash", "payload"} or record["hash"] != digest(record["payload"]):
@@ -271,6 +335,63 @@ def _arm_confirmed(gate_base, code, due, rows, at):
     return False
 
 
+def _has_business(base, code, due):
+    if base is None:
+        return False
+    gate, day = base / code, str(due.date())
+    armed = gate / "armed.json"
+    return ((armed.is_file() and _local_receipt(armed)["day"] == day)
+            or (gate / "reports" / day).exists() or (base.parent.parent / single_run_name(due, code)).exists())
+
+
+def _calendar_block(base, home, code, due, status, rows, at):
+    """调度器已唤醒不等于已调用模型。只认同次拦截、完整首轮轨迹和未开票的组合。"""
+    from app.services.trading_calendar import load_prediction_calendar
+
+    if base is None or len(rows) != 1:
+        return None
+    thread, sent, _ = rows[0]
+    day = str(due.date())
+    gate = base / code
+    path = gate / "calendar" / f"{day}.json"
+    if not path.is_file():
+        return None
+    try:
+        record = _local_receipt(path)
+        checked = datetime.fromisoformat(record["checked_at"])
+        version = None if status == "CALENDAR_UNAVAILABLE" else load_prediction_calendar(due.date()).content_hash
+        if (path.resolve() != path.absolute() or not thread or record["session_hash"] != digest(thread)
+                or record["fund_code"] != code or record["day"] != day or record["status"] != status
+                or record["decision"] != "BLOCK" or record["calendar_hash"] != version
+                or not sent <= checked <= at or checked.astimezone(ZONE).date() != due.date()):
+            return "INVALID"
+        if _has_business(base, code, due):
+            return "BUSINESS_PRESENT"
+        usage = base.parent / "reports" / day / "resource-usage.json"
+        if usage.is_file():
+            ledger = _local_receipt(usage, 4 * 1024 * 1024)["usage"]
+            if ledger["day"] != day:
+                return "INVALID"
+            for tid, item in ledger["threads"].items():
+                if tid == thread or item["root"] == thread:
+                    if item["models"] or item.get("total_tokens") or tid != thread:
+                        return "MODEL_ACTIVITY"
+                    # 无用量事件的正常拦截也会有这一条。仍须核全首轮日志，且不据此推算零消耗。
+                    if set(item.get("issues", [])) - {"NO_MEASURED_USAGE"} or item.get("pending"):
+                        return "RECEIPT_ONLY"
+        trace = _thread_trace(home, thread, at, block_check=True)
+        if trace.get("activity"):
+            return "MODEL_ACTIVITY"
+        if trace.get("failed"):
+            return "TURN_ERROR"
+        if (trace.get("identified") and not trace["partial"] and trace["started"] and trace["completed"]
+                and sent <= trace["started"] <= trace["completed"] and checked <= trace["completed"]):
+            return "VERIFIED"
+        return "RECEIPT_ONLY"
+    except (OSError, sqlite3.Error, TypeError, ValueError, KeyError, AttributeError):
+        return "INVALID"
+
+
 def audit_runs(at, *, ticket=None, home=None, start_day=None, end_day=None, inspect_all=False, gate_base=None,
                check_power=False, power_intervals=None, pause_root=None):
     """只看指定三条任务。缺派发记录在当日预警，已过日才列疑似漏跑，数据库不可用单列。"""
@@ -292,6 +413,7 @@ def audit_runs(at, *, ticket=None, home=None, start_day=None, end_day=None, insp
         from app.services.fund_daily_budget import GATE_ROOT
 
         pause_root = GATE_ROOT
+    block_base = gate_base or (pause_root / "funds" if pause_root else None)
     home = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     lo = int(datetime.combine(start, time.min, ZONE).timestamp() * 1000)
     following = datetime.combine(end + timedelta(days=1), time.min, ZONE)
@@ -350,6 +472,17 @@ def audit_runs(at, *, ticket=None, home=None, start_day=None, end_day=None, insp
             rows = runs.get((day, code), [])
             active = ticket and ticket["fund_code"] == code and ticket["day"] == str(day)
             row = {"day": str(day), "fund_code": code, "planned_at": due.isoformat(), "dispatch_count": len(rows)}
+            calendar = calendar_status(code, day)
+            excluded = calendar in PENDING or calendar == "NON_TRADING_DAY"
+            if calendar:
+                row["calendar_status"] = calendar
+            if calendar in PENDING:
+                data["warnings"].append(f"{day}/{code}/{calendar}")
+            block = None
+            if excluded and not active:
+                block = _calendar_block(block_base, home, code, due, calendar, rows, at)
+            if block:
+                row["calendar_block"] = block
             if rows:
                 row["first_dispatch_at"] = rows[0][1].isoformat()
                 row["status"] = "DISPATCHED"
@@ -359,6 +492,13 @@ def audit_runs(at, *, ticket=None, home=None, start_day=None, end_day=None, insp
                 row["status"] = "UNKNOWN"
             elif active:
                 row["status"] = "ARMED_WITHOUT_DISPATCH"
+            elif excluded:
+                row["status"] = calendar if calendar in PENDING else "SKIPPED_NON_TRADING_DAY"
+                try:
+                    if _has_business(block_base, code, due):
+                        row["status"] = "ARMED_WITHOUT_DISPATCH"
+                except (OSError, TypeError, ValueError, KeyError):
+                    row["status"] = "UNKNOWN"
             elif code in paused_at and due >= paused_at[code]:
                 row["status"] = "PAUSED"
             elif _paused_then(pause_root, home, code, created_at.get(code), due, at, data["warnings"]):
@@ -385,11 +525,15 @@ def audit_runs(at, *, ticket=None, home=None, start_day=None, end_day=None, insp
                     data["warnings"].append(f"{day}/{code}/DISPATCH_FAILED")
                 # 其他基金不重复读取大日志。过了宽限期仍无该日开启的运行回执才提示。
                 armed = active and any(thread == ticket["thread_id"] for thread, _, _ in rows)
-                if gate_base and not armed and day >= FUND_SCHEDULE_START and at >= due + GRACE:
+                if block == "VERIFIED":
+                    row["status"] = calendar if calendar in PENDING else "SKIPPED_NON_TRADING_DAY"
+                elif gate_base and not armed and day >= FUND_SCHEDULE_START and at >= due + GRACE:
                     if not _arm_confirmed(gate_base, code, due, rows, at):
                         row["status"] = "ARM_UNCONFIRMED"
                         data["warnings"].append(f"{day}/{code}/ARM_UNCONFIRMED")
-            if inspect_all and rows:
+            if excluded and (rows or active) and block != "VERIFIED":
+                data["warnings"].append(f"{day}/{code}/CALENDAR_BLOCK_UNCONFIRMED")
+            if inspect_all and rows and block != "VERIFIED":
                 row["executions"] = [_trace_result(home, thread, at, due) for thread, _, _ in rows[:3]]
                 flags = {flag for item in row["executions"] for flag in _trace_warnings(item)}
                 if len(rows) > 3:

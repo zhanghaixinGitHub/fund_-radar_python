@@ -162,6 +162,8 @@ def original(item, *, allow_empty=False):
 
 # 允许当天的只读缓存复核。首个采用新规则的 00:30 正式批次为 12 月 20 日。
 PRECISION_FROM = datetime(2026, 12, 19, 9, 40, tzinfo=ZONE)
+# 仅允许已核实的首收和复核位数组合。收盘最多四位，成交额最多五位。
+_CHIP_PRECISION_PAIRS = {"close": {(2, 3), (2, 4), (3, 4)}, "amount": {(3, 4), (3, 5)}}
 
 
 def _chip_return_precision(old, new, changes):
@@ -200,13 +202,12 @@ def _chip_precision(first, current, binding, parsed, bodies):
             changes[key] = dict(original=old[key], observed=new[key])
             bodies[1]["data"]["items"][0][i] = bodies[0]["data"]["items"][0][i]
             continue
-        places = {"close": 2, "amount": 3}.get(key)
-        check(places is not None, diff)
+        check(key in _CHIP_PRECISION_PAIRS, diff)
         before, after = Decimal(old[key]), Decimal(new[key])
+        places = -before.as_tuple().exponent
+        check((places, -after.as_tuple().exponent) in _CHIP_PRECISION_PAIRS[key], diff)
         quantum = Decimal(1).scaleb(-places)
-        check(before > 0 and before.as_tuple().exponent == -places
-              and -places - 2 <= after.as_tuple().exponent < -places
-              and abs(after - before) < quantum / 2
+        check(before > 0 and abs(after - before) < quantum / 2
               and after.quantize(quantum, rounding=ROUND_HALF_UP) == before, diff)
         changes[key] = dict(original=old[key], observed=new[key])
         bodies[1]["data"]["items"][0][i] = bodies[0]["data"]["items"][0][i]

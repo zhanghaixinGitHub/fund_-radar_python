@@ -164,6 +164,8 @@ def test_no_takeover_or_reinitialization(launch):
     ("combineddenied", "start_check arm prediction arm commander focus"),
     ("combinedfull", "start_check arm prediction arm commander focus focus"),
     ("combinedps5", "start_check arm prediction arm commander focus focus"),
+    ("combinedjoint", "start_check arm prediction arm commander focus focus joint"),
+    ("combinedjointps5", "start_check arm prediction arm commander focus focus joint"),
     ("existing", "start_check arm commander focus"),
     ("late", "start_check arm commander focus"),
     ("stop", "start_check arm focus"),
@@ -216,7 +218,12 @@ armed = mode in ('stop','existing','late') or 'prediction' in log.read_text()
 info = dict(day='2026-12-20',fund_code='008888',run_dir=str(Path.cwd()/'isolated'))
 if stage == 'start_check':
     info.update(initialize=not armed,no_position=False)
+    info.update(joint_review=mode.startswith('combinedjoint')
+                or mode in ('combinedlate','combineddenied','combinedstop'))
     info.update(prior=dict(pending=3))
+elif stage == 'joint':
+    assert sys.argv[1:]==['--action','prepare','--fund-code','008888']
+    info.update(status='REVIEW_ONCE', review='原件短编号与审阅要求', batch='b'*64)
 elif stage == 'arm':
     info.update(identity={'job_id':'job'} if armed else None,enabled=True,thread_id='scheduled-thread',
                 armed_at='start',guard={'stop_new_work':mode in ('stop','firststop'),
@@ -261,7 +268,7 @@ elif stage == 'focus':
 print(json.dumps(info))
 sys.exit(2 if stage=='commander' else 0)
 """
-    for name in ("start_check", "arm", "prediction", "commander", "focus"):
+    for name in ("start_check", "arm", "prediction", "commander", "focus", "joint"):
         (modules / f"fund_daily_{name}.py").write_text(stub, encoding="utf-8")
     (modules / "fund_daily_start_memory.py").write_text("""
 import os, sys
@@ -271,7 +278,7 @@ if os.environ["SCENARIO"] == "failure":
     sys.exit("sensitive")
 print("RECORDED")
 """, encoding="utf-8")
-    shell = "powershell.exe" if scenario == "combinedps5" else shutil.which("pwsh.exe") or "powershell.exe"
+    shell = "powershell.exe" if scenario.endswith("ps5") else shutil.which("pwsh.exe") or "powershell.exe"
     policy = ["-ExecutionPolicy", "RemoteSigned"] if shell == "powershell.exe" else []
     run = subprocess.run([shell, "-NoProfile", "-NonInteractive", *policy, "-File", str(script), "-FundCode", CODE],
                          cwd=tmp_path, env={**os.environ, "SCENARIO": scenario, "CODEX_THREAD_ID": THREAD},
@@ -290,6 +297,11 @@ print("RECORDED")
             assert note.read_text() == "--stage focus --reason PAUSED_TOKEN_RESERVE"
     else:
         assert not note.exists() and "startup_memory" not in result
+    if scenario.startswith("combinedjoint"):
+        assert result["status"] == "REVIEW_ONCE" and result["before_new_work"] == "SUBMIT_ONCE"
+        assert result["batch"] == "b" * 64 and result["review"] == "原件短编号与审阅要求"
+        assert "focus" not in result and "round" not in result
+        return
     if scenario not in ("failure", "diagnostic", "guard", "empty"):
         assert result["prior"] == {"pending": 3}
     if scenario in ("stop", "firststop", "firstlate", "firstdenied", "failure", "empty", "diagnostic", "guard"):

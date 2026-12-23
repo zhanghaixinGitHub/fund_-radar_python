@@ -234,6 +234,17 @@ def collect(directory, state, *, client=None, clock=now, check_budget=assert_dai
         profile = read(profile_path).get(code, {})
         if profile.get("market_cutoff") == cutoff.isoformat():
             portfolio = profile.get("market_portfolio")
+    if code == "008888" and cutoff.date() >= FUND_SCHEDULE_START:
+        from app.services.fund_008888_document_watch import active_book, as_portfolio
+
+        # 原有报告沿用原核验。换季后只查本批已冻结、再次核对相符的新名单。
+        if current := active_book(cutoff):
+            portfolio = as_portfolio(current, cutoff)
+            profile = read(profile_path).get(code, {})
+            frozen = profile.get("market_portfolio") or {}
+            if (profile.get("market_cutoff") != cutoff.isoformat()
+                    or any(frozen.get(k) != v for k, v in portfolio.items())):
+                raise ValueError("DOCUMENT_DISCOVERY_SCOPE")
     if owned:
         client = httpx.Client(trust_env=False, follow_redirects=False)
     try:

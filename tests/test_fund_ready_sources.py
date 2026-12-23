@@ -158,6 +158,56 @@ def test_chip_higher_precision_is_replayed_without_replacing_first(case, monkeyp
             fresh.proofs.check_bytes(fresh.proofs.put("checks", row))
 
 
+def test_chip_three_place_close_reuses_only_the_first_observation(case):
+    symbol, period = "980017.SZ", "2026-12-22"
+    target = Scope(digest("owner"), "008888", "batch", "2026-12-23T00:30:00+08:00")
+    case.time = seen = datetime.fromisoformat("2026-12-22T18:00:31.091198+08:00")
+    case.quote = [12271.796, 12795.1709, -4.0904, 80470552.728]
+    with case.conn.begin():
+        first = case.source.observe("008888", symbol, period)
+    case.time = datetime.fromisoformat("2026-12-23T00:31:06.495770+08:00")
+    case.quote = [12271.7963, 12795.1709, -4.0904, 80470552.72821]
+    result = consume(case, target, symbol, period)
+    assert result["status"] == "REUSED_VERIFIED"
+    assert result["evidence_sha256"] == first["raw_sha256"]
+    quote, source = result["observations"]["quote"], result["public_sources"][0]
+    assert (quote["close"], quote["turnover_thousand_cny"]) == (12271.796, 80470552.728)
+    assert source["received_at"] == source["published_at"] == source["available_at"] == ready.stamp(seen)
+    ref = result["evidence_index_ref"]
+    with case.conn.begin():
+        fresh = case.open_sources()
+        assert fresh.store.verify(target, ref["receipt_id"]) == ref
+        _, cached = fresh.cached(symbol, period, cutoff=target.cutoff)
+        assert cached["sha256"] == first["raw_sha256"] and cached["received_at"] == seen.isoformat()
+        row = common.read(next((case.directory / "checks").glob("*.json")))
+        assert row["observed_at"] == ready.stamp(case.time) and row["observed_sha256"] != first["raw_sha256"]
+        assert row["comparison"]["selected"] == first["raw_sha256"]
+        assert row["comparison"]["fields"] == {
+            "close": {"original": "12271.796", "observed": "12271.7963"},
+            "amount": {"original": "80470552.728", "observed": "80470552.72821"},
+        }
+
+
+@pytest.mark.parametrize("change", [
+    {"close": 12271.7955}, {"close": 12271.7965}, {"close": 12271.7966}, {"close": 12271.797},
+    {"close": 12271.79631}, {"amount": 80470552.7275}, {"amount": 80470552.72855},
+    {"amount": 80470552.728211}, {"pre_close": 12795.1708}, {"pct_chg": -4.0903},
+    {"symbol": "000300.SH"}, {"fund_code": "002112"}, {"cutoff": CUTOFF},
+])
+def test_three_place_close_still_rejects_conflicts_and_other_scopes(case, change):
+    query = receipts.request(change.get("symbol", "980017.SZ"), DAY)
+    case.quote = [12271.796, 12795.1709, -4.0904, 80470552.728]
+    first = case.provider.query(**query)[1]
+    case.time = LATER
+    case.quote = [change.get("close", 12271.7963), change.get("pre_close", 12795.1709),
+                  change.get("pct_chg", -4.0904), change.get("amount", 80470552.72821)]
+    current = case.provider.query(**query)[1]
+    binding = dict(fund_code=change.get("fund_code", "008888"),
+                   cutoff=change.get("cutoff", receipts.PRECISION_FROM.isoformat()))
+    with pytest.raises(Unavailable, match="VERSION_CHANGED"):
+        receipts.same_response(first, current, binding=binding)
+
+
 def test_chip_last_return_digit_must_recompute_from_both_closes(case, monkeypatch):
     monkeypatch.setattr(receipts, "PRECISION_FROM", datetime.fromisoformat(CUTOFF))
     symbol = "980017.SZ"

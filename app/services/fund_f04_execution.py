@@ -5,12 +5,13 @@ from datetime import date, datetime
 from pathlib import Path
 
 from app.services.direction_1d_protocol import ZONE, digest
+from app.services.fund_008888_schedule import PENDING
 from app.services.fund_daily_budget import GATE_ROOT, runtime_deadline
 from app.services.fund_daily_commander import identity
 from app.services.fund_daily_execution import _final_status, report_path
 from app.services.fund_daily_quality import CODES, HORIZONS, quality_code
 from app.services.fund_daily_quality_readback import DirectionUnavailable, _release_id, quality_passed
-from app.services.fund_daily_run_audit import GRACE, TARGET, audit_runs, plan
+from app.services.fund_daily_run_audit import GRACE, TARGET, audit_runs, plan, schedule_matches
 from app.services.fund_daily_scope import single_run_name
 from app.services.fund_daily_stop_gate import single_scope_matches
 from app.services.fund_daily_usage import totals
@@ -294,7 +295,7 @@ def _audit(row, root, at, home, inspect, release):
     gate = root / "funds" / code
     ticket = _read(gate / "armed.json")
     if not ticket or ticket["day"] != day:
-        if row["dispatch_count"]:
+        if row["dispatch_count"] and row.get("calendar_block") != "VERIFIED":
             row["issues"].append("ARM_UNCONFIRMED")
         return
     _check(ticket["fund_code"] == code and ticket["thread_id"] and _stamp(ticket["armed_at"]) <= at
@@ -342,12 +343,12 @@ def audit_day(day, *, at, root=GATE_ROOT, home=None, inspect_models=False, relea
         code = planned["fund_code"]
         config = schedule["config_now"].get(code, {})
         current = plan(at.astimezone(ZONE).date(), code)
-        target = {"FREQ=DAILY", f"BYHOUR={current.hour}", f"BYMINUTE={current.minute}"}
         actual_rule = config.get("rrule")
         row = items[code] = dict(
             **planned, schedule_status=planned["status"], config_now=config,
             config_matches_target=(config.get("model"), config.get("effort")) == TARGET if config else None,
-            schedule_matches_target=set(actual_rule.split(";")) == target if actual_rule else None,
+            schedule_matches_target=schedule_matches(code, current, actual_rule, current_config=True)
+            if actual_rule else None,
             model_check="UNKNOWN", actual_models=[], started_at=None, armed_at=None, published_at=None,
             release_id=None, verified_at=None, verify_passed=None, finished_at=None, ended_at=None,
             stop_status=None, report=None, usage=None, issues=[],
@@ -356,12 +357,19 @@ def audit_day(day, *, at, root=GATE_ROOT, home=None, inspect_models=False, relea
             row["issues"].append("CONFIG_SCHEDULE_CHANGED")
         if row["config_matches_target"] is False:
             row["issues"].append("CONFIG_MODEL_CHANGED")
+        if row.get("calendar_status") in PENDING:
+            row["issues"].append(row["calendar_status"])
         try:
             _audit(row, root, at, home, inspect_models, (releases or {}).get(code))
         except INVALID as error:
             reason = str(error) if type(error) is ValueError and str(error).isidentifier() else "MALFORMED"
             row.update(status="UNCONFIRMED")
             row["issues"].append(reason)
+        if row.get("calendar_status") in PENDING or row.get("calendar_status") == "NON_TRADING_DAY":
+            if row["armed_at"] or row["dispatch_count"] and row.get("calendar_block") != "VERIFIED":
+                row["issues"].append("CALENDAR_BLOCK_UNCONFIRMED")
+                if row["status"] in {"CONFIRMED", "LEGACY_ACCEPTED"}:
+                    row["status"] = "UNCONFIRMED"
     _check(set(items) == CODES, "SCHEDULE")
     return dict(day=str(day), checked_at=at.astimezone(ZONE).isoformat(), items=items,
                 legacy=day < FUND_SCHEDULE_START, warnings=schedule["warnings"], evidence_eligible=False)

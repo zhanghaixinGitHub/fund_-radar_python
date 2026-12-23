@@ -153,6 +153,62 @@ def test_times_and_missing_dispatch(tmp_path):
     assert sum(x["status"] == "POSSIBLE_MISSED" for x in tomorrow["schedule"]) == 3
 
 
+def test_trading_day_change_keeps_old_weekend_and_other_funds(tmp_path):
+    database(tmp_path)
+    at = AT + timedelta(days=11, hours=9)
+    audit = audit_runs(at, home=tmp_path, start_day=AT.date(), inspect_all=True)
+    statuses = {(r["day"], r["fund_code"]): r["status"] for r in audit["schedule"]}
+    assert statuses["2026-12-19", "008888"] == "POSSIBLE_MISSED"
+    assert statuses["2026-12-22", "008888"] == "POSSIBLE_MISSED"
+    assert statuses["2026-12-23", "008888"] == "POSSIBLE_MISSED"
+    for day in ("2026-12-26", "2026-12-27"):
+        assert statuses[day, "008888"] == "SKIPPED_NON_TRADING_DAY"
+        assert all(statuses[day, code] == "POSSIBLE_MISSED" for code in ("002112", "017437"))
+        assert not any(i.startswith(day + "/008888/") for i in audit["warnings"])
+    assert statuses["2026-12-28", "008888"] == "LATE_NO_DISPATCH"
+
+
+def test_closed_or_unknown_never_replaces_real_activity_or_missing_scheduler(tmp_path, monkeypatch):
+    from app.services import fund_008888_schedule as schedule
+
+    code = "008888"
+    at = AT + timedelta(days=8, hours=5)
+    day = at.date()
+    monkeypatch.setattr(schedule, "day_status", lambda d: "CALENDAR_UNAVAILABLE")
+    home = tmp_path / "unavailable"
+    def check(**opts):
+        data = audit_runs(at, home=home, start_day=day, **opts)
+        item, = [r for r in data["schedule"] if r["fund_code"] == code]
+        assert f"{day}/{code}/CALENDAR_UNAVAILABLE" in data["warnings"]
+        assert not any(f"{code}/LATE_NO_DISPATCH" in w for w in data["warnings"])
+        return item
+    assert check()["status"] == "UNKNOWN"
+    database(home)
+    assert check()["status"] == "CALENDAR_UNAVAILABLE"
+    assert check(ticket=dict(one(at), fund_code=code))["status"] == "ARMED_WITHOUT_DISPATCH"
+    with closing(sqlite3.connect(home / "sqlite/codex.db")) as db, db:
+        db.execute("INSERT INTO automation_runs VALUES (?,?,?,?)", (code, THREAD, int(at.timestamp() * 1000), "FAILED"))
+    row = check()
+    assert row["status"] == "DISPATCHED" and row["scheduler_states"] == ["FAILED"]
+
+
+def test_pause_recording_uses_same_schedule_and_ignores_closed_days(paused_history, monkeypatch):
+    from app.commands.fund_daily_execution import record_pauses
+    from app.services import fund_008888_schedule as schedule
+
+    _, _, sql, _, root, home = paused_history
+    at = AT + timedelta(days=11, hours=8)
+    code = "008888"
+    sql("UPDATE automations SET updated_at=?,rrule=? WHERE id=?",
+        int((AT + timedelta(days=7)).timestamp() * 1000),
+        "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=0;BYMINUTE=30", code)
+    paths = record_pauses(root, home, code, at)
+    assert len(paths) == 3 and all(p.endswith(("24.json", "25.json", "28.json")) for p in paths)
+    monkeypatch.setattr(schedule, "day_status", lambda day: "CALENDAR_UNAVAILABLE")
+    with pytest.raises(ValueError, match="CALENDAR_UNAVAILABLE"):
+        record_pauses(root, home, code, at, day=at.date())
+
+
 @pytest.mark.parametrize("models,expected", [([TARGET], "MATCH"), ([TARGET, TARGET], "MATCH"),
                                              ([("old", "high"), TARGET], "DIFFERENT"),
                                              ([(TARGET[0], "high")], "DIFFERENT"),

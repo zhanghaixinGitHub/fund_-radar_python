@@ -17,11 +17,12 @@ INVALID = (ValueError, LookupError, TypeError, ArithmeticError, FileNotFoundErro
 ACCESS = "行业大单分类资金缺少已登记的独立来源，不用成交额或基金份额填补。"
 
 
-def requests(days):
+def requests(days, *, stocks=None):
+    stocks = tuple(stocks) if stocks is not None else source.stocks_for(days)
     for api, symbols in (("fund_share", ETFS), ("fund_basic", ETFS), ("fund_daily", ETFS),
-                         ("daily", chip.SYMBOLS[1:]), ("fund_nav", ETFS)):
+                         ("daily", stocks), ("fund_nav", ETFS)):
         for code in symbols:
-            yield query(api, code, days)
+            yield query(api, code, days, stocks=stocks)
 
 
 def _previous(ctx, day):
@@ -66,7 +67,7 @@ def _first_check(ctx, code, records, at):
     """原有 14 份单日首收始终独立。重叠日不相符时不采用该证券的区间统计。"""
     checked, proofs = [], Proofs(DEFAULT_DIRECTORY)
     for day, row in records.items():
-        req = chip._query(code, day)
+        req = chip._query(code, day, (chip.TARGET, *ctx["weights"]))
         key = chip._binding(req, ctx["grant"], ctx["owner_hash"], ctx["roster"])
         if not proofs.path(chip.SECTION, digest(key)).is_file():
             continue
@@ -82,7 +83,8 @@ def _unchanged(ctx, req, current, at, home):
     if req["api"] == "fund_basic":
         return
     prior = _previous(ctx, ctx["days"][-2])
-    before = load(prior, query(req["api"], req["params"]["ts_code"], prior["days"]), at, home=home)
+    request = query(req["api"], req["params"]["ts_code"], prior["days"], stocks=ctx.get("weights"))
+    before = load(prior, request, at, home=home)
     if before:
         levels = before[0]
         check(all(current[d] == levels[d] for d in current.keys() & levels.keys()), "CONFLICT")
@@ -165,7 +167,7 @@ def review(ctx, at, *, home=HOME):
     check(nav_ctx["grant"]["version"] == ctx["grant"]["version"], "DENIED")
     days = ctx["days"]
     prices, shares, navs, basics, refs, problems, overlaps = {}, {}, {}, {}, {}, {}, {}
-    for req in requests(days):
+    for req in requests(days, stocks=ctx["weights"]):
         api, code = req["api"], req["params"]["ts_code"]
         key = api + "/" + code
         binding = nav_ctx if api == "fund_nav" else ctx
@@ -180,7 +182,7 @@ def review(ctx, at, *, home=HOME):
                 basics[code] = {**values, **ref}
             else:
                 check(set(values) == set(days), "TRUNCATED")
-                if code in chip.SYMBOLS and api in ("daily", "fund_daily"):
+                if api == "daily" or (api == "fund_daily" and code == chip.TARGET):
                     overlaps[code] = _first_check(ctx, code, values, at)
                 target = {"fund_share": shares, "fund_nav": navs}.get(api, prices)
                 target[code] = values

@@ -566,6 +566,29 @@ def current_review(fund_code):
     return public_view(row["views"][fund_code], row["adopted_at"])
 
 
+def advice_evidence_path(release_id):
+    """008888 的专项建议按正式发布编号独立保存，不覆盖历史资料。"""
+    key = digest(str(release_id))
+    path = PROJECT / ".local-runs" / "holding-advice-evidence" / "008888" / f"{key}.json"
+    if not release_id or path.resolve() != path:
+        raise ValueError("V2_ADVICE_EVIDENCE_PATH")
+    return path
+
+
+def _advice_evidence(fund_code, release_id, cutoff):
+    if fund_code == "008888" and (path := advice_evidence_path(release_id)).exists():
+        evidence = read(path, resolve_shared=False, resolve_history=False)
+    else:
+        path = PROJECT / "app" / "data" / "holding_advice_evidence" / f"{fund_code}.json"
+        if not path.is_file():
+            return None
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+    if (evidence["fundCode"] == fund_code and evidence["releaseId"] == str(release_id)
+            and evidence["sourceCutoff"] == cutoff):
+        return evidence
+    return None
+
+
 def current_forecast(fund_code, *, clock=None, include_advice=False):
     """趋势页读本期已发布的判断，未发布时只显示已核实的预计日期。"""
     from datetime import timedelta
@@ -592,13 +615,8 @@ def current_forecast(fund_code, *, clock=None, include_advice=False):
                                   calendarVersion=planning["calendar_version"])
         if include_advice:
             # 专项持有分析只随它实际核对过的预测版本提供。
-            path = PROJECT / "app" / "data" / "holding_advice_evidence" / f"{fund_code}.json"
-            if path.is_file():
-                evidence = json.loads(path.read_text(encoding="utf-8"))
-                if (evidence["fundCode"] == fund_code
-                        and evidence["releaseId"] == str(row["release_id"])
-                        and evidence["sourceCutoff"] == first["sourceCutoff"]):
-                    response["adviceEvidence"] = evidence
+            if evidence := _advice_evidence(fund_code, row["release_id"], first["sourceCutoff"]):
+                response["adviceEvidence"] = evidence
         return response
 
     from app.services.prediction_window_v2 import public_dates

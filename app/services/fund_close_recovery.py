@@ -40,7 +40,7 @@ def _audit(day, at):
             or stock["network_requests"]
             or not all(idx["grants"].get(api) for api in ("index_daily", "daily", "fund_daily"))
             or len(set(idx["grants"].values())) != 1
-            or set(idx["rows"]) != set(sources.SYMBOLS[CODE]) or set(stock["rows"]) != set(exchange.SYMBOLS)):
+            or set(idx["rows"]) != set(sources.SYMBOLS[CODE]) or set(stock["rows"]) != set(exchange.symbols_at(start))):
         raise ValueError("CLOSE_BINDING")
     received, missing = {}, {}
     for symbol, item in {**idx["rows"], **stock["rows"]}.items():

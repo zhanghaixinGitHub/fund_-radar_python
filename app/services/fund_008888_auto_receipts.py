@@ -109,6 +109,8 @@ def _collect(group, directory, state, tasks, *, quotes, guard, clock):
 
     if group == "research":
         return research.collect(directory, state, tasks, guard=guard, quotes=quotes, clock=clock)
+    if group == "quotes":
+        return prices.collect(directory, state, tasks, guard=guard)
     if group == "breadth":
         from app.services.fund_008888_supplement_breadth import collect
 
@@ -118,7 +120,7 @@ def _collect(group, directory, state, tasks, *, quotes, guard, clock):
         _require(late in account.DEFERRED, "DEPENDENT")
         provider, fields = account, {late}
     else:
-        provider = {"quotes": prices, "disclosures": disclosures, "account": account}[group]
+        provider = {"disclosures": disclosures, "account": account}[group]
         fields = provider.FIELDS
     selected = [t for t in tasks if t["field"] in fields]
     if group == "account":

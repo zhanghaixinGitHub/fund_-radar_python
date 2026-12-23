@@ -10,11 +10,12 @@ from pathlib import Path
 from app.core.config import get_settings
 from app.integrations.fund_pilot_events import fund_announcements
 from app.integrations.market_fund_reports import read_source
-from app.integrations.public_fund_reports import BODY_URL, CATALOG_URL, announcement_params
+from app.integrations.public_fund_reports import BODY_URL, CATALOG_URL, announcement_params, report_period
 from app.services import fund_008888_company_evidence as company
 from app.services import fund_008888_daily_scope as scope
 from app.services import fund_008888_exposure as exposure
 from app.services import fund_008888_supplement_disclosures as supplements
+from app.services import fund_exposure_common as shared
 from app.services.direction_1d_protocol import calendar, canonical, digest
 from app.services.fund_daily_checklist_dates import public_by_cutoff
 from app.services.fund_daily_commander import identity
@@ -90,16 +91,37 @@ def _portfolio(directory, profile, doc, cutoff):
     return book
 
 
-def _report(code, book, rows, cutoff):
+def _report_access(book, owner, cutoff):
+    from app.services import fund_008888_document_watch as documents
+
+    _require(owner and documents._owner() == owner and documents.active_book(cutoff) == book, "REPORT_OWNER")
+    return documents._permits(owner, cutoff)
+
+
+def _report(code, book, rows, cutoff, access=None):
     ref = book["reports"][code]
     key = ref["version"]
-    path = Path(get_settings().fund_material_directory) / exposure.QUARTER[code][1] / "sources" / (key + ".json")
+    if "url" in ref:
+        # 巡检授权不代表可用于预测。共用原件仍需核当批用途、首收和当日目录。
+        rule = dict(source="EASTMONEY_FUND", entity=code, kind="FUND_REPORT", period=book["as_of"])
+        grant = access and access(rule, received=company._time(ref["received_at"]), purpose="PREDICTION")
+        _require(grant, "REPORT_ACCESS")
+        path = shared.ROOT / "raw" / (key + ".json")
+    if "url" not in ref or ref.get("registered"):
+        path = Path(get_settings().fund_material_directory) / exposure.QUARTER[code][1] / "sources" / (key + ".json")
     source = dict(kind="REPORT", url=BODY_URL, published_date=ref["published_on"],
                   available_at=ref["received_at"], raw_path=str(path), raw_sha256=key)
     raw = _raw_bytes(*_original_path(source))
     data = json.loads(raw)["data"]
     article = data["art_code"]
     listed, = [r for r in rows if r["article_id"] == article]
+    if "url" in ref:
+        exposure._dates(ref["published_on"], ref["received_at"], cutoff)
+        period = report_period(listed["title_hint"])
+        _require(listed["fund"] == code and ref["url"] == listed["url"]
+                 == f"https://fund.eastmoney.com/gonggao/{code},{article}.html"
+                 and period and period[0] == book["as_of"], "REPORT_IDENTITY")
+        source["access_version"] = grant
     checked = check_body(raw, listed)
     _require(checked["relation"] == "SECURITY_LIST" and not checked["issues"]
              and listed["category"] == "3" and listed["published_date"] == ref["published_on"]
@@ -282,10 +304,17 @@ def _result(task, summary, observations, sources, checks, cutoff, *, pending=Fal
     return row
 
 
+def _report_codes(field):
+    if field in REPORTS:
+        return (REPORTS[field],)
+    if field in COMPANIES | {"prediction_exposure"}:
+        return CODE, ETF
+    return (CODE,) if field == "discovery_basics" else ()
+
+
 def _answer(task, state, cutoff, profile, doc, book, catalogs, reports, notices, start, extra=None):
     field = task["field"]
-    codes = ((REPORTS[field],) if field in REPORTS else (CODE, ETF)
-             if field in COMPANIES | {"prediction_exposure"} else (CODE,))
+    codes = _report_codes(field) or (CODE,)
     checks = [catalogs[code][1] for code in codes]
 
     def answer(summary, observations, sources, *, pending=False):
@@ -295,10 +324,12 @@ def _answer(task, state, cutoff, profile, doc, book, catalogs, reports, notices,
         code = REPORTS[field]
         source, _ = reports[code]
         version = source["raw_sha256"]
+        folder = "raw" if "access_version" in source and not book["reports"][code].get("registered") else "sources"
+        label = "定期报告" if "access_version" in source else "季报"
         ref = dict(article_id=source["article_id"], title=source["title"], url=source["url"],
-                   params=source["params"], file=f"sources/{version}.json", sha256=version,
+                   params=source["params"], file=f"{folder}/{version}.json", sha256=version,
                    received_at=source["available_at"], published_on=source["published_date"])
-        return answer(f"{code} 已核 {book['as_of']} 季报原文及前十。{source['published_date']} 披露，"
+        return answer(f"{code} 已核 {book['as_of']} {label}原文及前十。{source['published_date']} 披露，"
                       "本轮目录未见更新报告或更正。", dict(as_of=book["as_of"], report_id=version,
                       report=version, source=ref, raw_path=source["raw_path"]), [source])
     if field == "NOTICES":
@@ -323,10 +354,12 @@ def _answer(task, state, cutoff, profile, doc, book, catalogs, reports, notices,
         sources = [source]
         # 截至中报的户数不能解除对当前持有人结构的待核。
         pending = ["current_holders", "current_dividends_and_splits", "same_day_nav_originals", "peer_basis"]
-        summary = (f"{book['as_of']} 季报 C 类份额 {facts['units']} 份、资产净值 {facts['net_assets_cny']} 元。")
+        label = "定期报告" if "access_version" in source else "季报"
+        summary = (f"{book['as_of']} {label} C 类份额 {facts['units']} 份、资产净值 {facts['net_assets_cny']} 元。")
         if extra.get("movements"):
             facts["share_movements"] = extra["movements"]
-            summary += f"季内净申购 {extra['movements'][CODE]['net_subscriptions']} 份，A/C 申赎及净值均已复算。"
+            span = "报告期内" if "access_version" in source else "季内"
+            summary += f"{span}净申购 {extra['movements'][CODE]['net_subscriptions']} 份，A/C 申赎及净值均已复算。"
         else:
             pending.append("quarter_movements")
         if extra.get("holders"):
@@ -403,8 +436,11 @@ def collect(directory, state, tasks, *, guard):
         if fields - {"NOTICES", "VALUATION_CALENDAR"}:
             book = attempt("portfolio", _portfolio, directory, profile, doc, cutoff)
             if book:
+                access = None
+                if not state.get("sandbox_008888") and any("url" in r for r in book["reports"].values()):
+                    access = attempt("report_access", _report_access, book, doc["identity"]["owner_hash"], cutoff)
                 for code, (rows, _) in catalogs.items():
-                    if report := attempt("report_" + code, _report, code, book, rows, cutoff):
+                    if report := attempt("report_" + code, _report, code, book, rows, cutoff, access):
                         reports[code] = report
         if CODE in catalogs and fields.intersection(COMPANIES | {"NOTICES", "VALUATION_CALENDAR", "discovery_basics"}):
             rows, check = catalogs[CODE]
@@ -448,7 +484,11 @@ def collect(directory, state, tasks, *, guard):
         row = attempt(field, _answer, task, state, cutoff, profile, doc, book, catalogs, reports, relevant, start,
                       extra)
         if not row:
-            row = _result(task, "本轮目录、冻结名单或原件未能完整核对。保留待核，不沿用旧签收。",
-                          dict(gap_effect="BLOCK", failures=dict(failures)), [], [], cutoff, pending=True)
+            summary = "本轮目录、冻结名单或原件未能完整核对。保留待核，不沿用旧签收。"
+            blocked = [c for c in _report_codes(field) if failures.get("report_" + c) == "DISCLOSURE_REPORT_ACCESS"]
+            if blocked and "report_access" not in failures and not state.get("sandbox_008888"):
+                summary = f"{'、'.join(blocked)} 定期报告尚未核准用于本轮预测。待授权或有效期更新后复核。"
+            gaps = dict(gap_effect="BLOCK", failures=dict(failures))
+            row = _result(task, summary, gaps, [], [], cutoff, pending=True)
         output[task_key(task)] = row
     return output

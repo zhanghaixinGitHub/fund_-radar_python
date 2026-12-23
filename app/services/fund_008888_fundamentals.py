@@ -58,8 +58,24 @@ def calculate(ctx, window, at, *, extra=None, fresh_batch=None):
     except INVALID:
         signals = dict(status="UNAVAILABLE", candidates=[], latest_checked_at=None,
                        evidence_eligible=False, gaps=["本机公告目录版本待核。"])
+    unreadable = False
+    if not fresh_batch:
+        from app.services.fund_008888_document_watch import alerts_for
+
+        try:
+            alerts = alerts_for(ctx, at)
+        except INVALID:
+            unreadable, alerts = True, []
+            signals.update(status="UNAVAILABLE", gaps=[*signals.get("gaps", []), "后台公告摘要版本待核。"])
+        if alerts:
+            seen = {(c["code"], c["id"], c["category"]) for c in signals["candidates"]}
+            signals["candidates"].extend(c for c in alerts if (c["code"], c["id"], c["category"]) not in seen)
+            signals["status"] = "REVIEW_REQUIRED"
     reports = {c["code"] for c in signals["candidates"] if c["category"] == "REPORT_REVISION"}
     orders = {c["code"] for c in signals["candidates"] if c["category"] == "ORDER_REVISION"}
+    if unreadable:
+        reports.update(ctx["weights"])
+        orders.update(ctx["weights"])
     try:
         opts = {} if extra is None else {"extra": extra}
         if fresh_batch:

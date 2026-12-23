@@ -107,6 +107,7 @@ def _research_plan_from_pairs(directory, scope, window, store, pairs):
     """正式入口只传原始清单。隔离演练用自己的授权库和逐行核过的同批映射。"""
     verified, items, slots = [], [], []
     quotes = {}
+    chip_symbols = None
     notice = valuation = None
     for task, row in pairs:
         if task["field"] == "VALUATION_CALENDAR" and not row.get("evidence_index_ref"):
@@ -141,11 +142,15 @@ def _research_plan_from_pairs(directory, scope, window, store, pairs):
 
                         require(scope.keys()["cutoff"] >= stamp(FIRST_CUTOFF) and fact["basis"] == "PRICE"
                                 and fact["entity"] == "company:" + field.removeprefix("CLOSE:"), "READY_QUOTE")
+                        symbols = SYMBOLS
                     else:
-                        from app.services.fund_008888_quotes import SYMBOLS
+                        from app.services.fund_008888_quotes import symbols_at
 
+                        if chip_symbols is None:
+                            chip_symbols = symbols_at(datetime.fromisoformat(scope.keys()["cutoff"]).astimezone(ZONE))
+                        symbols = chip_symbols
                     symbol = field.removeprefix("CLOSE:")
-                    require(symbol in SYMBOLS and fact["market"] == "CN", "READY_FIELD")
+                    require(symbol in symbols and fact["market"] == "CN", "READY_FIELD")
                     slots.append((field, ("exchange_quotes", symbol), receipt["receipt_id"]))
                 else:
                     require(field in {"CLOSE:000300.SH", "CLOSE:000905.SH", "CLOSE:980017.SZ", "CLOSE:000171.SH"},

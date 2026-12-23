@@ -162,6 +162,30 @@ try {
         $short.commander = @{status=$status.status; action=$status.funds[0].action; counts=$status.funds[0].counts;
                              next_action=$status.next_action}
     }
+    # A fresh single-fund dispatch prepares the four horizons in this process chain.
+    # Return just the frozen request, never the ledger, source files or old instructions.
+    if ($FundCode -eq '008888' -and $expected.joint_review -eq $true -and $expected.initialize -and
+        $short.round.summary -and !$short.before_new_work) {
+        $stage = 'joint'
+        $packet = & $pythonExe -B -m app.commands.fund_daily_joint --action prepare --fund-code 008888
+        $rc = $LASTEXITCODE
+        $parsed = $packet | ConvertFrom-Json
+        $ready = [ordered]@{}
+        foreach ($property in $parsed.PSObject.Properties) { $ready[$property.Name] = $property.Value }
+        if ($rc -ne 0 -or $ready.status -ne 'REVIEW_ONCE') {
+            $reason = if ($ready.reason -cmatch '\A[A-Za-z0-9_]{1,96}\z') { $ready.reason } else { 'DAILY_START_JOINT_FAILED' }
+            Write-FundLaunchResult @{stage='joint'; before_new_work='STOP'; error=$reason; location=$ready.location} $reason
+            exit 1
+        }
+        if ($ready.fund_code -ne '008888' -or $ready.day -ne $expected.day -or !$ready.review) {
+            throw 'DAILY_START_JOINT_MISMATCH'
+        }
+        $ready['documents'] = $focus.local.documents
+        $ready['receipts'] = $short.round.summary.receipts
+        $ready['before_new_work'] = 'SUBMIT_ONCE'
+        Write-FundLaunchResult $ready ''
+        return
+    }
     $reason = if ($ticket.guard.stop_new_work) { $ticket.guard.status } else { $focus.guard.status }
     Write-FundLaunchResult $short $reason
 } catch {

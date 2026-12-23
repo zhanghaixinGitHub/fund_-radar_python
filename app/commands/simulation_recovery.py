@@ -26,6 +26,19 @@ def main(argv=None):
                 raise
             except Exception as error:
                 result = dict(result, resource_check=type(error).__name__)
+            # 释放账户锁后才查目录。手动账户巡检不触发，资料故障不重做账户操作。
+            if result.get("as_of") and "market" in result:
+                try:
+                    from app.services.fund_008888_document_watch import after_recovery as check_documents
+
+                    if documents := check_documents():
+                        result = dict(result, documents=documents)
+                except (TimeoutError, recovery.Busy, recovery.ScopeChanged) as error:
+                    result = dict(result, document_check=type(error).__name__)
+                except (recovery.StorageStop, OSError):
+                    raise
+                except Exception as error:
+                    result = dict(result, document_check=type(error).__name__)
         else:
             result = recovery._read(recovery.ROOT / "latest.json").get("summary", {"status": "NO_REPORT"})
         print(json.dumps(result, ensure_ascii=True))

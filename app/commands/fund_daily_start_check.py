@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import sleep
 
@@ -17,6 +17,8 @@ from app.services.fund_daily_run_audit import CODES, ZONE, _reader, plan
 from app.services.fund_daily_scope import check_scheduled_runner, single_run_name
 from app.services.fund_daily_stop_gate import single_scope_matches
 from app.services.fund_exposure_common import PROJECT, now, read
+
+JOINT_FROM = date(2026, 12, 24)
 
 
 def _dispatch(code, thread, at):
@@ -41,10 +43,13 @@ def _dispatch(code, thread, at):
 
 def _scheduled_session(code):
     """008888 提前唤醒时仅等原派发。等待前关闭只读连接，到点重新核对，再读取票据。"""
+    from app.services.fund_008888_schedule import require_research_day
+
     check_scheduled_runner(code)
     thread, at = os.getenv("CODEX_THREAD_ID", ""), now().astimezone(ZONE)
     if code not in CODES or not ID.fullmatch(thread):
         raise ValueError("DAILY_START_SESSION_OR_TIME")
+    require_research_day(code, at.date())
     due = plan(at.date(), code)
     if at >= due:
         _dispatch(code, thread, at)
@@ -64,12 +69,20 @@ def _scheduled_session(code):
 
 def _prior(root, code, at):
     """启动前只读最近一次同账户清单。跳过未建清单的中断日，不复制原文或结论。"""
+    from app.services.fund_daily_run_audit import calendar_status
     from app.services.fund_ready_index_precision import owner_id
 
-    for offset in range(1, 9):
+    # 长假不占用最近八次应研究日的名额，仍给日历回看设置上限。
+    checked = 0
+    for offset in range(1, 25):
         date = at - timedelta(days=offset)
+        if calendar_status(code, date.date()) not in {None, "TRADING_DAY"}:
+            continue
+        checked += 1
         path = root / single_run_name(date, code) / "commander-next.json"
         if not path.is_file():
+            if checked == 8:
+                break
             continue
         try:
             if path.resolve() != path or path.stat().st_size > 1024 * 1024:
@@ -119,6 +132,8 @@ def inspect_start(code):
               "no_position": initialized and state["status"] == "NO_POSITIVE_POSITION"}
     if code == "008888" and not initialized:
         result["prior"] = _prior(root, code, at)
+        if at.date() >= JOINT_FROM:
+            result["joint_review"] = True
     return result
 
 

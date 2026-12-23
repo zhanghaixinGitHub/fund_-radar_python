@@ -1,6 +1,7 @@
 """按 008888 本轮清单只读核价。单日首收和区间观察分开，均不请求远端。"""
 
 import json
+import re
 from datetime import date, datetime, time
 from decimal import Decimal
 
@@ -21,7 +22,14 @@ from app.services.fund_f03_sources import Unavailable
 from app.services.fund_ready_sources_receipts import Proofs, check, path_for, receipt
 
 TARGET_FIELD = "prediction_target_159995"
-FIELDS = {TARGET_FIELD, *("CLOSE:" + s for s in (*daily.INDICES, *chip.SYMBOLS))}
+FIELDS = {TARGET_FIELD, *("CLOSE:" + s for s in (*daily.INDICES, chip.TARGET))}
+
+
+def candidate(task):
+    """只识别本基金行情任务。证券是否可用还须核对当批冻结名单、来源及首收绑定。"""
+    field = task["field"]
+    return task["fund_code"] == chip.CODE and (
+        field in FIELDS or bool(re.fullmatch(r"CLOSE:(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ)", field)))
 
 
 def _source(item, kind, values=None):
@@ -55,7 +63,7 @@ def _index(conn, proofs, symbol, day, cutoff, current):
 
 def _security(conn, proofs, symbol, day, cutoff, current, owner, roster):
     check(symbol in roster["symbols"], "WRONG_SHARE")
-    query = chip._query(symbol, day)
+    query = chip._query(symbol, day, roster["symbols"])
     grant = chip._grant(conn, query["api"], cutoff)
     binding = chip._binding(query, grant, owner, roster)
     item, raw, _ = chip._first(proofs, binding, grant, current, cutoff)
@@ -212,7 +220,7 @@ def _pending(task, error):
 
 def collect(directory, state, tasks, *, guard):
     """只读当轮签收候选。不访问旧轮清单或派工记录，不创建事实索引或查变回执。"""
-    selected = [task for task in tasks if task["fund_code"] == chip.CODE and task["field"] in FIELDS]
+    selected = [task for task in tasks if candidate(task)]
     if not selected:
         return {}
     guard()
@@ -242,7 +250,7 @@ def collect(directory, state, tasks, *, guard):
         return results
     guard()
     roster = None
-    if any(symbol in chip.SYMBOLS for symbol in requests):
+    if any(symbol not in daily.INDICES for symbol in requests):
         try:
             roster = chip._roster(cutoff)
             check(digest(roster) == profile["market_portfolio"]["roster_version"]

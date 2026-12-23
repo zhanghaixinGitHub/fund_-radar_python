@@ -498,6 +498,7 @@ def _wrapper_expired():
 
 
 def arm(args, at, name, ticket_path):
+    from app.services.fund_008888_schedule import require_research_day
     from app.services.fund_daily_stop_gate import allow_current_window_rerun, armed_ticket
 
     root = (PROJECT / ".local-runs").resolve()
@@ -506,6 +507,8 @@ def arm(args, at, name, ticket_path):
     if args.fund_code and not same_day:
         from app.services.prediction_daily_guidance import FUND_SCHEDULE_START, scheduled_information_cutoff
 
+        if not getattr(args, "run_dir", None):
+            require_research_day(args.fund_code, at.date())
         marker_path = ticket_path.with_name("active-session.json")
         if marker_path.is_file() and read(marker_path).get("day") == at.date().isoformat():
             raise ValueError("STOP_GATE_ORIGINAL_TICKET_MISSING：本轮已经开启，请核查原票据，不能重新计时")

@@ -41,7 +41,7 @@ def collect(ctx, start_before, *, home=HOME):
     source.check(ctx["grant"]["version"] == nav_ctx["grant"]["version"], "VERSION_CHANGED")
     deadline, nav_start = _bounds(now(), ctx["days"][-1])
     # 先做有收盘数据的项目。基金净值通常较晚，首试留到晚间，并为第二次预留时间。
-    for req in rolling.requests(ctx["days"]):
+    for req in rolling.requests(ctx["days"], stocks=ctx.get("weights")):
         api, code = req["api"], req["params"]["ts_code"]
         key = api + "/" + code
         binding = nav_ctx if api == "fund_nav" else ctx

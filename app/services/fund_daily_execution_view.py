@@ -10,6 +10,10 @@ PERIODS = {"T1": "一日", "T5_V1": "五日", "T20_V1": "二十日", "M6_V1": "�
 DRIVERS = {"EVENT": "事件", "RATES_POLICY": "利率与政策", "PRICE_CONTINUATION": "行情延续",
            "OPERATING": "经营", "ASSET_INCOME": "资产收益"}
 NOTES = {
+    "SKIPPED_NON_TRADING_DAY": "当日休市，无需启动研究",
+    "CALENDAR_UNAVAILABLE": "基金估值日历待核，不按普通工作日推断",
+    "PREDICTION_WINDOW_UNAVAILABLE": "当日为交易日，正式预测日期待核",
+    "CALENDAR_BLOCK_UNCONFIRMED": "交易日检查的拦截结果或模型用量待核",
     "OFFLINE_AT_SCHEDULE": "有开关机记录支持计划时刻处于关机期间，未见派发",
     "POWER_EVIDENCE_INVALID": "开关机记录不足或冲突，原因待核",
     "START_DELAY": "启动延迟至少15分钟", "MODEL_DIFFERENT": "本轮模型或推理强度与目标不同",

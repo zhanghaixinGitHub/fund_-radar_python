@@ -9,7 +9,15 @@ from pathlib import Path
 
 from app.services.direction_1d_protocol import ZONE
 from app.services.fund_daily_budget import GATE_ROOT
-from app.services.fund_daily_run_audit import CODES, _reader, audit_runs, plan, save_pause
+from app.services.fund_daily_run_audit import (
+    CODES,
+    _reader,
+    audit_runs,
+    calendar_status,
+    plan,
+    save_pause,
+    schedule_matches,
+)
 from app.services.fund_exposure_common import now
 from app.services.prediction_daily_guidance import FUND_SCHEDULE_START
 
@@ -36,7 +44,12 @@ def record_pauses(root, home, code, at, day=None):
             due = plan(first + timedelta(days=delta), code)
             if not since <= due <= at:
                 continue
-            if set(rule.split(";")) != {"FREQ=DAILY", f"BYHOUR={due.hour}", f"BYMINUTE={due.minute}"}:
+            calendar = calendar_status(code, due.date())
+            if calendar == "NON_TRADING_DAY":
+                continue
+            if calendar not in {None, "TRADING_DAY"}:
+                raise ValueError(calendar)
+            if not schedule_matches(code, due, rule):
                 raise ValueError("DAILY_PAUSE_SCHEDULE")
             start = datetime.combine(due.date(), time.min, ZONE)
             stop = min(start + timedelta(days=1), at + timedelta(milliseconds=1))

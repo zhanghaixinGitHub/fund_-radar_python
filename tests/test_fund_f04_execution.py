@@ -312,6 +312,126 @@ def test_no_dispatch_distinguishes_pause_late_previous_day_and_no_database(tmp_p
     assert not root.exists()
 
 
+@pytest.mark.parametrize(("rule", "valid"), [
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=0;BYMINUTE=30", True),
+    ("RRULE:FREQ=WEEKLY;INTERVAL=1;WKST=MO;BYHOUR=0;BYMINUTE=30;BYSECOND=0;BYDAY=FR,MO,TU,WE,TH", True),
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA;BYHOUR=0;BYMINUTE=30", False),
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=7;BYMINUTE=30", False),
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=0;BYMINUTE=30;INTERVAL=2", False),
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=0;BYMINUTE=30;BYHOUR=0", False),
+    ("FREQ=DAILY;BYHOUR=0;BYMINUTE=30", False),
+])
+def test_weekly_frequency_only_applies_to_new_chip_schedule(tmp_path, rule, valid):
+    home, root = tmp_path / "home", tmp_path / "gate"
+    database(home)
+    with closing(sqlite3.connect(home / "sqlite/codex.db")) as db, db:
+        db.execute("ALTER TABLE automations ADD COLUMN rrule")
+        db.execute("UPDATE automations SET rrule=?", (rule,))
+    at = END + timedelta(days=9)
+    current = audit_day(at.date(), root=root, at=at, home=home)["items"]
+    assert current["008888"]["schedule_matches_target"] is valid
+    assert current["008888"]["status"] == "SKIPPED_NON_TRADING_DAY"
+    assert current["008888"]["usage"] is None and current["008888"]["model_check"] == "UNKNOWN"
+    assert current["002112"]["schedule_matches_target"] == rule.startswith("FREQ=DAILY")
+    assert not current["017437"]["schedule_matches_target"]
+    old = audit_day(DAY, root=root, at=END, home=home)["items"]["008888"]
+    assert old["schedule_matches_target"] == rule.startswith("FREQ=DAILY")
+    evening = END + timedelta(days=5, hours=18)
+    changeover = audit_day(evening.date(), root=root, at=evening, home=home)["items"]["008888"]
+    assert changeover["schedule_matches_target"] == (valid or rule.startswith("FREQ=DAILY"))
+    assert changeover["status"] == "LATE_NO_DISPATCH" and "calendar_status" not in changeover
+
+
+@pytest.mark.parametrize(("cause", "block"), [
+    ("unknown", "VERIFIED"), ("calendar", "INVALID"), ("thread", "INVALID"),
+    ("trace", "RECEIPT_ONLY"), ("ticket", "BUSINESS_PRESENT"), ("output", "BUSINESS_PRESENT"),
+    ("configured", "VERIFIED"), ("token", "MODEL_ACTIVITY"), ("count", "MODEL_ACTIVITY"),
+    ("noop_ledger", "VERIFIED"), ("before_turn", "VERIFIED"), ("bad_ledger", "RECEIPT_ONLY"),
+    ("pending", "RECEIPT_ONLY"), ("request_error", "TURN_ERROR"), ("submitted", "RECEIPT_ONLY"),
+    ("aborted", "TURN_ERROR"), ("reply_at_end", "MODEL_ACTIVITY"), ("late_counter", "MODEL_ACTIVITY"),
+    ("reply", "MODEL_ACTIVITY"), ("missing", None), ("duplicate", None),
+])
+def test_calendar_receipt_never_hides_business_or_model_calls(tmp_path, monkeypatch, cause, block):
+    from app.services import fund_008888_schedule as schedule
+    from app.services.trading_calendar import load_prediction_calendar
+
+    home, root, code = tmp_path / "home", tmp_path / "runs/gate", "008888"
+    due = AT + timedelta(days=9)
+    day = str(due.date())
+    sent = due - timedelta(minutes=2)
+    runs = [(code, THREAD, sent, "COMPLETED")]
+    if cause == "duplicate":
+        runs.append((code, "other-thread", sent, "COMPLETED"))
+    log = database(home, runs)
+    status = "CALENDAR_UNAVAILABLE" if cause == "unknown" else "NON_TRADING_DAY"
+    version = load_prediction_calendar(due.date()).content_hash
+    if cause == "unknown":
+        monkeypatch.setattr(schedule, "day_status", lambda day: "CALENDAR_UNAVAILABLE")
+        version = None
+    gate = root / "funds" / code
+    if cause != "missing":
+        put(gate / "calendar" / f"{day}.json", dict(
+            fund_code=code, day=day, status=status, decision="BLOCK", session_hash=digest(THREAD if cause != "thread"
+                                                                                        else "other-thread"),
+            checked_at=(sent + timedelta(seconds=1 if cause == "before_turn" else 3)).isoformat(),
+            calendar_hash="bad" if cause == "calendar" else version))
+    if cause == "ticket":
+        put(gate / "armed.json", dict(fund_code=code, day=day, thread_id=THREAD, armed_at=due.isoformat()))
+    if cause == "output":
+        (root.parent / single_run_name(due, code)).mkdir(parents=True)
+    if cause == "count":
+        put(root / "reports" / day / "resource-usage.json", dict(
+            usage=dict(day=day, threads={THREAD: dict(root=THREAD, models={"example": {"total_tokens": 123}})})))
+    # 来自隔离计数器的启动顺序。拦截成功和请求失败均有配置上下文，只有后者提交了用户消息。
+    lines = [("session_meta", dict(id=THREAD)), ("event_msg", dict(type="task_started", turn_id="one")),
+             ("response_item", dict(type="message", role="developer")),
+             ("response_item", dict(type="message", role="user")), ("world_state", {}),
+             ("turn_context", dict(turn_id="one", model="counter")),
+             ("event_msg", dict(type="thread_settings_applied", thread_id=THREAD))]
+    if cause in {"submitted", "request_error"}:
+        lines.extend([("response_item", dict(type="message", role="user")),
+                      ("event_msg", dict(type="item_completed", turn_id="one", item={"type": "UserMessage"}))])
+    if cause == "token":
+        lines.append(("event_msg", dict(type="token_count", info={"total_token_usage": {"total_tokens": 123}})))
+    if cause == "reply":
+        lines.append(("response_item", dict(type="message", role="assistant")))
+    if cause == "aborted":
+        lines.append(("event_msg", dict(type="turn_aborted", turn_id="one")))
+    elif cause != "trace":
+        ended = dict(type="task_complete", turn_id="one",
+                     last_agent_message="text" if cause == "reply_at_end" else None)
+        if cause == "request_error":
+            ended["error"] = {"message": "", "codex_error_info": "other"}
+        lines.append(("event_msg", ended))
+    if cause == "late_counter":
+        lines.append(("event_msg", dict(type="token_count", info={"total_token_usage": {"total_tokens": 123}})))
+    log.write_text("".join(json.dumps(dict(type=k, timestamp=(sent + timedelta(seconds=2*i)).isoformat(),
+                                             payload=v)) + "\n" for i, (k, v) in enumerate(lines)), encoding="utf8")
+    if cause in {"noop_ledger", "bad_ledger", "pending"}:
+        from app.services.fund_daily_usage import scan_trace
+
+        cursor, _ = scan_trace(log, THREAD, due.date(), None, 65536)
+        assert cursor["model"] == "counter" and not cursor["models"] and cursor["issues"] == ["NO_MEASURED_USAGE"]
+        if cause == "bad_ledger":
+            cursor["issues"].append("INVALID_COUNTER")
+        if cause == "pending":
+            cursor["pending"] = 1
+        put(root / "reports" / day / "resource-usage.json", dict(
+            usage=dict(day=day, threads={THREAD: dict(cursor, root=THREAD)})))
+    result = audit_day(due.date(), at=due + timedelta(hours=1), root=root, home=home, inspect_models=True)
+    row = result["items"][code]
+    assert row["dispatch_count"] == len(runs) and row.get("calendar_block") == block
+    assert row["usage"] is None and row["status"] not in {"CONFIRMED", "LEGACY_ACCEPTED"}
+    if block == "VERIFIED":
+        assert row["actual_models"] == [] and row["model_check"] == "UNKNOWN" and "executions" not in row
+        assert row["status"] == ("CALENDAR_UNAVAILABLE" if cause == "unknown" else "SKIPPED_NON_TRADING_DAY")
+        assert "ARM_UNCONFIRMED" not in row["issues"]
+        assert not any(w.endswith("/008888/ARM_UNCONFIRMED") for w in result["warnings"])
+    else:
+        assert "CALENDAR_BLOCK_UNCONFIRMED" in row["issues"]
+        assert row["status"] not in {"SKIPPED_NON_TRADING_DAY", "CALENDAR_UNAVAILABLE"}
+
+
 def test_late_start_after_restart_preserves_planned_time(tmp_path):
     home, root = tmp_path / "home", tmp_path / "runs/gate"
     log = database(home, [(CODE, THREAD, AT + timedelta(minutes=20), "IN_PROGRESS")])

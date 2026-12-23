@@ -1,7 +1,7 @@
 """008888 最近六个交易日的证据。只追加本次真实收件，不补签每日首收。"""
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from app.integrations.source_request_budget import wait_for_tushare_slot
@@ -59,8 +59,12 @@ def context(at):
     latest = required_session(at)
     days = [d.isoformat() for d in sessions if d.isoformat() <= latest][-6:]
     check(len(days) == len(set(days)) == 6 and days == sorted(days) and days[-1] == latest, "WRONG_BASIS")
-    book, _ = _disclosed(at)
-    roster = chip._roster(at)
+    book = chip.documents.active_book(at)
+    if book is None:
+        book, _ = _disclosed(at)
+        roster = chip._roster(at)
+    else:
+        roster = chip._book_roster(book, at)
     weights = {row["code"]: row["combined_pct"] for row in book["top10"]}
     check(roster["symbols"] == [chip.TARGET, *weights] and book["reports"] == roster["reports"]
           and len(weights) == 10 and all(date.fromisoformat(s["published_on"]) < date.fromisoformat(days[0])
@@ -69,8 +73,14 @@ def context(at):
                 owner_hash=chip._owner(), grant=grant_at(at), roster=roster, weights=weights)
 
 
-def query(api, symbol, days):
-    check(api in SeriesProvider.supported | NavProvider.supported and ((api == "daily" and symbol in chip.SYMBOLS[1:])
+def stocks_for(days):
+    return chip.symbols_at(datetime.combine(date.fromisoformat(days[-1]), time(17), ZONE))[1:]
+
+
+def query(api, symbol, days, *, stocks=None):
+    if api == "daily" and stocks is None:
+        stocks = stocks_for(days)
+    check(api in SeriesProvider.supported | NavProvider.supported and ((api == "daily" and symbol in stocks)
           or (api != "daily" and symbol in ETFS)), "WRONG_SHARE")
     params = {"ts_code": symbol}
     if api != "fund_basic":
@@ -132,6 +142,12 @@ def original(item, request, context, as_of):
 
 
 def _identity(ctx, request):
+    if request["api"] == "daily":
+        # 即使调用方传入了自行构造的区间请求，也只接受本轮已核名单上的十只股票。
+        weights = ctx["weights"]
+        check(len(weights) == 10 and ctx["roster"]["symbols"] == [chip.TARGET, *weights]
+              and request == query("daily", request["params"]["ts_code"], ctx["days"], stocks=weights),
+              "WRONG_SHARE")
     return {"scope": digest(ctx), "request": request}
 
 

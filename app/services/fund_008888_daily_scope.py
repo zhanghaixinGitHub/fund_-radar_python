@@ -50,8 +50,13 @@ def _verified(entry, cutoff):
              and sources[quotes.TARGET] == quotes.URL and all(sources.get(s, quotes.URL) == quotes.URL
                                                               for s in INDICES))
     # 原件解析同时校验基金代码、份额、正文、披露日、收件时间、权重和当前最新版本。
-    roster = quotes._roster(cutoff)
-    portfolio = exposure(CODE, cutoff)
+    book = quotes.documents.active_book(cutoff)
+    if book is None:
+        roster = quotes._roster(cutoff)
+        portfolio = exposure(CODE, cutoff)
+    else:
+        roster = quotes._book_roster(book, cutoff)
+        portfolio = quotes.documents.as_portfolio(book, cutoff)
     _require(set(roster["reports"]) == set(portfolio["reports"]) == {CODE, TARGET}
              and portfolio["basis"] == "DISCLOSED_ONLY" and not portfolio["weight_missing"]
              and portfolio["target_fund_pct"] and roster["symbols"][0] == quotes.TARGET
