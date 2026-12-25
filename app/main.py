@@ -2,8 +2,6 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from hashlib import sha256
-from pathlib import Path
 
 from fastapi import FastAPI
 
@@ -12,23 +10,18 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.market_observability import SimulationMarketLoggingMiddleware
 from app.core.middleware import TraceIdMiddleware
+from app.core.service_version import python_version
 from app.services.sync_jobs import close_sync_job_manager
 
 logger = get_logger(__name__)
 
 
 def market_runtime_version() -> str:
-    """标识本进程加载的行情路由依赖，便于发布后从启动日志核对。"""
-    from app.services import official_fund_nav, simulation_market, tushare_fund_sync
+    """保留原切换入口。返回本进程装入的行情和预测发布版本，不重新读取源码。"""
+    return _LOADED_VERSION
 
-    root = Path(__file__).resolve().parent / "services"
-    fingerprint = sha256()
-    for module in (simulation_market, official_fund_nav, tushare_fund_sync):
-        path = Path(module.__file__).resolve()
-        if path != root / (module.__name__.split(".")[-1] + ".py"):
-            raise RuntimeError("MARKET_MODULE_PATH")
-        fingerprint.update(sha256(path.read_bytes()).digest())
-    return fingerprint.hexdigest()
+
+_LOADED_VERSION = python_version(check_loaded=True)
 
 
 @asynccontextmanager
@@ -57,6 +50,7 @@ def create_application() -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
+    application.state.runtime_version = market_runtime_version()
     # 后添加的中间件在外层：先建立请求号，再观测行情请求，两个服务使用同一标识。
     application.add_middleware(SimulationMarketLoggingMiddleware)
     application.add_middleware(TraceIdMiddleware)

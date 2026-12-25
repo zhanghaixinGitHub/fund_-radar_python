@@ -10,6 +10,7 @@ import numpy as np
 
 from app.core.config import get_settings
 from app.integrations import tushare_sprint_futures as parser
+from app.integrations.tushare_access import reserve_free
 from app.services import direction_1d_sprint as base
 from app.services import direction_1d_sprint_futures_basis_data as old
 from app.services import direction_1d_sprint_market_only_data as market_data
@@ -177,6 +178,7 @@ def capture(t, u, ph):
             request = {"at": base.now().isoformat(), "query": q, "plan_hash": ph, "max_retries": 0}
             base.save(folder / "requests" / f"{api}.json", request)
             try:
+                reserve_free(api, q["params"])
                 began = monotonic()
                 with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
                     with client.stream(

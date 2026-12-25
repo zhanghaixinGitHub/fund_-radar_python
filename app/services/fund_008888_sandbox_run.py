@@ -95,6 +95,9 @@ def binding(root, *, closed=False):
 
 
 def strict(root, *, create, closed=False):
+    from app.services import fund_008888_daily_business as business
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
     require(not closed or not create, "CLOSED")
     receipt, prepared, state = binding(root, closed=closed)
     batch = root / "batch"
@@ -104,13 +107,23 @@ def strict(root, *, create, closed=False):
             guard(receipt)
 
     check()
-    report = sources.verify(batch, state)
-    require(report == prepared["sources"] and report["verified"] and report["total"] == report["checked"] == 14,
-            "QUOTE_READBACK")
-    trial, packet, data = freeze(batch, state, create=create, guard=check)
+
+    def isolated_packet():
+        report = sources.verify(batch, state)
+        require(report == prepared["sources"] and report["verified"] and report["total"] == report["checked"] == 14,
+                "QUOTE_READBACK")
+        return freeze(batch, state, create=create, guard=check)
+
     with shared.isolated_directory(batch / "objects"):
-        context = review.review_input(batch, prepared, packet, data)
-        if receipt.get("prompt_version") in (2, 3, 4):
+        if state.get("quote_policy") == QUOTE_POLICY:
+            original = business.fund.supplement_input(batch, CODE)
+            trial, packet, data, context = business._freeze(
+                batch, None, state, original, check, isolated_packet=isolated_packet)
+        else:
+            require(not create, "PRICE_ARCHIVE_DISABLED")
+            trial, packet, data = isolated_packet()
+            context = review.review_input(batch, prepared, packet, data)
+        if state.get("quote_policy") != QUOTE_POLICY and receipt.get("prompt_version") in (2, 3, 4):
             # 关闭后按已核对的当前状态读订单和账龄，准备回执及其摘要仍保留原值。
             context["comparisons"] = review.comparisons(batch, dict(prepared, state=state), context)
             path = root / "review-input.json"
@@ -218,7 +231,7 @@ def _report(root, *, create):
     account = dict(prepared["account"], terms=terms.verify(batch, state))
     public = terms.public_review(batch, state)
     fresh = create and not resume
-    trial, packet, _, context = strict(root, create=fresh, closed=closed)
+    trial, packet, data, context = strict(root, create=fresh, closed=closed)
     response = _model_answer(root, receipt, context, create=fresh)
     answer = response["answer"]
     if create:
@@ -227,6 +240,9 @@ def _report(root, *, create):
             _current_position(batch, state)
         if not resume:
             with shared.isolated_directory(batch / "objects"):
+                from app.services.fund_008888_daily_business import _review_file
+
+                _review_file(trial, packet, data, context, answer, lambda: guard(receipt))
                 adapter.evaluate(trial, packet, context, response)
         else:
             reviews = trial / "reviews.json"

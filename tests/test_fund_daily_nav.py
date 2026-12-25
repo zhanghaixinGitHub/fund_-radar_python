@@ -22,7 +22,7 @@ def test_present_baseline_does_not_query_or_resync(monkeypatch, tmp_path):
     ("160323", "SZ", True, 0, "AVAILABLE"),
 ])
 def test_missing_baseline_uses_exact_day_normal_ingestion_and_archives_actual_response(
-    monkeypatch, tmp_path, code, suffix, arrived, api_code, expected
+    monkeypatch, tmp_path, code, suffix, arrived, api_code, expected, historical_tushare
 ):
     empty = nav.nav_identity([], "2026-11-16")
     identities = iter([empty, "real-arrived" if arrived else empty])

@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from app.services import fund_prediction_outcome_calendar as service
@@ -43,3 +45,43 @@ def test_calendar_revision_cannot_change_original_target(monkeypatch):
     monkeypatch.setattr(service, "target_dates", lambda *a, **kw: {**prediction, "endDate": "2026-10-30"})
     with pytest.raises(ValueError, match="CALENDAR_CHANGED"):
         service.verified_calendar(prediction, row)
+
+
+@pytest.mark.parametrize("change", [None, "snapshot", "revision", "source", "end_date"])
+def test_008888_only_restore_hash_bound_annual_prefix(monkeypatch, change):
+    from app.repositories import direction_1d as repo
+    from app.services import prediction_features, trading_calendar
+
+    prediction, row, _ = fixture(monkeypatch)
+    years = trading_calendar.load_live_calendars()
+    assert len(years) >= 2
+    expected = fingerprint([x.content_hash for x in years[:-1]])
+    prediction.update(fundCode="008888", calendarId="CN_FUND_SSE_ASSUMPTION_V1", calendarHash=expected)
+    row.update(fund_code="008888")
+    row["payload"]["data"].update(fund_code="008888", window=dict(
+        calendar_version="different" if change == "snapshot" else expected))
+    row["content_hash"] = prediction["featureHash"] = fingerprint(row["payload"])
+    fund = dict(fund_code="008888", status="ACTIVE", source_code="registered", fund_name="芯片", fund_type="STOCK")
+
+    def execute(sql, params=None):
+        assert str(sql).startswith(("SET TRANSACTION READ ONLY", "SELECT enabled"))
+        return SimpleNamespace(scalar_one_or_none=lambda: change != "source")
+
+    connection = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(service, "get_engine", lambda: SimpleNamespace(connect=lambda: nullcontext(connection)))
+    monkeypatch.setattr(repo, "profiles", lambda conn, codes: [fund] if codes == ["008888"] else [])
+    monkeypatch.setattr(prediction_features, "read_fund_data", lambda *a: pytest.fail("不读写行情"))
+    if change == "revision":
+        changed = [SimpleNamespace(content_hash="revised", sessions=years[0].sessions,
+                                   definition=years[0].definition), *years[1:]]
+        monkeypatch.setattr(trading_calendar, "load_live_calendars", lambda: changed)
+        monkeypatch.setattr(prediction_features, "load_live_calendars", lambda: changed)
+    if change == "end_date":
+        monkeypatch.setattr(service, "target_dates", lambda *a, **kw: dict(prediction, endDate="2026-10-30"))
+    if change:
+        with pytest.raises(ValueError, match="CALENDAR_CHANGED|FUND_UNAVAILABLE"):
+            service.verified_calendar(prediction, row)
+    else:
+        calendar = service.verified_calendar(prediction, row)
+        assert calendar.source_hash == expected and calendar.coverage_end == years[-2].definition.coverage_end
+        assert calendar.sessions == tuple(day for year in years[:-1] for day in year.sessions)

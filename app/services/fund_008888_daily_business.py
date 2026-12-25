@@ -1,4 +1,4 @@
-"""008888 原定时任务的单次联合审阅。只复用审阅数据转换，写入与验收走正式入口。"""
+"""008888 正式任务和隔离演练的主清单、四期输入与审阅核验。生产写入仅接受原票。"""
 
 import json
 import re
@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from app.commands import fund_daily_fund as fund
-from app.commands.fund_daily_commander import verify_live
+from app.commands.fund_daily_commander import collect_history, verify_live
 from app.commands.fund_daily_prediction import fund_execution_lock, run_lock
 from app.services import fund_008888_local as local
 from app.services import fund_008888_sandbox_review as review
@@ -127,6 +127,12 @@ def _packet(directory, backend, state, guard):
              and request.get("preparation_status") == "READ_AND_JUDGE" and not reviews.exists(),
              "DAILY_BUSINESS_TRIAL")
     guard()
+    return _read_packet(directory, state, trial)
+
+
+def _read_packet(directory, state, trial):
+    _require(trial.parent.parent == directory / "analysis" / CODE and trial.name == "trial"
+             and trial == trial.resolve(), "DAILY_BUSINESS_TRIAL")
     manifest = read(trial / "manifest.json")
     entry, = manifest["selection"]
     scope = scope_of(state)
@@ -208,7 +214,7 @@ def _inputs(directory, state, rows, guard):
 
 
 @material_read_cache
-def _freeze(directory, backend, state, original, guard):
+def _freeze(directory, backend, state, original, guard, *, isolated_packet=None):
     from app.services.fund_008888_auto_receipts import audit
     from app.services.fund_008888_sandbox_target import verify as target_prices
 
@@ -222,7 +228,20 @@ def _freeze(directory, backend, state, original, guard):
     for item in rows:
         if item["field"].startswith("CLOSE:") and not item.get("evidence_index_ref"):
             raise ValueError("DAILY_BUSINESS_UNVERIFIED_" + re.sub("[^A-Z0-9]", "_", item["field"]))
-    trial, packet, data = _packet(directory, backend, state, guard)
+    closes = [r for r in rows if r["field"].startswith("CLOSE:")]
+    _require(len(closes) == len({r["field"] for r in closes}) ==
+             len({r["evidence_index_ref"]["receipt_id"] for r in closes}) == 14, "DAILY_BUSINESS_CLOSE_COUNT")
+    if isolated_packet is None:
+        trial, packet, data = _packet(directory, backend, state, guard)
+    else:
+        from app.services.fund_008888_auto_index import QUOTE_POLICY
+        from app.services.fund_008888_sandbox_identity import bound
+
+        _require(backend is None and state.get("quote_policy") == QUOTE_POLICY
+                 and state.get("sandbox_only") is True and state.get("formal") is False
+                 and bound(directory, state) == state, "DAILY_BUSINESS_ISOLATION")
+        trial, packet, data = isolated_packet()
+        _require(_read_packet(directory, state, trial) == (trial, packet, data), "DAILY_BUSINESS_INPUT")
     prepared = _inputs(directory, state, rows, guard)
     guard()
     context = review.review_input(directory, prepared, packet, data)
@@ -272,6 +291,7 @@ class _Halt(Exception):
 
 def _review_file(trial, packet, data, context, answer, guard):
     from app.services.fund_008888_sandbox_release_advice import _assessment
+    from app.services.material_file_access import physical_path
     from app.services.prediction_review_v2 import validate_review_v2
 
     guard()
@@ -292,15 +312,22 @@ def _review_file(trial, packet, data, context, answer, guard):
     path = trial / "reviews.json"
     guard()
     _require(path.resolve() == path, "DAILY_BUSINESS_REVIEW_PATH")
-    with path.open("x", encoding="utf-8") as stream:
+    with physical_path(path).open("x", encoding="utf-8") as stream:
         stream.write(canonical(reviews))
-    _require(json.loads(path.read_text(encoding="utf-8")) == reviews, "DAILY_BUSINESS_REVIEW_READBACK")
+    _require(json.loads(physical_path(path).read_text(encoding="utf-8")) == reviews, "DAILY_BUSINESS_REVIEW_READBACK")
     return digest(reviews), signals
 
 
 def _advice_evidence(directory, state, periods, release, signals, guard):
-    from app.services.fund_008888_sandbox_release_advice import _companies
     from app.services.prediction_review_v2_publication import advice_evidence_path, current_forecast
+
+    store_advice_evidence(directory, state, periods, release, signals, guard,
+                          reader=current_forecast, destination=advice_evidence_path)
+
+
+def store_advice_evidence(directory, state, periods, release, signals, guard, *, reader, destination):
+    """正式和隔离发布均按同一发布编号绑定四期、公司依据及读回结果。"""
+    from app.services.fund_008888_sandbox_release_advice import _companies
 
     guard()
     release_id = release["releaseId"]
@@ -309,7 +336,7 @@ def _advice_evidence(directory, state, periods, release, signals, guard):
              and all(p["review_complete"] and p["record_ids"] == [f"{release_id}:{CODE}:{p['horizon']}"]
                      for p in periods), "DAILY_BUSINESS_RELEASE_READBACK")
     cutoff = datetime.fromisoformat(scope_of(state).cutoff)
-    view = current_forecast(CODE)["review"]
+    view = reader(CODE)["review"]
     _require(view and view["adoptedAt"] == release["adoptedAt"] and len(view["periods"]) == 4
              and {p["horizonId"] for p in view["periods"]} == set(PERIODS)
              and all(datetime.fromisoformat(p["sourceCutoff"]) == cutoff for p in view["periods"]),
@@ -319,9 +346,9 @@ def _advice_evidence(directory, state, periods, release, signals, guard):
     value = dict(fundCode=CODE, releaseId=release_id, sourceCutoff=view["periods"][0]["sourceCutoff"],
                  **signals, **_companies(directory, cutoff))
     guard()
-    save_once(advice_evidence_path(release_id), value)
+    save_once(destination(release_id), value)
     guard()
-    _require(current_forecast(CODE, include_advice=True).get("adviceEvidence") == value,
+    _require(reader(CODE, include_advice=True).get("adviceEvidence") == value,
              "DAILY_BUSINESS_ADVICE_EVIDENCE_READBACK")
 
 
@@ -402,11 +429,31 @@ def _publish(directory, context, answer, guard):
         _storage(directory)
         with run_lock(wait=True, check_wait=guard):
             guard()
-            fund.merge_fund_result(directory, result, original, live_input_matches=matches)
-        return result
+            merged = fund.merge_fund_result(directory, result, original, live_input_matches=matches,
+                                            publish_dependent=False)
+            history = _before_accept(directory, merged, backend, guard)
+        return result, history
 
 
-def _commander(directory, action, guard):
+def _before_accept(directory, state, backend, guard):
+    """先让原到期检查生成本轮凭证，再一次性核对四个后置项，签收后不改清单。"""
+    from app.services.fund_008888_auto_receipts import publish
+    from app.services.fund_daily_originals import audit_supplement_originals
+    from app.services.fund_daily_scope import SINGLE_HOLDING
+
+    guard()
+    _require(state["scope"] == [CODE] and state["scope_selection"]["policy"] == SINGLE_HOLDING
+             and backend.scope_selection == state["scope_selection"], "DAILY_BUSINESS_HISTORY_SCOPE")
+    _require(audit_supplement_originals(directory)["status"] == "PASSED", "DAILY_BUSINESS_ORIGINALS")
+    guard()
+    history = collect_history(directory, state, backend, [CODE])
+    guard()
+    if state.get("chip_auto_receipts"):
+        publish(directory, state, dependent=True)
+    return history
+
+
+def _commander(directory, action, guard, *, history=None):
     from app.services.fund_daily_execution import save_report
     from app.services.fund_daily_stop_receipt import prepare_for_active, receipt_path
 
@@ -418,7 +465,7 @@ def _commander(directory, action, guard):
         state = _state(directory)
         if action == "verify":
             with closing(LocalDailyBackend(directory)) as backend:
-                result = verify_live(directory, state, backend)
+                result = verify_live(directory, state, backend, history=history)
         else:
             commander = Commander(directory, state, now())
             _require(not any(commander.control.get(k) for k in ("assignments", "work_orders", "pending_receipts")),
@@ -445,15 +492,20 @@ def _summary(result, state):
     status = business_result(result, state, CODE)
     rating = next(iter(result.get("ratings", {}).get("readback", [])), {})
     advice = next(iter(result.get("advice", {}).get("items", [])), {})
+    execution = result.get("advice", {}).get("f03_execution") or {}
+    blockers = ["MISSING_" + k.removesuffix("_delivered").upper()
+                for k in ("rating_delivered", "predictions_delivered", "advice_delivered") if not status[k]]
+    # 建议已经读回时，账户仍可能不具备验收条件。只转述当批明确的待核原因，不回显账本。
+    if (execution.get("code") == CODE and execution.get("status") == "PENDING"
+            and "POSITION_REVIEW" in (execution.get("missing") or [])):
+        blockers.append("POSITION_REVIEW")
     return dict(periods={p["horizon"]: p["status"] for p in result["periods"]},
                 score=dict(status=rating.get("status"), score=rating.get("score"),
                            partial=rating.get("partialScore"), as_of=rating.get("asOfDate"),
                            kind=status.get("rating_coverage", {}).get("kind")),
                 advice={k: advice.get(k) for k in ("decision", "status", "read_back", "inputs_current")},
                 read_back=all(status[k] for k in ("rating_delivered", "reviews_saved", "advice_delivered")),
-                blockers=["MISSING_" + k.removesuffix("_delivered").upper()
-                          for k in ("rating_delivered", "predictions_delivered", "advice_delivered")
-                          if not status[k]])
+                blockers=blockers)
 
 
 def submit(directory, context, answer, guard):
@@ -469,13 +521,13 @@ def submit(directory, context, answer, guard):
     try:
         check()
         directory = _original(directory)
-        result = _publish(directory, context, answer, check)
+        result, history = _publish(directory, context, answer, check)
         check()
         state = _state(directory)
         _require(result["identity"] == identity(state), "DAILY_BUSINESS_MERGED_IDENTITY")
         summary.update(_summary(result, state))
         _commander(directory, "accept", check)
-        verified = _commander(directory, "verify", check)
+        verified = _commander(directory, "verify", check, history=history)
         if not verified.get("can_finish") or not verified.get("live_verified"):
             summary["read_back"] = False
             summary["blockers"].append(verified["status"])

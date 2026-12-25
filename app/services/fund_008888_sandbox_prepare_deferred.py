@@ -17,8 +17,13 @@ def _rating(batch, business, report, item, cutoff, execution_ok):
     ratings = business["ratings"]
     rating, = ratings["readback"]
     original = read(batch / "rating-public.json")
+    if cutoff.date().isoformat() >= "2026-12-24":
+        from app.services.fund_008888_sandbox_http import check_monthly
+
+        check_monthly(original, rating, cutoff)
+    else:
+        require({k: v for k, v in rating.items() if k not in {"validUntil", "ratingRef"}} == original, "LATE_RATING")
     require(rating == report["ratingSnapshot"] and rating["fundCode"] == CODE and rating.get("ratingRef")
-            and {k: v for k, v in rating.items() if k not in {"validUntil", "ratingRef"}} == original
             and ratings["scope"] == [CODE] and CODE in ratings["checklist_month_covered"]
             and datetime.fromisoformat(report["generatedAt"]) < datetime.fromisoformat(rating["validUntil"]),
             "LATE_RATING")
@@ -50,9 +55,7 @@ def _prediction(business, forecast, report, item, cutoff, execution_ok):
             and len(review["periods"]) == 4
             and cutoff <= datetime.fromisoformat(review["adoptedAt"]) <= datetime.fromisoformat(report["generatedAt"]),
             "LATE_PREDICTIONS")
-    dated = item.get("checklist_current_predictions") is True and all(
-        r.get("kind") == "DATED_ANALYSIS" and r.get("endDate") and not r.get("estimatedEndDate")
-        for r in review["periods"])
+    dated = account.dated_predictions(item, review["periods"])
     pending = []
     if unavailable:
         pending.append("DIRECTION")
@@ -72,23 +75,44 @@ def _page(batch, report, item, forecast, page, rating, prediction):
     require(item["company_release_id"] == evidence["releaseId"]
             and item["company_source_cutoff"] == evidence["sourceCutoff"], "LATE_ANNOUNCEMENT")
     checked = _complete_advice_body(report, evidence)
-    reopened = (page.get("renderer") == "VUE_SSR" and page.get("component") == "HoldingAdviceDetails.vue"
+    rendered = (page.get("renderer") == "VUE_SSR" and page.get("component") == "HoldingAdviceDetails.vue"
                 and page.get("renders") == 2 and page.get("same_content") is True
                 and page.get("companies") == 10 and page.get("live_browser") is False)
     pending = []
     if not (checked and item.get("announcement_evidence_current") and item.get("advice_body_current")):
         pending.append("ANNOUNCEMENT_BODY")
-    if not reopened:
-        pending.append("PAGE_READBACK")
+    # 双次离线渲染只检查页面一致性，不签发正式浏览器重开凭证。
+    if not rendered:
+        pending.append("ISOLATED_RENDER")
+    pending.append("PAGE_READBACK")
     if rating["pending"] or prediction["pending"]:
         pending.append("ADVICE_DEPENDENCIES")
-    return _row("advice_announcement_tradeoff", pending, body_checked=checked, page_reopened=reopened,
-                live_browser=False, page_version=page["html_hash"], evidence_version=digest(evidence))
+    return _row("advice_announcement_tradeoff", pending, body_checked=checked, page_reopened=False,
+                isolated_render_checked=rendered, live_browser=False, page_version=page["html_hash"],
+                evidence_version=digest(evidence))
 
 
 def _row(field, pending, **proof):
     return dict(field=field, status="REVIEW_REQUIRED" if pending else "NEW_VERIFIED",
                 pending=pending, proof=proof)
+
+
+def _due_inventory(scope):
+    """隔离任务只查截点前原预测的到期范围，无权代生产写成绩或触发全账户到期接口。"""
+    from sqlalchemy import text
+
+    from app.db.session import get_engine
+
+    require(scope.fund_code == CODE, "LATE_SCOPE")
+    cutoff = datetime.fromisoformat(scope.cutoff)
+    with get_engine().connect() as connection:
+        connection.execute(text("SET TRANSACTION READ ONLY"))
+        count = connection.execute(text("""
+            SELECT count(*) FROM fund_prediction_record p
+            WHERE p.mode='LIVE' AND p.fund_code=:code AND p.generated_at<=:cutoff
+              AND coalesce(p.payload->>'endDate',p.payload->>'nominalEndDate')<:day
+        """), dict(code=CODE, cutoff=cutoff, day=str(cutoff.date()))).scalar_one()
+    return dict(mode="DUE_INVENTORY_ONLY", due=count, cutoff=scope.cutoff)
 
 
 def verify(batch, state, *, report, business, forecast, page):
@@ -109,16 +133,15 @@ def verify(batch, state, *, report, business, forecast, page):
             and item["inputs_current"] and item["read_back"]
             and cutoff <= datetime.fromisoformat(report["generatedAt"]) <= at
             < datetime.fromisoformat(report["validUntil"]), "LATE_ADVICE")
-    execution = business["advice"]["f03_execution"]
-    execution_ok = (execution["status"] in {"VERIFIED", "ESTIMATED"}
-                    and account._report_matches(batch, scope, business, report, at))
+    execution_ok = account.execution_verified(batch, scope, business, report, at)
     rating = _rating(batch, business, report, item, cutoff, execution_ok)
     prediction = _prediction(business, forecast, report, item, cutoff, execution_ok)
     announcement = _page(batch, report, item, forecast, page, rating, prediction)
     due = account._outcomes(batch, state, cutoff, at, lambda: None)
     complete = bool(due and due["status"] == "NEW_VERIFIED")
+    inventory = _due_inventory(scope) if due is None else None
     outcomes = _row("outcome_nav", [] if complete else ["DUE_OUTCOME_RECEIPTS"],
-                    due_before=str(cutoff.date()), read_back=complete, version=digest(due))
+                    due_before=str(cutoff.date()), read_back=complete, version=digest(due), inventory=inventory)
     rows = [rating, prediction, announcement, outcomes]
     pending = [r["field"] for r in rows if r["pending"]]
     return dict(checked=len(rows), verified=not pending, verified_count=len(rows) - len(pending), pending=pending,

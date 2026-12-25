@@ -87,6 +87,30 @@ def sample(tmp_path, monkeypatch):
                            calls=calls, backend=backend, run=run)
 
 
+@pytest.mark.parametrize("symbol", ["000300_SH", "000905_SH", "980017_SZ", "159995_SZ", "600001_SH", "OTHER"])
+def test_only_current_public_close_gaps_pause_the_bound_ticket(sample, monkeypatch, symbol):
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+    from app.services.fund_exposure_common import save
+
+    reason = "DAILY_BUSINESS_UNVERIFIED_CLOSE_" + symbol
+    saved = []
+
+    def blocked(*args):
+        raise ValueError(reason)
+
+    sample.backend.prepare = blocked
+    save(sample.path / "run.json", dict(quote_policy=QUOTE_POLICY), share_materials=False)
+    monkeypatch.setattr(command.guard, "checkpoint", lambda *args, **kw: saved.append(kw["stop_record"]))
+    with pytest.raises(ValueError, match=reason):
+        sample.run("prepare")
+    if symbol in ("OTHER", "600001_SH"):
+        assert not saved
+    else:
+        assert len(saved) == 1 and saved[0]["status"] == "PAUSED_NO_PROGRESS"
+        assert symbol.replace("_", ".") in saved[0]["continuation"]["reason"]
+    assert not joint._file(sample.path, "packet").exists()
+
+
 def test_command_prepares_and_submits_once_then_defers_to_real_stop(sample):
     start = sample.run("prepare")
     assert start["status"] == "REVIEW_ONCE" and start["next_action"] == "SUBMIT_ONCE"

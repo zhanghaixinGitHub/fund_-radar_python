@@ -17,6 +17,16 @@ CONFIRMED_PLATFORM = "支付宝"
 PLATFORM_FROM = date(2026, 12, 22)
 
 
+def position_issue(row):
+    """只向研究侧提供白名单原因。不回传交易、金额或原始报错，不解除结算限制。"""
+    issue = row.get("issue") or row["snapshot"].get("issue")
+    if not issue:
+        return None
+    if issue in ("分红核验日期早于最新净值，等待后台更新后结算。", "分红资料尚未核验，暂不确认交易和收益。"):
+        return "POSITION_DIVIDEND_PENDING"
+    return "POSITION_REVIEW"
+
+
 def trade_review_active(code, cutoff):
     return code in TRADE_FROM and cutoff.astimezone(ZONE).date() >= TRADE_FROM[code]
 

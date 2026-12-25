@@ -183,6 +183,19 @@ def _close(observed, symbol, day, cutoff, local=False):
     if local:
         _check(ref["visibility_basis"] == "RECEIVED_BY" and ref["available_at"] == ref["received_at"]
                and obs["local_check"]["remote_recheck"] is False and quote["symbol"] == symbol, "LOCAL_TIME")
+    if local and symbol == "159995.SZ" and ref["url"] != "https://api.tushare.pro":
+        from app.services import fund_008888_free_close as free
+
+        item, raw = free.original(ref["receipt"])
+        q = free.request(symbol, day)
+        values = free.public.parse(q, raw)
+        _check(item["url"] == ref["url"] == q["url"] and item["sha256"] == ref["raw_sha256"] == version
+               and ref["raw_path"] == str(free.raw_path(version)) and ref["received_at"] == item["received_at"]
+               and ref["receipt"] == obs["local_check"]["first_receipt"]
+               and quote["source_ref"] == ref["id"] == f"reference-quote:{symbol}:{version}"
+               and replay._time(ref[visible]) < cutoff and quote["date"] == day
+               and _number(quote["close"]) == _number(values["close"]) > 0, "QUOTE_BINDING")
+        return _number(values["close"]), {k: ref[k] for k in ("url", "raw_path", "raw_sha256", visible, "received_at")}
     _check(ref["raw_sha256"] == version and ref["url"] == "https://api.tushare.pro"
            and quote["source_ref"] == ref["id"] == f"reference-quote:{symbol}:{version}"
            and replay._time(ref[visible]) <= cutoff and quote["date"] == day, "QUOTE_BINDING")

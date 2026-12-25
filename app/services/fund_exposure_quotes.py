@@ -3,7 +3,6 @@
 # 原件路径只是数据库别名；业务读取不再打开C/D盘源文件。
 import json
 import math
-import time
 from datetime import date, datetime, timedelta
 from datetime import time as day_time
 from pathlib import Path
@@ -13,6 +12,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import get_engine
+from app.integrations import tushare_access
 from app.integrations.tushare_sprint_stock_breadth_v2 import FIELDS, parse
 from app.services import material_content as _source_store
 from app.services.direction_1d_protocol import ZONE, calendar, digest
@@ -64,7 +64,7 @@ class Provider:
     def __init__(self):
         self.source = permission()
         self.count = 0
-        self.last = 0.0
+        self.before_send = None
         self.limit = initialize()["maximum_provider_requests_per_command"]
 
     def query(self, api, params, fields, *, recheck_since=None):
@@ -95,14 +95,16 @@ class Provider:
                     return cached, receipt
             if datetime.fromisoformat(receipt["expires_at"]) <= now():
                 raise ValueError("EXPOSURE_EVIDENCE_EXPIRED")
+        tushare_access.require_free(api, params)
         if self.count >= self.limit:
             raise ValueError("EXPOSURE_REQUEST_BUDGET_REACHED")
         cfg = get_settings()
         if cfg.tushare_api_url != "https://api.tushare.pro":
             raise ValueError("EXPOSURE_PROVIDER_URL_UNEXPECTED")
-        time.sleep(max(0, max(1.0, 60 / self.source["rate_limit_per_minute"]) - (time.monotonic() - self.last)))
+        tushare_access.reserve_free(api, params, min(45, self.source["rate_limit_per_minute"]))
+        if self.before_send is not None:
+            self.before_send()
         self.count += 1
-        self.last = time.monotonic()
         with httpx.Client(timeout=httpx.Timeout(25, connect=5)) as client:
             with client.stream(
                 "POST",
@@ -246,6 +248,8 @@ def acquire_quotes(*, incremental=False):
             days[key] = parsed
         except Exception as exc:
             errors.append({"kind": "daily", "date": key, "reason": safe_error(exc)})
+            if isinstance(exc, tushare_access.TushareAccessDenied):
+                break
     # 每只股票仅请求一条连续历史，6000 行上限覆盖本轮 6 年；不请求未经登记的事件接口。
     latest_report = max(
         (r for r in rs if datetime.fromisoformat(r["available_at"]) <= now()),
@@ -352,6 +356,8 @@ def acquire_quotes(*, incremental=False):
 
 def safe_error(exc):
     """只记录本模块定义的错误码；不把 HTTP 请求和配置带入日志。"""
+    if isinstance(exc, tushare_access.TushareAccessDenied):
+        return str(exc)
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP_STATUS_{exc.response.status_code}"
     return (

@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
@@ -96,6 +97,7 @@ def _tushare(monkeypatch, source, provider=None):
 
 
 @pytest.mark.parametrize("changes", [None, *DENIED])
+@pytest.mark.usefixtures("historical_tushare")
 def test_tushare_daily_sync_never_reactivates_or_contacts_a_denied_source(monkeypatch, changes):
     source = None if changes is None else _existing(repo.ensure_tushare_source, **changes)
     service, session = _tushare(monkeypatch, source)
@@ -122,6 +124,7 @@ def test_tushare_daily_sync_never_reactivates_or_contacts_a_denied_source(monkey
         ("NAV_DAILY", "fund_nav"),
     ],
 )
+@pytest.mark.usefixtures("historical_tushare")
 def test_sync_checks_the_requested_api_before_creating_a_run(monkeypatch, sync_type, api):
     names = [name for name in repo.TUSHARE_AUTHORIZED_API_NAMES if name != api]
     source = _existing(repo.ensure_tushare_source, authorized_api_names=names)
@@ -133,6 +136,7 @@ def test_sync_checks_the_requested_api_before_creating_a_run(monkeypatch, sync_t
     ts.create_sync_run.assert_not_called()
 
 
+@pytest.mark.usefixtures("historical_tushare")
 def test_nav_only_grant_allows_nav_with_registered_rate_and_rejects_dividends(monkeypatch):
     source = _existing(repo.ensure_tushare_source, authorized_api_names=["fund_nav"])
     provider = Mock(spec=ts.TushareFundClient)
@@ -157,6 +161,7 @@ def test_missing_symbol_does_not_extend_the_nav_grant_to_fund_basic(monkeypatch)
     service._provider.resolve_fund_basics_by_fund_codes.assert_not_called()
 
 
+@pytest.mark.usefixtures("historical_tushare")
 def test_authorized_catalog_initialization_can_still_bootstrap(monkeypatch):
     service, session = _tushare(monkeypatch, None)
     session.scalar.side_effect = lambda _: session.add.call_args.args[0] if session.add.called else None
@@ -178,7 +183,8 @@ def _official(monkeypatch, *reads):
     monkeypatch.setattr(official, "upsert_nav_daily_batch", Mock(return_value=repo.WriteStats(created_count=1)))
 
     def fetch(http, url, **kwargs):
-        return http.get(url).content, {"sha256": "a" * 64}
+        raw = http.get(url).content
+        return raw, {"sha256": sha256(raw).hexdigest()}
 
     monkeypatch.setattr(official, "fetch", fetch)
     return session, outbound
@@ -264,7 +270,7 @@ def test_dbfund_value_conflict_is_not_written(monkeypatch):
     official.upsert_nav_daily_batch.assert_not_called()
 
 
-def test_dbfund_withdrawal_leaves_the_independent_tushare_fallback_available(monkeypatch):
+def test_dbfund_withdrawal_leaves_the_independent_tushare_fallback_available(monkeypatch, historical_tushare):
     _, outbound = _official(monkeypatch, _existing(official.ensure_dbfund_source, enabled=False))
     session = _session("002112.OF", DAY)
     session.execute.return_value.scalar.return_value = None

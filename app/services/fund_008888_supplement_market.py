@@ -28,6 +28,10 @@ def _request(field, days):
 
 def _daily_original(field, days, grant, cutoff):
     req = _request(field, days)
+    if series.disabled(req["api"], days):
+        from app.services.fund_f03_sources import Unavailable
+
+        raise Unavailable("PAID_API_DISABLED")
     check(req["api"] in grant["apis"], "DENIED")
     latest = chip._latest(req)
     if not latest.is_file():

@@ -59,6 +59,21 @@ def test_guard_precedes_any_access(directory, monkeypatch, stop):
     assert not result["passed"] and not result["read_back"] and result["blockers"]
 
 
+@pytest.mark.parametrize("status,missing,expected", [
+    ("PENDING", ["POSITION_REVIEW", "advice_conditions"], ["POSITION_REVIEW"]),
+    ("ESTIMATED", ["advice_conditions"], []),
+    ("VERIFIED", [], []),
+])
+def test_advice_readback_keeps_real_position_blocker(monkeypatch, status, missing, expected):
+    monkeypatch.setattr(business, "business_result", lambda *a: dict(
+        rating_delivered=True, reviews_saved=True, advice_delivered=True, predictions_delivered=True))
+    result = dict(periods=[dict(horizon="T1", status="SAVED_AND_READ_BACK")],
+                  advice=dict(f03_execution=dict(code="008888", status=status, missing=missing)))
+    summary = business._summary(result, {})
+    assert summary["read_back"] and summary["periods"]["T1"] == "SAVED_AND_READ_BACK"
+    assert summary["blockers"] == expected
+
+
 def test_only_today_original_single_fund(directory, monkeypatch):
     monkeypatch.setattr(business, "_locked", _never)
     for name in ("batch", "daily-prediction-20261223-fund-008888", "daily-prediction-20261224-fund-002112"):
@@ -81,6 +96,26 @@ def test_local_quotes_cannot_replace_prediction_receipts(directory, monkeypatch)
     monkeypatch.setattr(business, "_packet", _never)
     with pytest.raises(ValueError, match="UNVERIFIED_CLOSE_980017_SZ"):
         business._freeze(directory, None, state, digest(ledger), lambda: None)
+
+
+def test_desktop_stops_at_same_unsigned_main_row_even_with_a_full_side_report(directory, monkeypatch):
+    from app.services import fund_008888_sandbox_run as flow
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
+    batch = directory / "batch"
+    state = dict(_state(), quote_policy=QUOTE_POLICY, sandbox_only=True, formal=False, sandbox_008888="FRESH_V1")
+    ledger = dict(items=[dict(field="CLOSE:000300.SH", status="ACCESS_REQUIRED")], job_id="isolated",
+                  window=state["window"], fund_code=CODE)
+    save(batch / "supplement-funds/008888.json", ledger, share_materials=False)
+    save(batch / "live-quotes/report.json", dict(verified=True, total=14, checked=14), share_materials=False)
+    monkeypatch.setattr(flow, "binding", lambda *a, **kw: ({}, {}, state))
+    monkeypatch.setattr(flow, "guard", lambda *a, **kw: None)
+    monkeypatch.setattr(flow.sources, "verify", _never)
+    monkeypatch.setattr(flow, "freeze", _never)
+    monkeypatch.setattr(auto, "audit", lambda *args: {"total": 1})
+    with pytest.raises(ValueError, match="DAILY_BUSINESS_UNVERIFIED_CLOSE_000300_SH"):
+        flow.strict(directory, create=True)
+    assert not (directory / "review-input.json").exists()
 
 
 def _frozen(directory, monkeypatch):
@@ -235,11 +270,13 @@ def test_original_fund_command_publishes_one_bound_trial_then_reads_advice(direc
 @pytest.mark.parametrize("outcome", ["passed", "missing", "mismatch", "guard"])
 def test_submit_needs_independent_verify_and_matching_finish(directory, monkeypatch, outcome):
     steps = []
-    monkeypatch.setattr(business, "_publish", lambda *args: {"identity": business.identity(_state())})
+    original = object()
+    monkeypatch.setattr(business, "_publish", lambda *args: ({"identity": business.identity(_state())}, original))
     monkeypatch.setattr(business, "_summary", lambda *args: dict(read_back=True, blockers=[]))
 
-    def commander(path, action, guard):
+    def commander(path, action, guard, *, history=None):
         guard()
+        assert history is (original if action == "verify" else None)
         steps.append(action)
         ok = outcome != "missing"
         fingerprint = "other" if outcome == "mismatch" and action == "finish" else "same"
@@ -251,3 +288,64 @@ def test_submit_needs_independent_verify_and_matching_finish(directory, monkeypa
     assert reply["passed"] is (outcome == "passed")
     assert bool(reply["blockers"]) is not reply["passed"]
     assert steps == ["accept", "verify"] + (["finish"] if outcome in ("passed", "mismatch") else [])
+
+
+@pytest.mark.parametrize("broken", [None, "scope", "receipt", "state", "history_error"])
+def test_late_history_precedes_accept_and_never_runs_twice(directory, monkeypatch, broken):
+    from app.commands import fund_daily_commander as command
+    from app.services import fund_008888_auto_account as account
+    from app.services import fund_daily_originals as originals
+    from app.services import fund_materials_store as store
+
+    steps, state = [], _state()
+    state["chip_auto_receipts"] = {"binding": "current"}
+
+    def write(path, doc):
+        save(path, doc, share_materials=False, replace=True)
+
+    def prediction(scope):
+        steps.append("prediction")
+        assert scope == [CODE]
+        if broken == "history_error":
+            raise ValueError("WAIT")
+        row = dict(scope=scope, status="PARTIAL_SUCCESS", summary=dict(pending=75, dueBefore=AT.date().isoformat()))
+        write(directory / "prediction-outcomes.json", row)
+        return row
+
+    def daily():
+        steps.append("one-day")
+        row = dict(scope=[CODE], status="DEFERRED_OWNER_WIDE")
+        write(directory / "one-day-outcomes.json", row)
+        return dict(row, natural_month_endpoints={})
+
+    def publish(path, current, *, dependent):
+        steps.append("dependent")
+        assert dependent and read(path / "run.json") == current
+        assert account._outcomes(path, current, AT, AT, _never)["status"] == "REVIEW_REQUIRED"
+
+    backend = SimpleNamespace(scope_selection=None if broken == "scope" else state["scope_selection"],
+                              prediction_outcomes=prediction, one_day_outcomes=daily,
+                              one_day_outcome_status=lambda: steps.append("readback"))
+    monkeypatch.setattr(originals, "audit_supplement_originals", lambda _: dict(status="PASSED"))
+    monkeypatch.setattr(command, "assert_daily_budget", lambda *args: None)
+    monkeypatch.setattr(store, "versioned_save", write)
+    monkeypatch.setattr(auto, "publish", publish)
+    if broken == "scope":
+        with pytest.raises(ValueError, match="HISTORY_SCOPE"):
+            business._before_accept(directory, state, backend, lambda: None)
+        assert not steps
+        return
+    history = business._before_accept(directory, state, backend, lambda: None)
+    assert steps == ["prediction", "one-day", "readback", "dependent"]
+    if broken == "state":
+        state["owner_user_id"] = "other"
+    if broken == "receipt":
+        write(directory / "one-day-outcomes.json", dict(scope=["other"]))
+    if broken in {"state", "receipt"}:
+        with pytest.raises(ValueError, match="HISTORY_CHANGED"):
+            command._read_history(directory, state, backend, [CODE], history)
+    else:
+        errors, status = command._read_history(directory, state, backend, [CODE], history)
+        assert status is None
+        assert errors == ({"prediction_outcomes": "ValueError"} if broken else {})
+    assert len(steps) == 4

@@ -64,7 +64,6 @@ def test_reject_partial_or_foreign_documents(bad):
 def provider(monkeypatch):
     clock, receipts, calls = [AT], {}, []
     monkeypatch.setattr(source, "now", lambda: clock[0])
-    monkeypatch.setattr(source, "wait_for_tushare_slot", lambda *_: None)
     monkeypatch.setattr(source.chip, "_owner", lambda: "owner")
     token = SimpleNamespace(get_secret_value=lambda: "fixture")
     cfg = SimpleNamespace(tushare_api_url=source.chip.URL, tushare_token=token)
@@ -84,7 +83,7 @@ def provider(monkeypatch):
     return obj, clock, calls
 
 
-def test_daily_register_reuses_today_and_refreshes_next_day(provider, tmp_path):
+def test_daily_register_reuses_today_and_refreshes_next_day(provider, tmp_path, historical_tushare):
     client, clock, calls = provider
     request = source.query("fund_basic", CODE, DAYS)
     deadline = AT + timedelta(hours=6)
@@ -99,10 +98,10 @@ def test_daily_register_reuses_today_and_refreshes_next_day(provider, tmp_path):
         source.load(later, request, AT, home=tmp_path)
 
 
-def test_before_request_timeout_does_not_consume_retry(provider, tmp_path, monkeypatch):
+def test_before_request_timeout_does_not_consume_retry(provider, tmp_path, monkeypatch, historical_tushare):
     client, clock, calls = provider
     req = source.query("fund_basic", CODE, DAYS)
-    monkeypatch.setattr(source, "wait_for_tushare_slot", lambda *_: clock.__setitem__(0, AT + timedelta(seconds=46)))
+    monkeypatch.setattr(source, "grant_at", lambda *_: clock.__setitem__(0, AT + timedelta(seconds=46)) or GRANT)
     with pytest.raises(Deferred, match="LATE") as wait:
         source.acquire(CTX, req, client, AT + timedelta(hours=1), home=tmp_path,
                        start_before=AT + timedelta(seconds=45))
@@ -110,7 +109,7 @@ def test_before_request_timeout_does_not_consume_retry(provider, tmp_path, monke
     assert not calls and not (tmp_path / "attempts").exists()
 
 
-def test_cooling_period_does_not_consume_retries(provider, tmp_path):
+def test_cooling_period_does_not_consume_retries(provider, tmp_path, historical_tushare):
     client, clock, calls = provider
     key = digest(["index_daily", GRANT["version"]])
     save(Proofs(tmp_path).path("throttle", key), dict(key=key, reason="RATE_LIMITED",
@@ -138,7 +137,7 @@ def collector(monkeypatch):
     return clock, done
 
 
-def test_resume_only_nav_and_repeat_without_requests(collector, tmp_path):
+def test_resume_only_nav_and_repeat_without_requests(collector, tmp_path, historical_tushare):
     clock, done = collector
     count, missing, retry = patrol.collect(CTX, AT + timedelta(seconds=45), home=tmp_path)
     assert count == len(done) == 19 and len(missing) == 3 and retry == AT.replace(hour=22, minute=15)
@@ -147,8 +146,44 @@ def test_resume_only_nav_and_repeat_without_requests(collector, tmp_path):
     assert patrol.collect(CTX, retry + timedelta(seconds=45), home=tmp_path) == (0, {}, None)
 
 
+def test_only_ten_stocks_run_without_paid_retries_or_nav_wait(collector, tmp_path, monkeypatch):
+    clock, done = collector
+    requests = list(rolling.requests(DAYS))
+    cached = next(req for req in requests if req["api"] == "fund_daily")
+    done.add(digest(cached))
+    monkeypatch.setattr(source, "pending", lambda ctx, req, *_args, **_kw:
+                        None if req["api"] == "daily" else pytest.fail("停用接口不能排入重试"))
+    count, missing, retry = patrol.collect(CTX, AT + timedelta(seconds=45), home=tmp_path)
+    assert count == 10 and retry is None and len(missing) == 11
+    assert set(missing.values()) == {"PAID_API_DISABLED"}
+    assert done == {digest(req) for req in requests if req["api"] == "daily"} | {digest(cached)}
+    clock[0] = AT.replace(hour=23)
+    assert patrol.collect(CTX, clock[0] + timedelta(seconds=45), home=tmp_path) == (0, missing, None)
+
+
+def test_disabled_direct_rolling_request_never_records_an_attempt(provider, tmp_path):
+    client, _, calls = provider
+    with pytest.raises(ValueError, match="PAID_API_DISABLED"):
+        source.acquire(CTX, source.query("fund_basic", CODE, DAYS), client, AT + timedelta(hours=1), home=tmp_path)
+    assert not calls and not (tmp_path / "attempts").exists() and not (tmp_path / "captured").exists()
+
+
+def test_daily_quota_exhaustion_only_checks_once_and_waits_for_reset(collector, tmp_path, monkeypatch):
+    calls = []
+
+    def exhausted(ctx, req, client, *args, **kwargs):
+        calls.append(req["api"])
+        raise patrol.tushare_access.TushareAccessDenied("FREE_DAILY_LIMIT")
+
+    monkeypatch.setattr(source, "acquire", exhausted)
+    count, pending, retry = patrol.collect(CTX, AT + timedelta(seconds=45), home=tmp_path)
+    assert calls == ["daily"] and count == 0 and retry == AT.replace(hour=0) + timedelta(days=1)
+    assert list(pending.values()).count("FREE_DAILY_LIMIT") == 10
+    assert list(pending.values()).count("PAID_API_DISABLED") == 12
+
+
 @pytest.mark.parametrize("reason", ["NETWORK_ERROR", "RATE_LIMITED"])
-def test_history_does_not_starve_other_symbols(collector, tmp_path, monkeypatch, reason):
+def test_history_does_not_starve_other_symbols(collector, tmp_path, monkeypatch, reason, historical_tushare):
     def pending(ctx, req, at, **kwargs):
         if req["api"] == "fund_share" and req["params"]["ts_code"] == CODE:
             raise Deferred(dict(reason=reason, retry_at=None, attempts=2))

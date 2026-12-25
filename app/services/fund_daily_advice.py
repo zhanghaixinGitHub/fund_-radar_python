@@ -1,6 +1,7 @@
 """每日建议的正式生成与数据库读回；只生成报告，不调用交易入口。"""
 
 from collections import Counter
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import text
@@ -8,6 +9,7 @@ from sqlalchemy import text
 from app.commands.fund_prediction_followthrough import owner_scope
 from app.commands.holding_advice_inventory import core_engine
 from app.commands.verify_holding_advice import VERSION
+from app.services.direction_1d_protocol import ZONE, digest
 from app.services.fund_exposure_common import now
 
 
@@ -64,6 +66,37 @@ def _complete_advice_body(report, evidence):
     )
 
 
+def company_evidence_hash(evidence):
+    """绑定披露期、覆盖率和逐家影响，列表保留实际顺序。"""
+    return digest({k: evidence.get(k) for k in ("holdingAsOf", "coveragePct", "companies", "recentEvents")})
+
+
+def announcement_readback(report, code, day, applicable, *, release_id=None):
+    """正式与演练从读回的报告提取同一组信息。精确时刻和当批来源另由独立核验复算。"""
+    prediction = (report or {}).get("predictionSnapshot") or {}
+    raw = prediction.get("adviceEvidence") if isinstance(prediction, dict) else None
+    evidence = raw if isinstance(raw, dict) else {}
+    companies = evidence.get("companies") if isinstance(evidence.get("companies"), list) else []
+    cutoff = str(evidence.get("sourceCutoff", ""))
+    same_day = cutoff[:10] == day
+    if code == "008888" and day >= "2026-12-24":
+        try:
+            instant = datetime.fromisoformat(cutoff)
+            same_day = instant.utcoffset() is not None and str(instant.astimezone(ZONE).date()) == day
+        except (ValueError, OverflowError):
+            same_day = False
+    current = bool(applicable and evidence.get("fundCode") == code and evidence.get("releaseId")
+                   and (release_id is None or evidence["releaseId"] == release_id)
+                   and same_day and len(companies) == 10)
+    result = dict(company_release_id=evidence.get("releaseId"), company_source_cutoff=evidence.get("sourceCutoff"),
+                  company_symbols=[r.get("stockCode") for r in companies if isinstance(r, dict)],
+                  announcement_evidence_current=current,
+                  advice_body_current=current and _complete_advice_body(report, evidence))
+    if code == "008888" and current:
+        result["company_evidence_hash"] = company_evidence_hash(evidence)
+    return result
+
+
 def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engine, announcement_date=None):
     """独立检查只读正式报告，绝不调用生成接口。"""
     engine, rows = engine_factory(), []
@@ -101,7 +134,7 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                         if estimate:
                             applicable = applicable and reference_report(live)
                     except Exception:
-                        applicability = "READ_FAILED"
+                        applicable, applicability = False, "READ_FAILED"
                 check = {"fund_code": code, "report_id": report_id, "read_back": matched,
                          "inputs_current": applicable, "applicability": applicability, "status": item["status"]}
                 if code == "017437" and matched and applicable:
@@ -113,19 +146,12 @@ def read_saved_advice(owner, receipt, *, backend=None, engine_factory=core_engin
                     check["constraints_current"] = (
                         value.get("executionConstraints", []) == item.get("execution_constraints", []))
                 if announcement_date is not None:
-                    prediction = (value or {}).get("predictionSnapshot") or {}
-                    evidence = prediction.get("adviceEvidence") or {}
-                    check["company_release_id"] = evidence.get("releaseId")
-                    check["company_source_cutoff"] = evidence.get("sourceCutoff")
-                    check["company_symbols"] = [r.get("stockCode") for r in evidence.get("companies") or []
-                                                if isinstance(r, dict)]
-                    check["announcement_evidence_current"] = bool(
-                        applicable and evidence.get("fundCode") == code and evidence.get("releaseId")
-                        and str(evidence.get("sourceCutoff", ""))[:10] == announcement_date
-                        and len(evidence.get("companies") or []) == 10
-                    )
-                    check["advice_body_current"] = (check["announcement_evidence_current"]
-                                                    and _complete_advice_body(value, evidence))
+                    check.update(announcement_readback(value, code, announcement_date, applicable))
+                    if applicable and code == "008888" and announcement_date >= "2026-12-24":
+                        current = announcement_readback(live, code, announcement_date, True)
+                        if (live.get("fundCode") != code or live.get("adviceBrief") != value.get("adviceBrief")
+                                or any(check[k] != v for k, v in current.items())):
+                            check.update(announcement_evidence_current=False, advice_body_current=False)
                 rows.append(check)
     finally:
         engine.dispose()

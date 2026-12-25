@@ -1,42 +1,56 @@
 """仅使用隔离样例和本地 SQLite。通过及拒绝均调用真实 Commander 和 Stop。"""
 
 import json
+import sqlite3
+import sys
+from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from app.commands.fund_daily_commander import verify_readback
 from app.services import fund_008888_sandbox_identity as scope
 from app.services import fund_008888_sandbox_stop as stop
 from app.services import fund_daily_budget as budget
+from app.services import fund_daily_guard as guard
+from app.services import prediction_trial_v2
 from app.services.direction_1d_protocol import digest
+from app.services.fund_008888_auto_index import QUOTE_POLICY
 from app.services.fund_008888_sandbox_release import _IsolatedCommander
 from app.services.fund_daily_analysis import PERIODS, VERSION
 from app.services.fund_daily_commander import Commander, business_result, identity
 from app.services.fund_daily_originals import audit_supplement_originals
 from app.services.fund_daily_quality_readback import quality_passed
-from app.services.fund_daily_scope import select_single_holding
+from app.services.fund_daily_scope import select_single_holding, single_run_name
 from app.services.fund_exposure_common import read, save
 from app.services.prediction_daily_guidance import scheduled_information_cutoff
 from app.services.prediction_window_v2 import window
+from tests.test_fund_daily_resources import MAIN, _header
+from tests.test_fund_daily_wait_reserve import USAGE, _records, _value
 
 AT = datetime.fromisoformat("2026-12-21T01:00:00+08:00")
 CODE = scope.CODE
 
 
 @pytest.fixture
-def trial(tmp_path, monkeypatch):
+def trial(tmp_path, monkeypatch, request):
+    if hasattr(request, "param"):
+        monkeypatch.setattr(sys.modules[__name__], "AT", AT.replace(day=request.param))
     monkeypatch.setattr(scope, "BASE", tmp_path)
     monkeypatch.setattr(stop, "now", lambda: AT + timedelta(days=1))
     monkeypatch.setattr(budget, "GATE_ROOT", None)  # 若按正式目录查票，会直接失败。
-    root = scope.folder("2026-12-21", "test-a")
+    root = scope.folder(str(AT.date()), "test-a")
     batch = root / "batch"
     stamp = AT.isoformat()
-    meta = dict(day="2026-12-21", trial=root.name, job_id="test-008888", started_at=stamp, formal=False,
+    meta = dict(day=str(AT.date()), trial=root.name, job_id="test-008888", started_at=stamp, formal=False,
                 fund_code=CODE)
     state = dict(scope=[CODE], scope_hash=digest([CODE]), scope_selection=select_single_holding(CODE, [CODE]),
                  sandbox_008888="FRESH_V1", sandbox_only=True, formal=False, published=False, status="OPEN",
                  checked_at=stamp, created_at=stamp, window=window(AT), supplement_run_id=meta["job_id"],
                  owner_user_id="test")
+    if AT.day == 24:
+        state["quote_policy"] = QUOTE_POLICY
     save(root / "start.json", dict(meta, window=state["window"]))
     prepared = dict(state=state, formal=False, versions=dict(batch=digest(state), evidence=digest({})), local={},
                     timing=dict(within_30_minutes=True), initialization=dict(positive=True))
@@ -109,7 +123,9 @@ def closed(trial):
                                 execution=execution))
     analysis = dict(version=VERSION, fund_code=CODE, cutoff=cutoff, basis_hash=digest("test"),
                     metrics={"test": 1}, periods=dict.fromkeys(PERIODS, True))
-    quality = dict(passed=True, issues=[], fund_code=CODE, information_cutoff=cutoff, rating=rating,
+    coverage = dict(as_of=rating["asOfDate"], kind="样例", measured_pct=100, carried_pct=0,
+                    default_pct=0, interval_pct=0, missing_pct=0)
+    quality = dict(passed=True, issues=[], fund_code=CODE, information_cutoff=cutoff, rating=coverage,
                    ledger=dict(done=True), refresh=dict(done=True),
                    release=dict(release_id="release", periods=sorted(PERIODS), analysis=analysis))
     command = _IsolatedCommander(batch, state, lambda: AT, lambda: None)
@@ -128,6 +144,8 @@ def closed(trial):
     stages["advice"].update(report_id="advice")
     stages["finish"].update(read_back=True, commander="SUCCEEDED")
     response = dict(fixture_only=True)
+    if state.get("quote_policy"):
+        response.update(session_hash=digest(MAIN), review_index=3, usage=_value(USAGE[2]))
     save(trial / "model-response.json", response)
     delivery = dict(read(trial / "delivery.json"), passed=True, blockers=[], steps=stages,
                     receipt_hashes=stop._receipt_hashes(batch), store_hashes=store.hashes)
@@ -139,6 +157,83 @@ def closed(trial):
                   verification_hash=digest(dict(delivery, read_back=True)))
     save(trial / "validation.json", report, replace=True)
     return trial
+
+
+@pytest.fixture
+def desktop(monkeypatch):
+    monkeypatch.setenv("FUND_DAILY_PROGRESS_GATE", "enforce")
+    monkeypatch.setattr(prediction_trial_v2, "storage_check", lambda *_: None)
+    # 只建本次用量与调度索引。工作区路径与实际演练同样短，避免长路径归档回退至工程目录。
+    parent = stop.PROJECT / ".test-tmp"
+    parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix="d24") as temporary:
+        work = Path(temporary)
+        (work / ".trial-root").write_text("008888 isolated", "utf8")
+        home = work / "home"
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        (home / "sqlite").mkdir(parents=True)
+        (home / "sessions").mkdir()
+        trace = home / "sessions" / f"rollout-{MAIN}.jsonl"
+        with closing(sqlite3.connect(home / "sqlite/codex.db")) as db, db:
+            db.execute("CREATE TABLE automation_runs(automation_id,thread_id,created_at,source_cwd,status)")
+            db.execute("INSERT INTO automation_runs VALUES('008888',?,?,?,'IN_PROGRESS')",
+                       (MAIN, int(AT.timestamp() * 1000), str(work)))
+        with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id,rollout_path,created_at,updated_at)")
+            db.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+            db.execute("INSERT INTO threads VALUES(?,?,?,?)",
+                       (MAIN, str(trace), int(AT.timestamp()), int(AT.timestamp())))
+
+        def register(state, count=5):
+            local = work / "03-python/.local-runs"
+            original = local / "daily-recovery/funds" / CODE
+            run = local / single_run_name(AT, CODE)
+            save(run / "run.json", state, share_materials=False)
+            ticket = stop.armed_ticket(run, state, MAIN, AT, fund_code=CODE)
+            ticket["stop_protocol"] = stop.receipts.PROTOCOL
+            guard.configure(ticket)
+            stop._save_ticket(original / "armed.json", ticket)
+            records, total = [], 0
+            trace.write_bytes(_header(MAIN))
+            with trace.open("ab") as stream:
+                for index, row in enumerate(USAGE[:count]):
+                    instant = AT + timedelta(seconds=index * 2)
+                    stream.writelines(_records(index, instant))
+                    usage = _value(row)
+                    total += usage["total_tokens"]
+                    records.append(dict(usage=usage, cumulative=total, at=instant.isoformat()))
+            (work / "usage.json").write_text(json.dumps(dict(thread_id=MAIN, records=records)), "utf8")
+            assert guard.checkpoint(original, ticket, AT, "arm", create=True)["meter"] == "OBSERVED"
+            return dict(work=work, thread_id=MAIN, turn_id="turn-only", at=AT + timedelta(seconds=12),
+                        confirmed=total, records=records)
+
+        yield register
+
+
+@pytest.mark.parametrize("trial", [24], indirect=True)
+def test_desktop_five_native_events_accept_only_existing_finish(closed, desktop, monkeypatch):
+    before = stop.receipts._inputs(closed / "batch", CODE)
+    args = desktop(read(closed / "prepared.json")["state"])
+    monkeypatch.setattr(Commander, "change", lambda *_: pytest.fail("must not reissue FINISH"))
+    result = stop.verify_desktop_stop(closed, **args)
+    assert result["stop"] == "ACCEPTED" and result["receipt_phase"] == "FINISH" and result["read_back"]
+    assert result["events"] == 5 and result["token_total"] == 140057 and result["meter"] == "OBSERVED"
+    assert result["report"] == "SAVED" and not result["continuation_sent"] and not result["actual_desktop_hook"]
+    assert result["simulation"] and not result["formal"] and not result["published"]
+    assert stop.receipts._inputs(closed / "batch", CODE) == before
+    with pytest.raises(ValueError, match="STOP_USAGE"):
+        stop.verify_desktop_stop(closed, **dict(args, confirmed=140056))
+
+
+@pytest.mark.parametrize("trial", [24], indirect=True)
+def test_desktop_early_failure_keeps_three_events_without_finish(trial, desktop):
+    args = desktop(read(trial / "prepared.json")["state"], count=3)
+    root = scope.folder(str(AT.date()), "not-prepared")
+    failure = dict(stage="joint", reason="DAILY_BUSINESS_UNVERIFIED_CLOSE_MARKET")
+    result = stop.verify_desktop_stop(root, **args, failure=failure)
+    assert result["events"] == 3 and result["token_total"] == 75297 and result["failure"] == failure
+    assert result["receipt_phase"] is None and result["finish"] == "NOT_REACHED" and not result["accepted"]
+    assert result["report"] == "SAVED" and not result["continuation_sent"] and not root.exists()
 
 
 def test_closed_batch_only_replays_its_original_finish(closed, monkeypatch):

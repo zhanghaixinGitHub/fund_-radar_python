@@ -35,9 +35,8 @@ def sample(monkeypatch, tmp_path):
             return Response()
 
     monkeypatch.setattr(market, "now", lambda: t.at)
-    monkeypatch.setattr(market.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(market, "get_settings", lambda: SimpleNamespace(
-        tushare_token=SimpleNamespace(get_secret_value=lambda: "sample"), tushare_api_url="https://test.invalid"))
+        tushare_token=SimpleNamespace(get_secret_value=lambda: "sample"), tushare_api_url="https://api.tushare.pro"))
     monkeypatch.setattr(market, "location_exists", lambda path: path in t.stored)
     monkeypatch.setattr(market, "read", t.stored.__getitem__)
     monkeypatch.setattr(market, "source_bytes", t.stored.__getitem__)
@@ -46,7 +45,8 @@ def sample(monkeypatch, tmp_path):
 
     def make():
         collector = market.MarketCompanyCollector(tmp_path)
-        collector.source = {"authorized_api_names": ["daily"], "authorization_verified_at": START, "retention_days": 1}
+        collector.source = {"authorized_api_names": ["daily"], "authorization_verified_at": START,
+                            "retention_days": 1, "rate_limit_per_minute": 200}
         collector.client = Client()
         return collector
 

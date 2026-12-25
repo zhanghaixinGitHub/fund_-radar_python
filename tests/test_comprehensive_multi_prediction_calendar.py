@@ -110,8 +110,7 @@ def test_verified_domestic_packet_uses_own_calendar_and_rechecks_each_gate(monke
     definition = SimpleNamespace(coverage_start=date(2026, 1, 1), coverage_end=date(2026, 12, 31))
     past = SimpleNamespace(sessions=(date(2026, 10, 14),), definition=definition, content_hash="past")
     current = SimpleNamespace(sessions=(date(2026, 10, 15),), definition=definition, content_hash="current")
-    monkeypatch.setattr(trading_calendar, "load_calendar", lambda: past)
-    monkeypatch.setattr(trading_calendar, "load_current_calendar", lambda: current)
+    monkeypatch.setattr(trading_calendar, "load_live_calendars", lambda: (past, current))
     monkeypatch.setattr(service, "get_engine", lambda: SimpleNamespace(connect=lambda: nullcontext(None)))
     monkeypatch.setattr(service.repo, "profiles", lambda *args: [{"fund_code": "008603"}])
     seen = []
@@ -215,7 +214,9 @@ def test_foreign_calendar_extension_stops_before_first_actual_difference(market,
 
 
 @pytest.mark.parametrize("registered_code", ["011066", "010710"])
-@pytest.mark.parametrize("problem", [None, "different_fund", "changed_source", "changed_contract", "target_is_half_day"])
+@pytest.mark.parametrize(
+    "problem", [None, "different_fund", "changed_source", "changed_contract", "target_is_half_day"]
+)
 def test_verified_hk_half_day_only_extends_matching_fund_calendar(registered_code, problem, monkeypatch):
     from app.services import fund_daily_profiles
     from app.services.prediction_window_v2 import POLICY
@@ -352,8 +353,7 @@ def test_gold_multi_rechecks_own_daily_valuation_contract_and_target_quote(probl
         if (date(2026, 11, 12) + timedelta(days=i)).weekday() < 5
     )
     current = SimpleNamespace(sessions=future, definition=definition, content_hash="current")
-    monkeypatch.setattr(trading_calendar, "load_calendar", lambda: past)
-    monkeypatch.setattr(trading_calendar, "load_current_calendar", lambda: current)
+    monkeypatch.setattr(trading_calendar, "load_live_calendars", lambda: (past, current))
     monkeypatch.setattr(service, "get_engine", lambda: SimpleNamespace(connect=lambda: nullcontext(None)))
     monkeypatch.setattr(
         service.repo,

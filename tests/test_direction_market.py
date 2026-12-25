@@ -228,6 +228,7 @@ def test_successful_job_does_not_label_missing_planned_input_as_predicted(market
 
 
 @pytest.mark.parametrize("codes", [[], ["930653.CSI"], ["000905.SH"], ["930653.CSI", "930653.CSI"]])
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_exact_index_metadata_query(codes):
     def handler(request):
         payload = json.loads(request.content)

@@ -15,6 +15,8 @@ from typing import Any
 
 import httpx
 
+from app.integrations import tushare_access
+
 CATALOG_MARKETS: tuple[str, ...] = ("E", "O")
 CATALOG_STATUSES: tuple[str, ...] = ("L", "D", "I")
 FUND_TS_CODE_SUFFIXES: tuple[str, ...] = ("OF", "SH", "SZ")
@@ -46,6 +48,20 @@ class TushareIntegrationError(RuntimeError):
         super().__init__(f"{api_name}: {summary}")
         self.api_name = api_name
         self.retryable = retryable
+
+
+class TusharePaidDisabled(TushareIntegrationError):
+    """固定权限策略，重复调度不能解决。"""
+
+    def __init__(self, api_name: str) -> None:
+        super().__init__(api_name, "PAID_API_DISABLED")
+
+
+def require_free_sync(apis: tuple[str, ...]) -> None:
+    """需要成组取齐的老同步任务在创建批次前停止，不改来源登记和历史权限。"""
+    for api in apis:
+        if not tushare_access.is_free(api):
+            raise TusharePaidDisabled(api)
 
 
 @dataclass(frozen=True)
@@ -182,8 +198,6 @@ class TushareFundClient:
         if nav_max_rows_per_query < 1:
             raise ValueError("nav_max_rows_per_query must be positive.")
         self._token = token
-        # 真正联网的各入口共享本机预算；测试替身不等待，也不写预算文件。
-        self._use_request_budget = transport is None
         self._request_rate_limit = request_rate_limit_per_minute
         self._max_retries = max_retries
         self._catalog_max_rows_per_query = catalog_max_rows_per_query
@@ -393,9 +407,7 @@ class TushareFundClient:
         last_error: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
-                if self._use_request_budget:
-                    from app.integrations.source_request_budget import wait_for_tushare_slot
-                    wait_for_tushare_slot(self._request_rate_limit)
+                tushare_access.reserve_free(api_name, payload["params"], self._request_rate_limit)
                 response = self._client.post(self._api_url, json=payload)
                 if response.status_code in _RETRYABLE_HTTP_STATUS_CODES:
                     raise TushareIntegrationError(
@@ -404,6 +416,10 @@ class TushareFundClient:
                 response.raise_for_status()
                 body = response.json()
                 return _parse_response(api_name, body)
+            except tushare_access.TushareAccessDenied as error:
+                if str(error) == "PAID_API_DISABLED":
+                    raise TusharePaidDisabled(api_name) from error
+                raise TushareIntegrationError(api_name, str(error)) from error
             except TushareIntegrationError as error:
                 if not error.retryable:
                     raise

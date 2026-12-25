@@ -1,19 +1,25 @@
 """原登录巡检的收盘资料环节。按交易日保留一份小结，不创建预测批次。"""
 
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.commands import fund_ready_sources as sources
+from app.integrations import tushare_access
+from app.integrations.fund_008888_public_quotes import SOURCES as PUBLIC_SOURCES
 from app.services import fund_008888_quotes as exchange
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_008888_rating_review import review
+from app.services.fund_evidence_index import hashed
 from app.services.fund_exposure_common import PROJECT, now, read, save
 from app.services.simulation_recovery import _lock, _write, check_storage
 
 CODE = exchange.CODE
 ROOT = PROJECT / ".local-runs" / "fund-close-recovery" / CODE
 EXPECTED = (*sources.SYMBOLS[CODE], *exchange.SYMBOLS)
+PUBLIC = (*sources.SYMBOLS[CODE], exchange.TARGET)
+PUBLIC_FROM = date(2026, 12, 24)
 REVIEW_ERRORS = (ValueError, KeyError, TypeError, LookupError, RuntimeError, SQLAlchemyError, TimeoutError,
                  FileNotFoundError)
 
@@ -28,24 +34,91 @@ def _position():
     return digest(owner), CODE in sources._holdings(owner, CODE)
 
 
+def _api(symbol):
+    if symbol in sources.SYMBOLS[CODE]:
+        return "index_daily"
+    return "fund_daily" if symbol == exchange.TARGET else "daily"
+
+
+def _only_disabled(row):
+    if (row.get("status") != "REVIEW" or not row.get("missing")
+            or row["observed"] != len(EXPECTED) - len(row["missing"])):
+        return False
+    if row.get("trade_date", "") >= PUBLIC_FROM.isoformat():
+        # 旧接口停用不能封死新渠道。仅剩新渠道尚无许可时不安排无意义重试。
+        return all(symbol in PUBLIC and reason == "ACCESS_REQUIRED" for symbol, reason in row["missing"].items())
+    return all(reason == "PAID_API_DISABLED" and not tushare_access.is_free(_api(symbol))
+               for symbol, reason in row["missing"].items())
+
+
+def _public():
+    from app.services import fund_008888_free_close
+
+    return fund_008888_free_close
+
+
+def _current_receipts(day, at, stock):
+    """新窗口只认三家登记来源的四份首收，旧指数和 ETF 回包均不能代替。"""
+    start, cutoff = bounds(day)
+    public = _public().audit(str(day), at=at)
+    if (set(public) != set(PUBLIC) or stock["period"] != str(day) or stock["cutoff"] != cutoff.isoformat()
+            or stock["network_requests"] or set(stock["rows"]) != set(exchange.symbols_at(start))):
+        raise ValueError("CLOSE_BINDING")
+    received, missing = {}, {}
+    stocks = {s: row for s, row in stock["rows"].items() if s != exchange.TARGET}
+    if len(stocks) != 10 or stocks.keys() & public.keys():
+        raise ValueError("CLOSE_ROSTER")
+    for symbol, item in {**public, **stocks}.items():
+        if item["status"] != ("VERIFIED" if symbol in public else "OBSERVED"):
+            missing[symbol] = ("NOT_PUBLISHED" if symbol in public and item["status"] == "MISSING"
+                               and item.get("reason") == "NOT_PUBLISHED" else item["status"])
+            continue
+        if symbol in public:
+            if item["source_code"] != PUBLIC_SOURCES[symbol][0]:
+                raise ValueError("CLOSE_SOURCE")
+            if _public().authorization(symbol, at=at) is not True:
+                missing[symbol] = "ACCESS_REQUIRED"
+                continue
+        seen = datetime.fromisoformat(item["received_at"])
+        if not start <= seen < cutoff or seen > at:
+            missing[symbol] = "OUTSIDE_RECEIPT_WINDOW"
+            continue
+        received[symbol] = hashed(item["receipt"])
+    if len(set(received.values())) != len(received):
+        raise ValueError("CLOSE_DUPLICATE")
+    return dict(receipts=received, missing=missing)
+
+
 def _audit(day, at):
     """离线读回。逾期只能查当时的回执，不调用有权发起行情请求的入口。"""
+    if day >= PUBLIC_FROM:
+        # exchange.run 自行核实每只股票的当期授权、原始凭据和持仓版本。
+        return _current_receipts(day, at, exchange.run(str(day)))
+
     from app.commands.fund_008888_trial import _indices
 
     start, cutoff = bounds(day)
     period = day.isoformat()
     idx = _indices(period, at)
     stock = exchange.run(period)
+    grants = idx["grants"]
     if (idx["period"] != period or stock["period"] != period or stock["cutoff"] != cutoff.isoformat()
             or stock["network_requests"]
-            or not all(idx["grants"].get(api) for api in ("index_daily", "daily", "fund_daily"))
-            or len(set(idx["grants"].values())) != 1
+            or not grants.get("daily")
+            or any(version and version != grants["daily"] for version in grants.values())
             or set(idx["rows"]) != set(sources.SYMBOLS[CODE]) or set(stock["rows"]) != set(exchange.symbols_at(start))):
         raise ValueError("CLOSE_BINDING")
     received, missing = {}, {}
     for symbol, item in {**idx["rows"], **stock["rows"]}.items():
+        api = _api(symbol)
+        disabled = not tushare_access.is_free(api)
+        if not grants.get(api) and (not disabled or item["status"] == "OBSERVED"):
+            raise ValueError("CLOSE_BINDING")
         if item["status"] != "OBSERVED":
             missing[symbol] = item["status"]
+            if (disabled and start <= at < cutoff and (item["status"] == "MISSING" or "attempts" in item
+                    or not grants.get(api) and item["status"] in {"REVIEW_REQUIRED", "NO_PERMISSION"})):
+                missing[symbol] = "PAID_API_DISABLED"
             continue
         seen = datetime.fromisoformat(item["received_at"])
         if not start <= seen < cutoff or seen > at:
@@ -61,18 +134,32 @@ def _retry(result, instant, cutoff):
     """来源可能在第二段开始前就要求停止。各证券的上限仍由原尝试记录强制执行。"""
     times = []
     indices = result.get("indices", {})
-    entries = [result, indices, *indices.get("items", ()), *result.get("exchange", {}).get("rows", {}).values()]
+    exchange_result = result.get("exchange", {})
+    stopped = exchange_result.get("stopped")
+    public = result.get("public", {})
+    entries = []
+    if stopped == "FREE_DAILY_LIMIT":
+        times.append(min(datetime.combine(instant.date() + timedelta(days=1), time.min, ZONE), cutoff))
+    else:
+        entries.extend((result, indices, exchange_result, *indices.get("items", ()),
+                        *exchange_result.get("rows", {}).values()))
     for row in entries:
         if row.get("retry_at"):
             due = datetime.fromisoformat(row["retry_at"]).astimezone(ZONE)
             if instant < due < cutoff:
                 times.append(due)
-    if times:
-        return min(times)
     reasons = {row.get("reason") or row.get("status") for row in entries}
-    if reasons & {"WINDOW_OR_BUDGET", "REGISTRY_OR_ACCOUNT_UNAVAILABLE", "SERVICE_UNAVAILABLE", "BUSY"}:
-        return min(instant + timedelta(minutes=5), cutoff)
-    return None
+    # 官网次日零点前才重查的安排，不得拖延股票原有的短重试或午夜额度恢复。
+    if not times and (stopped == "RATE_LIMITED" or reasons & {
+            "WINDOW_OR_BUDGET", "REGISTRY_OR_ACCOUNT_UNAVAILABLE", "SERVICE_UNAVAILABLE", "BUSY"}):
+        times.append(min(instant + timedelta(minutes=5), cutoff))
+    if public.get("reason") == "WINDOW_OR_BUDGET":
+        times.append(min(instant + timedelta(minutes=5), cutoff))
+    if public.get("retry_at"):
+        due = datetime.fromisoformat(public["retry_at"]).astimezone(ZONE)
+        if instant < due < cutoff:
+            times.append(due)
+    return min(times, default=None)
 
 
 def _day_path(root, day):
@@ -97,6 +184,36 @@ def _prior(root, day):
     return row
 
 
+def _prefetch(day, owner, prior):
+    """共用原窗口的 45 秒。股票的调用额度和其他来源的许可、重试相互独立。"""
+    start, cutoff = bounds(day)
+    deadline = monotonic() + 45
+
+    def budget():
+        if monotonic() >= deadline or not start <= now() < cutoff:
+            raise TimeoutError
+
+    def guard():
+        budget()
+        if _position() != (owner, True):
+            raise ValueError("CLOSE_ACCOUNT_CHANGED")
+        budget()
+
+    result = {}
+    missing = prior.get("missing") or {}
+    if now().date() == day and "FREE_DAILY_LIMIT" in missing.values():
+        result["exchange"] = dict(stopped="FREE_DAILY_LIMIT")
+    elif not missing or missing.keys() - set(PUBLIC):
+        result["exchange"] = sources.prefetch_exchange(CODE, period=str(day), budget=budget)
+    if not missing or missing.keys() & set(PUBLIC):
+        try:
+            guard()
+            result["public"] = _public().prefetch(str(day), guard=guard)
+        except TimeoutError:
+            result["public"] = dict(reason="WINDOW_OR_BUDGET")
+    return result
+
+
 def _check(day, prior, at, owner, held):
     start, cutoff = bounds(day)
     live = start <= at < cutoff
@@ -113,8 +230,10 @@ def _check(day, prior, at, owner, held):
         return dict(row, status="NO_POSITION" if live or prior.get("status") == "NO_POSITION" else "UNKNOWN_POSITION")
     result = {}
     # 进入真实采集前再次由现有入口核窗口、份额、许可和每个原件的尝试记录。
-    if live and not anchor:
-        result = sources.prefetch_trial_close(CODE, period=day.isoformat())
+    if live and not anchor and (not _only_disabled(prior) or day >= PUBLIC_FROM and any(
+            _public().authorization(s, at=at) for s in prior["missing"])):
+        result = (_prefetch(day, owner, prior) if day >= PUBLIC_FROM else
+                  sources.prefetch_trial_close(CODE, period=day.isoformat()))
     checked = now()
     try:
         evidence = _audit(day, checked)
@@ -123,6 +242,10 @@ def _check(day, prior, at, owner, held):
     if _position() != (owner, held):
         raise ValueError("CLOSE_ACCOUNT_CHANGED")
     row.update(**evidence, checked_at=checked.isoformat(), observed=len(evidence["receipts"]))
+    if result.get("exchange", {}).get("stopped") == "FREE_DAILY_LIMIT":
+        for symbol, reason in row["missing"].items():
+            if reason == "MISSING" and _api(symbol) == "daily":
+                row["missing"][symbol] = "FREE_DAILY_LIMIT"
     if row["observed"] == len(EXPECTED) and not row["missing"]:
         version = digest(row["receipts"])
         if anchor and version != anchor:
@@ -132,7 +255,12 @@ def _check(day, prior, at, owner, held):
         # 先前已经收齐。后续丢失、过期或冲突都属于复核异常，不计作当时漏采。
         return dict(row, reason="PREVIOUS_RECEIPT_REVIEW")
     if checked >= cutoff:
+        for symbol, reason in prior.get("missing", {}).items():
+            if reason == "PAID_API_DISABLED" and row["missing"].get(symbol) == "MISSING":
+                row["missing"][symbol] = reason
         return dict(row, status="MISSED")
+    if _only_disabled(row):
+        return dict(row, reason="ACCESS_REQUIRED" if day >= PUBLIC_FROM else "PAID_API_DISABLED")
     retry = _retry(result, checked, cutoff)
     if retry and retry < cutoff:
         row.update(status="WAITING_RETRY", retry_at=retry.isoformat())
@@ -149,7 +277,10 @@ def _next(at, day, row):
         return bounds(at.date())[0]
     if row.get("retry_at"):
         return datetime.fromisoformat(row["retry_at"])
-    if row["status"] in {"NO_POSITION", "REVIEW"}:
+    if _only_disabled(row) and day < PUBLIC_FROM:
+        return cutoff
+    # 仅缺个人来源登记时在原有两个巡检时刻读本地权限，未获准时不向网站发包。
+    if row["status"] in {"NO_POSITION", "REVIEW"} and not _only_disabled(row):
         return min(at + timedelta(minutes=30), cutoff)
     for mark in (cutoff - timedelta(minutes=45), cutoff - timedelta(minutes=10), cutoff):
         if mark > at:
@@ -170,14 +301,17 @@ def _summary(root, state, day, last_session):
     labels = {"COMPLETE": "已收齐并读回", "NO_POSITION": "无正份额，跳过",
               "MISSED": "过截点仍未收齐", "UNKNOWN_POSITION": "原时点持仓待核",
               "REVIEW": "需要复核", "WAITING_RETRY": "等待允许补取的时间"}
-    lines = ["# 008888 收盘巡检", ""]
+    lines = ["# 008888 收盘巡检", "",
+             "[正式研究预检回执](preflight/)按北京时间计划日保存。收盘首收不能替代凌晨的当批查变。", ""]
     if day:
         line = f"{day['trade_date']}　{labels[day['status']]}"
         if day["observed"] is not None:
             line += f"　{day['observed']} / {day['expected']} 份"
         lines += [f"**{line}**", "", f"[交易日回执](days/{day['trade_date']}.json)", ""]
         if day["missing"]:
-            lines += ["待核清单", "", *[f"- {s}　{v}" for s, v in sorted(day["missing"].items())], ""]
+            reasons = {"NOT_PUBLISHED": "官网尚未更新当日行情", "CONFLICT": "首收证据不一致，待核",
+                       "MISSING": "缺少首收原件"}
+            lines += ["待核清单", "", *[f"- {s}　{reasons.get(v, v)}" for s, v in sorted(day["missing"].items())], ""]
         if day["retry_at"]:
             lines += ["最早允许补取时间为北京时间 " + local_timestamp(day["retry_at"]) + "。", ""]
     else:
@@ -296,12 +430,21 @@ def cycle(root=ROOT):
             waiting = prior.get("retry_at")
             if day == current and held and waiting and at < datetime.fromisoformat(waiting):
                 row = prior
+                if day >= PUBLIC_FROM and "CONFLICT" in prior["missing"].values():
+                    # 旧版把尚未创建的首收指针误报成原件冲突。仅在原重试窗口重读本地凭据。
+                    evidence = _audit(day, at)
+                    if (evidence["receipts"] == prior["receipts"]
+                            and evidence["missing"].keys() == prior["missing"].keys()):
+                        missing = {s: ("NOT_PUBLISHED" if s in PUBLIC and v == "CONFLICT"
+                                       and evidence["missing"][s] == "NOT_PUBLISHED" else v)
+                                   for s, v in prior["missing"].items()}
+                        row = dict(prior, missing=missing)
             else:
                 row = _check(day, prior, at, owner, held)
-                if {k: v for k, v in row.items() if k != "checked_at"} != {
-                        k: v for k, v in prior.items() if k != "checked_at"}:
-                    check_storage()
-                    _store(_day_path(root, day), row)
+            if {k: v for k, v in row.items() if k != "checked_at"} != {
+                    k: v for k, v in prior.items() if k != "checked_at"}:
+                check_storage()
+                _store(_day_path(root, day), row)
             if day == current:
                 active = row
                 next_at = _next(at, day, row)
@@ -320,8 +463,9 @@ def cycle(root=ROOT):
             state["through"] = (current - timedelta(days=1)).isoformat()
         if active:
             state["active"] = {k: active[k] for k in ("trade_date", "status", "observed", "retry_at")}
-        # 评分复核不占用最后几分钟的行情补取窗口。缺文书不影响已验收的 14 份行情。
-        if active and active["status"] == "COMPLETE" and now() < bounds(current)[1] - timedelta(minutes=3):
+        # 可采股票收齐后独立复核评分材料，收费缺口仍保留，不能据此登记收盘齐备。
+        if (active and (active["status"] == "COMPLETE" or _only_disabled(active))
+                and now() < bounds(current)[1] - timedelta(minutes=3)):
             try:
                 evidence = review(root, owner, current.isoformat(), now())
                 state["rating"] = dict(status="CHECKED", pending=len(evidence["pending"]),

@@ -28,7 +28,7 @@ def _row(d, price=10):
 
 
 @pytest.fixture
-def fixture(tmp_path, monkeypatch):
+def fixture(tmp_path, monkeypatch, historical_tushare):
     root = tmp_path / "nav"
     root.mkdir()
     monkeypatch.setattr(nav.peer, "ROOT", root)

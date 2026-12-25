@@ -114,12 +114,45 @@ def _refresh_summary(summary, market, code, cutoff):
             and dates[-1] == item.get("latest_nav_date") == summary.get("latest_nav_date")):
         return summary
     responses = [r for r in item.get("receipts", ()) if r.get("api") == "fund_div"]
+    if code == "008888" and "distribution_review" in item:
+        from app.services.fund_008888_eid import notice_summary
+
+        notice = notice_summary(item["distribution_review"], responses, cutoff)
+        if notice is None:
+            return summary
+        return dict(summary, batch_status=market["status"], report_status="NAV_AVAILABLE_DIVIDEND_PENDING",
+                    nav_date_count=len(dates), nav_reused=item.get("nav_attempts") == [],
+                    dividend_status="EMPTY_UNRESOLVED", eid_review=notice)
     if (len(responses) != 1 or responses[0].get("http") != 200
             or responses[0].get("params", {}).get("ts_code") != code + ".OF"):
         return summary
     return dict(summary, batch_status=market["status"], report_status="NAV_AVAILABLE_DIVIDEND_PENDING",
                 nav_date_count=len(dates), nav_reused=item.get("nav_attempts") == [],
                 dividend_status="EMPTY_UNRESOLVED")
+
+
+def _forecast_readback(directory, binding, quality):
+    """只读同批已保存的预测回执。不能用预测成功替代账户、建议及结束验收。"""
+    from app.services.fund_daily_quality import HORIZONS
+    from app.services.fund_daily_quality_readback import _release_id
+
+    result = quality.get("forecast_readback")
+    if (not isinstance(result, dict) or quality.get("fund_code") != "008888"
+            or result.get("batch_hash") != digest(binding) or result.get("periods") != sorted(HORIZONS)
+            or not result.get("view_hash")):
+        return {}
+    file = directory / "fund-business/008888/business-status.json"
+    if not file.is_file():
+        return {}
+    try:
+        business = read(file)
+        if (business["identity"] == binding and business["fund_code"] == "008888"
+                and result["period_hash"] == digest(business["periods"])
+                and result["release_id"] == _release_id(business["periods"], "008888")):
+            return result
+    except _REPORT_ERRORS:
+        return {}
+    return {}
 
 
 def _read_result(report, directory, binding, snapshot, record, *, market=None):
@@ -137,12 +170,15 @@ def _read_result(report, directory, binding, snapshot, record, *, market=None):
         report["warnings"].append("QUALITY_MISMATCH")
         quality = {}
     release = quality.get("release") or {}
+    forecast = _forecast_readback(directory, binding, quality) if code == "008888" else {}
+    if forecast and not release:
+        report["forecast_readback"] = forecast
     report.update(
         rating=quality.get("rating") or row.get("rating_coverage"),
         refresh=_refresh_summary(quality.get("refresh"), market, code, report["planned_at"]),
         prices=_coverage(code, quality), special_checks=quality.get("passed"),
         issues=quality.get("issues", []), live_verified=snapshot.get("live_verified"),
-        release_id=release.get("release_id"), verified_periods=release.get("periods"),
+        release_id=release.get("release_id"), verified_periods=(release or forecast).get("periods"),
         analysis_gaps=list(((release.get("analysis") or {}).get("metrics") or {}).get("gaps", [])),
         saved_period_count=(4 - len(row["missing_horizons"])) if row.get("receipt_bound") else None,
         advice_saved=row.get("advice_delivered") if row.get("receipt_bound") else None,

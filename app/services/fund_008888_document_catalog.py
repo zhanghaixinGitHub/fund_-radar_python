@@ -50,6 +50,16 @@ def _url(source, key, page):
     return directories.SOURCES[key]
 
 
+def accounting_notice(source, title):
+    """识别编报准则及审计机构公告。更正、具体报告或多事项标题仍按原规则核件。"""
+    compact = re.sub(r"\s+", "", title)
+    return bool(source == "EASTMONEY_STOCK" and not _CORRECTION.search(compact)
+                and not re.search(r"重述|重编|差错|调整|追溯|改正|补正|20[0-9]{2}年", compact)
+                and _REPORT.findall(compact) == ["财务报告"]
+                and re.fullmatch(r"(?:[^:：]{1,80}[:：])?[^:：]{0,80}?关于(?:统一)?(?:采用|执行)(?:中国)?企业会计准则"
+                                 r"编制财务报告(?:及(?:境外)?(?:审计机构|会计师事务所|核数师)辞任)?的公告", compact))
+
+
 def _classify(source, title):
     # 只标注目录线索。更正公告与报告全文分别保留原编号，不能将提示性公告当成新持仓。
     compact = re.sub(r"\s+", "", title)
@@ -58,6 +68,8 @@ def _classify(source, title):
     fund = source == "EASTMONEY_FUND"
     if fund and _TERMS.search(compact):
         return "TERMS", None
+    if accounting_notice(source, compact):
+        return "NOTICE", None
     if _REPORT.search(compact) and not re.search(r"摘要|提示性公告|披露提示|预约披露|业绩说明会|业绩预告", compact):
         normalized = re.sub(r"([一二三四1234])季报", r"\1季度报告", compact.replace("半年报", "半年度报告"))
         normalized = re.sub(r"(?<!半)年报(?!告)", "年度报告", normalized)

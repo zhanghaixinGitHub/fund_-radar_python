@@ -7,8 +7,9 @@ from hashlib import sha256
 import httpx
 
 from app.core.config import get_settings
-from app.integrations.source_request_budget import wait_for_tushare_slot
+from app.integrations import tushare_access
 from app.services import fund_008888_quotes as chip
+from app.services import fund_008888_sandbox_replay as replay
 from app.services import fund_ready_sources_receipts as indices
 from app.services.daily_shared_inputs import check_object_path
 from app.services.direction_1d_protocol import ZONE, canonical, digest
@@ -26,8 +27,10 @@ def _grant(api, cutoff):
         return indices.permission(conn, cutoff) if api == indices.API else chip._grant(conn, api, cutoff)
 
 
-def _body(client, query, token):
+def _body(client, query, token, *, rate, before_send):
     try:
+        tushare_access.reserve_free(query["api"], query["params"], rate)
+        before_send()
         with client.stream("POST", chip.URL, json=dict(api_name=query["api"], token=token,
                            params=query["params"], fields=",".join(query["fields"]))) as resp:
             resp.raise_for_status()
@@ -35,6 +38,8 @@ def _body(client, query, token):
             for part in resp.iter_bytes():
                 check(len(raw) + len(part) <= chip.LIMIT, "TRUNCATED")
                 raw.extend(part)
+    except tushare_access.TushareAccessDenied as error:
+        raise Unavailable(str(error)) from error
     except httpx.HTTPError:
         raise Unavailable("NETWORK_ERROR") from None
     try:
@@ -85,12 +90,16 @@ def fetch(client, root, scope, first, grant, guard):
     token = cfg.tushare_token.get_secret_value()
     check(cfg.tushare_api_url == chip.URL and token.strip(), "NO_PERMISSION")
     guard()
-    wait_for_tushare_slot(min(45, grant["rate"]))
-    check(chip._owner() == scope.owner_hash and _grant(first["api"], scope.cutoff) == grant, "DENIED")
-    guard()
-    started = now()
-    check(started.date().isoformat() == scope.cutoff[:10] and stamp(started) >= scope.keys()["cutoff"], "LATE")
-    raw = _body(client, query, token)
+    started = None
+
+    def before_send():
+        nonlocal started
+        check(chip._owner() == scope.owner_hash and _grant(first["api"], scope.cutoff) == grant, "DENIED")
+        guard()
+        started = now()
+        check(started.date().isoformat() == scope.cutoff[:10] and stamp(started) >= scope.keys()["cutoff"], "LATE")
+
+    raw = _body(client, query, token, rate=min(45, grant["rate"]), before_send=before_send)
     received = now()
     check(_grant(first["api"], received) == grant and chip._owner() == scope.owner_hash, "DENIED")
     guard()
@@ -105,38 +114,45 @@ def fetch(client, root, scope, first, grant, guard):
     return observation
 
 
-def observed(root, key, first, binding, grant, checked_at):
+def observed(root, key, first, binding, grant, checked_at, *, source=None):
     fresh = read(_path(root, key, ".json"))
     check(digest(fresh) == key and fresh["first"] == digest(first) and fresh["binding"] == binding
           and fresh["grant"] == grant and stamp(first["received_at"]) < binding["cutoff"]
-          <= fresh["started_at"] <= fresh["received_at"] <= stamp(checked_at) <= stamp(now())
+          <= fresh["received_at"] <= stamp(checked_at) <= stamp(now())
           and datetime.fromisoformat(fresh["received_at"]).astimezone(ZONE).date()
           == datetime.fromisoformat(binding["cutoff"]).astimezone(ZONE).date(), "VERSION_CHANGED")
-    path = _path(root, key, ".raw")
-    check(0 < path.stat().st_size <= chip.LIMIT, "TRUNCATED")
+    if "replay" in fresh:
+        expected, raw = replay.resolve(root, source, binding, first, grant)
+        check(fresh == expected and fresh["replay"]["checked_at"] <= stamp(checked_at), "VERSION_CHANGED")
+    else:
+        check(binding["cutoff"] <= fresh["started_at"] <= fresh["received_at"], "LATE")
+        path = _path(root, key, ".raw")
+        check(0 < path.stat().st_size <= chip.LIMIT, "TRUNCATED")
+        raw = path.read_bytes()
     old = chip.original_bytes(indices.path_for(first["sha256"]), expected_hash=first["sha256"])
-    comparison = _compare(first, old, fresh, path.read_bytes(), binding)
+    comparison = _compare(first, old, fresh, raw, binding)
     return fresh, comparison
 
 
-def read_check(root, key):
+def read_check(root, key, *, source=None):
     value = read(_path(root, key, ".check"))
     check(digest(value) == key, "VERSION_CHANGED")
     first = indices.receipt(value["original_receipt"])
     grant = _grant(first["api"], value["binding"]["cutoff"])
     fresh, comparison = observed(root, value["observation"], first, value["binding"],
-                                 grant["version"], value["checked_at"])
+                                 grant["version"], value["checked_at"], source=source)
     check(value["grant"] == grant["version"] and value["raw_sha256"] == first["sha256"]
           and value["observed_sha256"] == fresh["sha256"] and value["observed_at"] == fresh["received_at"]
           and value["received_at"] == value["available_at"] == value["published_at"] == stamp(first["received_at"])
-          and value.get("comparison") == comparison, "VERSION_CHANGED")
+          and value.get("comparison") == comparison and value.get("replay") == fresh.get("replay"), "VERSION_CHANGED")
     return canonical(value).encode()
 
 
-def sign(root, scope, version, source_id, first, observation, access, publication):
+def sign(root, scope, version, source_id, first, observation, access, publication, *, source=None):
     seen = stamp(first["received_at"])
     checked = stamp(now())
-    fresh, comparison = observed(root, digest(observation), first, scope.keys(), access["version"], checked)
+    fresh, comparison = observed(root, digest(observation), first, scope.keys(), access["version"], checked,
+                                 source=source)
     value = dict(binding=scope.keys(), version=version, grant=access["version"], status="UNCHANGED",
                  purpose="PREDICTION", checked_at=checked, source_version_id=source_id, raw_sha256=first["sha256"],
                  received_at=seen, published_at=seen, available_at=seen, published_version=first["sha256"],
@@ -145,6 +161,7 @@ def sign(root, scope, version, source_id, first, observation, access, publicatio
                  publication_proof=sha256(publication).hexdigest())
     if comparison:
         value["comparison"] = comparison
+    check("replay" not in fresh, "PAID_API_DISABLED")
     key = digest(value)
     save(_path(root, key, ".check"), value, share_materials=False)
-    return {**value, "check_sha256": key, "check_locator": key}, read_check(root, key)
+    return {**value, "check_sha256": key, "check_locator": key}, read_check(root, key, source=source)

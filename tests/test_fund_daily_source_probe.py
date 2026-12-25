@@ -20,7 +20,6 @@ def body(*rows, case=DAILY):
 def exercise(monkeypatch, handler, *, live=True, url=probe.API, **changes):
     settings = SimpleNamespace(tushare_api_url=url, tushare_token=SecretStr(TOKEN))
     registry = {"enabled": True, "verified": "2026-12-16", "apis": ["daily", "daily_basic", "extra"], "rate": 200}
-    monkeypatch.setattr(probe, "wait_for_tushare_slot", lambda rate: None)
     return probe.run(registry | changes, settings, live=live, transport=httpx.MockTransport(handler))
 
 
@@ -80,12 +79,14 @@ def test_duplicates_and_announcement_day():
     (httpx.Response(200, json={"code": -1, "msg": "invalid token " + TOKEN}), "AUTH_FAILED"),
 ])
 def test_stop_after_rejection(monkeypatch, response, status):
+    monkeypatch.setattr(probe, "CASES", (DAILY, DAILY))
     result = exercise(monkeypatch, lambda request: response)
     assert [r["status"] for r in result["checks"][:2]] == [status, "STOPPED_AFTER_REJECTION"]
     assert TOKEN not in json.dumps(result)
 
 
 def test_no_redirect_or_oversized_body(monkeypatch):
+    monkeypatch.setattr(probe, "CASES", (DAILY, DAILY))
     replies = iter((httpx.Response(307, headers={"Location": "https://example.org"}),
                     httpx.Response(200, content=b"x" * (probe.LIMIT_BYTES + 1))))
     result = exercise(monkeypatch, lambda request: next(replies))
@@ -93,8 +94,11 @@ def test_no_redirect_or_oversized_body(monkeypatch):
 
 
 def test_budget_after_rate_wait(monkeypatch):
-    monkeypatch.setattr(probe, "wait_for_tushare_slot", lambda rate: None)
-    assert probe._query(None, TOKEN, DAILY, 1, 0)["status"] == "BUDGET_REACHED"
+    calls = []
+    monkeypatch.setattr(probe.tushare_access, "reserve_free", lambda *args: calls.append(args))
+    monkeypatch.setattr(probe.time, "monotonic", lambda: len(calls))
+    assert probe._query(None, TOKEN, DAILY, 1, 1)["status"] == "BUDGET_REACHED"
+    assert len(calls) == 1
 
 
 def test_create_report_once(tmp_path):

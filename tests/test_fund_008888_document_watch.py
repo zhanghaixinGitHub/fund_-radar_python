@@ -246,6 +246,22 @@ def test_pending_correction_stops_only_affected_company(case):
     assert watch.alerts_for(dict(ctx, owner_hash=digest("other")), AT) == []
 
 
+def test_catalog_version_of_policy_notice_never_suppresses_actual_report_alerts():
+    title = "兆易创新:兆易创新关于统一采用中国企业会计准则编制财务报告及境外审计机构辞任的公告"
+    rows = [
+        row("notice", kind="COMPANY_REPORT", title=title),
+        row("marked", kind="COMPANY_REPORT", title=title, revision=True),
+        row("dated", kind="COMPANY_REPORT", title=title, period="2026-09-30"),
+        row("q3", kind="COMPANY_REPORT", title="第三季度报告修订公告", revision=True),
+        row("drift", kind="COMPANY_REPORT", title="财务报告"),
+    ]
+    state = dict(base=BASE, entries={r["doc_id"]: dict(row=r, previous=digest("older")) for r in rows})
+    before = digest(state)
+    alerts = list(watch._alerts(state, STOCKS))
+    assert {item["id"] for item in alerts} == {"marked", "dated", "q3", "drift"}
+    assert digest(state) == before
+
+
 def test_partial_coverage_never_moves_previous_anchor():
     state = dict(entries={}, sources={GROUP: dict(anchors=["old"])})
     for page in (1, 2):

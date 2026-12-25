@@ -87,6 +87,7 @@ def fake_capture(monkeypatch, tmp_path):
         ),
     )
     monkeypatch.setattr(s.httpx, "Client", Client)
+    monkeypatch.setattr(s, "reserve_free", lambda api, params: None)  # 只重放模拟响应，真实限制另测。
     return clock, calls, status, rows, tmp_path, late
 
 

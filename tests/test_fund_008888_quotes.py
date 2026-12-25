@@ -27,6 +27,8 @@ DAY = "2026-12-17"
 AT = datetime.fromisoformat(DAY + "T18:00:00+08:00")
 CUTOFF = datetime.fromisoformat("2026-12-18T00:30:00+08:00")
 SCOPE = Scope(digest("owner"), "008888", "test-current", CUTOFF.isoformat())
+# 本文件复现历史的全授权收件和重试，新策略用独立用例验证。
+pytestmark = pytest.mark.usefixtures("historical_tushare")
 
 
 def task(symbol):
@@ -49,7 +51,7 @@ def case(tmp_path, monkeypatch):
     row = dict(source_code=chip.TS, license_scope=chip.LICENSE, source_id="fixture", authorized_api_names=[
         "daily", "fund_daily"], authorization_verified_at=AT - timedelta(days=1), retention_days=7,
         enabled=True, rate_limit_per_minute=120)
-    state = SimpleNamespace(time=AT, row=row, calls=[], slots=[], close=101, positive=True, owner="owner",
+    state = SimpleNamespace(time=AT, row=row, calls=[], close=101, positive=True, owner="owner",
                             reports={"008888": dict(version=digest("fund"),
                                                     received_at=(AT - timedelta(days=8)).isoformat()),
                                      "159995": dict(version=digest("etf"),
@@ -63,7 +65,6 @@ def case(tmp_path, monkeypatch):
         dict(as_of="2026-09-30", target="159995", basis="DISCLOSED_ONLY", reports=state.reports,
              top10=[dict(code=s) for s in chip.SYMBOLS[1:]]), None))
     monkeypatch.setattr(chip, "now", lambda: state.time)
-    monkeypatch.setattr(chip, "wait_for_tushare_slot", lambda rate: state.slots.append(rate))
 
     class Provider:
         source, limit, count = row, 15, 0
@@ -212,7 +213,7 @@ def test_live_scoped_shared_and_cutoff(case):
     assert first["observed"] == first["network_requests"] == 11 and first["ready_for_recheck"]
     assert not first["prediction_approved"] and not first["target"]["price_replaces_report"]
     assert first["target"]["status"] == "DISCLOSURE_AND_RIGHTS_REVIEW"
-    assert len(case.calls) == len(case.slots) == 11 and set(case.slots) == {45}
+    assert len(case.calls) == 11
     assert chip.run(DAY)["network_requests"] == chip.acquire()["network_requests"] == 0
     assert [s for _, s, _ in case.calls] == list(chip.SYMBOLS)
     assert "test-only" not in canonical(first)
@@ -424,8 +425,9 @@ def test_exchange_retry_uses_real_provider_and_only_resumes_due_symbol(case, mon
     monkeypatch.setattr(chip.quotes, "permission", lambda: case.row)
     monkeypatch.setattr(chip.quotes, "get_settings", chip.get_settings)
     monkeypatch.setattr(chip.quotes, "now", chip.now)
-    monkeypatch.setattr(chip.quotes, "time", SimpleNamespace(monotonic=lambda: 1, sleep=lambda _: None))
     monkeypatch.setattr(chip.quotes.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(chip.tushare_access, "require_free", lambda *_: None)
+    monkeypatch.setattr(chip.tushare_access, "reserve_free", lambda *_: None)
     first = chip.acquire()
     assert first["observed"] == (len(chip.SYMBOLS) - 1 if failure == "empty" else at_index)
     assert first["rows"][target]["retry_at"] == (AT + timedelta(minutes=delay)).isoformat()

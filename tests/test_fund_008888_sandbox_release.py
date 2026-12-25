@@ -179,6 +179,11 @@ def test_estimated_and_unavailable_horizons_are_never_upgraded(monkeypatch):
 
 
 def test_reference_terms_never_verify_execution(monkeypatch):
+    from contextlib import nullcontext
+
+    from app.services import fund_008888_sandbox_http
+
+    monkeypatch.setattr(fund_008888_sandbox_http, "transport", lambda *_: nullcontext(({}, {})))
     monkeypatch.setattr(advice, "execution", lambda *_: (
         dict(status="PENDING", missing=["advice_conditions"]), "same-version"))
     monkeypatch.setattr(advice, "_terms", lambda *_: {"platform": "支付宝", "execution_approved": False})
@@ -187,6 +192,8 @@ def test_reference_terms_never_verify_execution(monkeypatch):
     monkeypatch.setattr(runtime, "decide", lambda *_: dict(
         generationStatus="SUCCEEDED", decision="HOLD", adviceState="READY", missingOptionalFactors=[],
         periodAssessments=[], personalSnapshot={"position": {"fundCode": "008888"}},
+        ratingSnapshot={}, diagnosisSnapshot={},
+        predictionSnapshot=dict(periods=[], currentForecastWindow={}, adviceEvidence={}),
         positionSnapshot={"fundCode": "008888"},
         validUntil="2026-12-22T00:00:00+08:00"))
     saved = {}

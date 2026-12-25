@@ -27,7 +27,14 @@ def source_materials(cutoff):
     key = Path(receipt["materials_path"])
 
     def reader(path):
-        return read(cache if path == key and cache.is_file() else path)
+        # 登记的交接包可能引用共享仓中的分块。只对登记输入切回原仓只读，
+        # 新的分析包和本批冻结对象仍写入隔离仓，且不能复用原仓的解包缓存。
+        token = shared._disk_root.set(None)
+        try:
+            with shared.isolated_objects(None):
+                return read(cache if path == key and cache.is_file() else path)
+        finally:
+            shared._disk_root.reset(token)
 
     handoff = registered_materials(CODE, at=cutoff, reader=reader)
     require(handoff == receipt and handoff["fund_code"] == CODE, "MATERIALS")

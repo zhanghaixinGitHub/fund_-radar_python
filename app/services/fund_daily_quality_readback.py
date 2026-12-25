@@ -247,6 +247,21 @@ def verify_quality(directory, state, business, advice, *, release_reader=None):
             analysis["f03"] = assessment
             verify_rating(result["rating"], assessment)
             execution = business["advice"]["f03_execution"]
+            if code == "008888" and "published_view" in frozen:
+                # 预测和建议分开报告。只有同批四个方向、发布正文、账户身份均已逐项核对才能展示。
+                # 账户执行条件仍由下方独立核验；该摘要绝不充当 release 或结束凭据。
+                bound = release_binding(state, business, release_id, frozen["published_view"], adopted_at, analysis)
+                item, = business["advice"]["items"]
+                result["forecast_readback"] = dict(
+                    release_id=release_id, periods=sorted(HORIZONS), batch_hash=bound["batch_hash"],
+                    period_hash=bound["period_hash"], view_hash=bound["view_hash"],
+                    advice_body=any(
+                        row.get("fund_code") == code and row.get("company_release_id") == release_id
+                        and row.get("report_id") == item["report_id"] and row.get("read_back") is True
+                        and row.get("advice_body_current") is True and row.get("inputs_current") is True
+                        and row.get("announcement_evidence_current") is True for row in advice),
+                    position_pending=execution.get("status") == "PENDING"
+                    and "POSITION_REVIEW" in (execution.get("missing") or []))
             verify_execution(execution, scope_hash, code, cutoff, assessment)
             if execution["status"] == "ESTIMATED":
                 from app.services.fund_008888_research_estimate import NOTE, verify_current

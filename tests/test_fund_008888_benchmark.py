@@ -46,7 +46,6 @@ def case(monkeypatch, tmp_path):
     monkeypatch.setattr(bench, "_history", lambda _days: (
         refs, {d: Decimal(1) for d in days[:-38]}, dict.fromkeys(days[:623]), levels))
     calls, payload = [], _payload(days)
-    monkeypatch.setattr(bench, "wait_for_tushare_slot", lambda rate: calls.append(("rate", rate)))
     common.save(root / "plan.json", {"maximum_provider_requests_per_command": 1})
 
     class Provider:
@@ -89,14 +88,14 @@ def test_default_is_read_only_and_38_are_the_only_unseen_dates(case):
     assert "test-only" not in json.dumps(result)
 
 
-def test_one_query_persists_license_and_real_entry_reopens_only_after_receipt(case, monkeypatch):
+def test_one_query_persists_license_and_real_entry_reopens_only_after_receipt(case, monkeypatch, historical_tushare):
     first = bench.acquire()
     assert first["network_requests"] == 1 and first["index"]["usable"] == 726
     assert first["index"]["historical_rights"] == "UNPROVEN"
     assert first["official"]["usable"] == 0 and not first["ready"]
     assert first["checks"]["index"]["conflicts"] == 0
     assert bench.acquire()["network_requests"] == 0
-    assert case.calls == [("rate", 45), ("query", digest(bench.QUERY))]
+    assert case.calls == [("query", digest(bench.QUERY))]
     assert _apply(case, at=AT - timedelta(seconds=1))["_rating_checks"]["index_980017"]["status"] == "LATE"
     assert not _apply(case, owner="other").get("index_980017")
     assert not _apply(case, key="changed").get("index_980017")
@@ -111,13 +110,13 @@ def test_one_query_persists_license_and_real_entry_reopens_only_after_receipt(ca
     assert "index_980017" not in available["_observations"] and not available.get("official_benchmark")
 
 
-def test_changed_authorization_cannot_relabel_a_cached_receipt(case):
+def test_changed_authorization_cannot_relabel_a_cached_receipt(case, historical_tushare):
     bench.acquire()
     case.grant["version"] = digest("new")
     assert "index_980017" not in _apply(case)
     refused = bench.acquire()
     assert refused["acquisition"] == "REVISION_PENDING" and not refused["network_requests"]
-    assert refused["index"]["usable"] == 0 and len(case.calls) == 2
+    assert refused["index"]["usable"] == 0 and len(case.calls) == 1
 
 
 def test_source_permission_denied_before_request(case, monkeypatch):
@@ -129,15 +128,15 @@ def test_source_permission_denied_before_request(case, monkeypatch):
     assert result["index"]["reason"] == "NO_PERMISSION" and not case.calls
 
 
-def test_revocation_after_request_does_not_create_usable_proof(case, monkeypatch):
+def test_revocation_after_request_does_not_create_usable_proof(case, monkeypatch, historical_tushare):
     monkeypatch.setattr(bench, "_current", lambda: dict(case.grant, version=digest("new"))
-                        if len(case.calls) == 2 else dict(case.grant))
+                        if len(case.calls) == 1 else dict(case.grant))
     result = bench.acquire()
     assert result["network_requests"] == 1 and result["acquisition"] == "DENIED"
     assert "index_980017" not in _apply(case)
 
 
-def test_same_calendar_but_one_revised_close_keeps_all_dates_on_hold(case):
+def test_same_calendar_but_one_revised_close_keeps_all_dates_on_hold(case, historical_tushare):
     case.payload["data"]["items"][0][2] += 1
     result = bench.acquire()
     assert result["index"]["reason"] == "CONFLICT" and result["index"]["usable"] == 0
@@ -146,10 +145,16 @@ def test_same_calendar_but_one_revised_close_keeps_all_dates_on_hold(case):
     assert bench.acquire()["network_requests"] == 0
 
 
-def test_raw_bytes_must_match_receipt_on_every_read(case):
+def test_raw_bytes_must_match_receipt_on_every_read(case, historical_tushare):
     result = bench.acquire()
     bench.path_for(result["checks"]["index"]["original"]).write_bytes(b"{}")
     assert bench.run()["index"]["usable"] == 0
+
+
+def test_disabled_index_does_not_start_a_benchmark_query(case):
+    result = bench.acquire()
+    assert result["acquisition"] == "PAID_API_DISABLED" and not result["network_requests"]
+    assert not result["index"]["usable"] and not case.calls
     assert "index_980017" not in _apply(case)
 
 

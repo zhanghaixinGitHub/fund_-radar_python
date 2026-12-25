@@ -28,6 +28,7 @@ from app.services.tushare_fund_sync import (
 )
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_tushare_client_splits_catalog_by_market_and_status() -> None:
     """目录同步必须以市场和状态分片，避免单次上限造成不完整目录。"""
     requests: list[dict[str, object]] = []
@@ -95,6 +96,7 @@ def test_tushare_client_splits_catalog_by_market_and_status() -> None:
     ]
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_tushare_api_error_does_not_echo_token() -> None:
     """外部授权错误的异常摘要不得包含请求 Token。"""
 
@@ -120,6 +122,7 @@ def test_tushare_api_error_does_not_echo_token() -> None:
     assert "sensitive-test-token" not in str(error.value)
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_tushare_client_reads_exact_market_catalog_and_history_by_known_code() -> None:
     """基金市场维护只请求明确的完整代码和日期窗口，不会回退到全市场目录。"""
     requests: list[dict[str, object]] = []
@@ -183,6 +186,7 @@ def test_tushare_client_reads_exact_market_catalog_and_history_by_known_code() -
     ]
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_tushare_client_reads_detail_endpoints_with_minimal_display_fields() -> None:
     """详情同步只请求本期需要的结构化字段，不读取资讯正文或经理简历。"""
     requests: list[dict[str, object]] = []
@@ -358,6 +362,7 @@ def test_tushare_client_reads_detail_endpoints_with_minimal_display_fields() -> 
     }
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_tushare_client_resolves_suffix_only_from_a_unique_catalog_response() -> None:
     """历史记录缺少后缀时，只能依据来源目录的唯一精确响应补齐。"""
 

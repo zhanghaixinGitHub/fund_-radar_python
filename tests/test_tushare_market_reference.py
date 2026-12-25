@@ -30,6 +30,7 @@ def _create_client(handler: httpx.MockTransport) -> TushareMarketReferenceClient
     )
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_market_reference_client_uses_exact_fields_and_preserves_rows() -> None:
     """场内基金与指数请求必须使用明确代码、日期窗口和最小字段集。"""
     requests: list[dict[str, object]] = []
@@ -156,6 +157,7 @@ def test_market_reference_client_uses_exact_fields_and_preserves_rows() -> None:
     ]
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_index_catalog_refuses_a_market_fragment_at_source_row_limit() -> None:
     """来源达到目录行上限时必须拒绝写入，不得把截断目录当完整数据。"""
 
@@ -179,6 +181,7 @@ def test_index_catalog_refuses_a_market_fragment_at_source_row_limit() -> None:
         client.close()
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_index_classification_rejects_an_unknown_hierarchy_level() -> None:
     """分类层级只兼容来源的数字或 L 加数字格式。"""
 
@@ -202,6 +205,7 @@ def test_index_classification_rejects_an_unknown_hierarchy_level() -> None:
         client.close()
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_market_reference_api_error_never_echoes_token() -> None:
     """异常摘要必须保留来源错误语义，但不能输出服务端 Token。"""
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import httpx
 from app.core.config import get_settings
+from app.integrations import tushare_access
 from app.services.direction_1d_protocol import ZONE, digest
 from sqlalchemy import create_engine, text
 
@@ -90,7 +91,7 @@ def runtime():
                 "select max(nav_date)::text as latest,count(*) as count from nav_daily where fund_code='002112'"
             ),
             "source": rows(
-                "select source_code,enabled,authorized_api_names,retention_days,"
+                "select source_code,enabled,authorized_api_names,retention_days,rate_limit_per_minute,"
                 "authorization_verified_at from source_registry where source_code='TUSHARE_PRO_FUND'"
             ),
         }
@@ -224,6 +225,8 @@ def fetch(url, *, params=None, api=None, fields=None, method="GET"):
     }
     if host not in allowed or not url.startswith("https://"):
         raise ValueError("SOURCE_HOST_NOT_ALLOWED")
+    if (host == "api.tushare.pro") != bool(api) or (api and url.rstrip("/") != "https://api.tushare.pro"):
+        raise ValueError("SOURCE_HOST_NOT_ALLOWED")
     if api:
         source = runtime()["source"][0]
         if not source["enabled"] or api not in source["authorized_api_names"] or source["retention_days"] <= 0:
@@ -233,6 +236,8 @@ def fetch(url, *, params=None, api=None, fields=None, method="GET"):
         raise ValueError("IDENTICAL_REQUEST_STOPPED")
     if len(list((OUT / "requests").glob("*.json"))) >= contract["maximum_http_requests"]:
         raise ValueError("SCOPED_REQUEST_BUDGET_EXHAUSTED")
+    if api:
+        tushare_access.reserve_free(api, params or {}, source["rate_limit_per_minute"])
     attempt = len(previous) + 1
     save(OUT / "requests" / f"{key}-{attempt}.json", {**request, "at": now(), "attempt": attempt})
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.dbfund.com.cn/"}

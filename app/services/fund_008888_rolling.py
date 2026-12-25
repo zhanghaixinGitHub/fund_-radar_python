@@ -162,6 +162,34 @@ def evaluate(ctx, prices, shares, navs, group, dated):
     return stats
 
 
+def _szse_prices(ctx, at):
+    """仅复用本机同授权的六份深交所首收。五日计算保留真实基数日，不用昨收补缺。"""
+    from app.services import fund_008888_free_close as free
+    from app.services.fund_close_recovery import PUBLIC_FROM
+
+    symbol, days = chip.TARGET, ctx["days"]
+    check(ctx["fund_code"] == chip.CODE and ctx["purpose"] == "ROLLING_RESEARCH_ONLY"
+          and ctx["owner_hash"] == chip._owner(), "DENIED")
+    check(len(days) == 6 and days == _previous(ctx, days[-1])["days"]
+          and date.fromisoformat(days[0]) >= PUBLIC_FROM, "WRONG_BASIS")
+    current = max(now(), at)
+    prices, refs = {}, {}
+    version = free.grant(symbol, at)["version"]
+    for day in days:
+        item, raw, grant, _ = free.first(symbol, day, current, ctx["owner_hash"],
+                                          cutoff=min(at, _window_end(day)))
+        check(item["source_code"] == "SZSE" and grant["version"] == version == item["grant"], "DENIED")
+        row = free.public.parse(free.request(symbol, day), raw)
+        check(row["pre_close_basis"] == "qss" and row["ts_code"] == symbol
+              and date.fromisoformat(row["trade_date"]).isoformat() == day, "WRONG_BASIS")
+        prices[day] = row
+        refs[day] = dict(receipt=digest(item), sha256=item["sha256"], received_at=item["received_at"])
+    check(all(prices[left]["close"] == prices[right]["pre_close"]
+              for left, right in pairwise(days)), "CONFLICT")
+    check(free.grant(symbol, at)["version"] == version and chip._owner() == ctx["owner_hash"], "DENIED")
+    return prices, refs
+
+
 def review(ctx, at, *, home=HOME):
     nav_ctx = dict(ctx, grant=source.grant_at(at, source.NavProvider))
     check(nav_ctx["grant"]["version"] == ctx["grant"]["version"], "DENIED")
@@ -171,6 +199,9 @@ def review(ctx, at, *, home=HOME):
         api, code = req["api"], req["params"]["ts_code"]
         key = api + "/" + code
         binding = nav_ctx if api == "fund_nav" else ctx
+        if source.disabled(api, days):
+            problems[key] = "PAID_API_DISABLED"
+            continue
         try:
             entry = load(binding, req, at, home=home)
             if not entry:
@@ -189,6 +220,13 @@ def review(ctx, at, *, home=HOME):
             refs[key] = ref
         except INVALID as exc:
             problems[key] = chip._reason(exc)
+    # 只替代场内价格这一项的计算输入。不计入原区间回执数，不补签净值、份额或当批查变。
+    szse = {}
+    if source.disabled("fund_daily", days[:1]):
+        try:
+            prices[chip.TARGET], szse = _szse_prices(ctx, at)
+        except INVALID as exc:
+            problems["SZSE/" + chip.TARGET] = "MISSING" if isinstance(exc, FileNotFoundError) else chip._reason(exc)
     group = roster(date.fromisoformat(days[0]), date.fromisoformat(days[-1]), at, basics)
     if set(group["current_matches"]) != set(ETFS):
         problems["roster"] = "REVIEW"
@@ -200,7 +238,11 @@ def review(ctx, at, *, home=HOME):
                   problems=problems, overlap_checks=overlaps, current_matches=group["current_matches"],
                   roster_proof=digest(group["sources"]), roster_gaps=coverage_gaps, **stats,
                   formal=False, original_batch_modified=False)
-    result["available_at"] = max((v["checked_at"] for v in refs.values()), default=None)
+    times = [v["checked_at"] for v in refs.values()]
+    if szse:
+        result["szse_receipts"] = szse
+        times.extend(v["received_at"] for v in szse.values())
+    result["available_at"] = max(times, key=datetime.fromisoformat, default=None)
     return result
 
 
@@ -269,6 +311,8 @@ def daily_view(directory, cutoff, end, *, home=HOME):
                    columns="交易日、前十上涨及下跌家数、贡献百分点、样本增减万份、估算万元",
                    daily=rows, limits="区间实收，不补签单日首收。按各自当日单位净值估算，非实际现金或行业净流入。",
                    gaps=result["gaps"][:3])
+    if result.get("szse_receipts"):
+        compact.update(etf_source="SZSE", limits="159995 场内价由六份深交所首收复算，不替代净值、份额或本批查变。")
     return dict(brief=compact, sources={"window": digest(result)}, formal=False,
                 participation=participation(details["top10"]["five_day"]))
 

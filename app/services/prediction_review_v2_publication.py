@@ -566,18 +566,20 @@ def current_review(fund_code):
     return public_view(row["views"][fund_code], row["adopted_at"])
 
 
-def advice_evidence_path(release_id):
+def advice_evidence_path(release_id, *, root=None):
     """008888 的专项建议按正式发布编号独立保存，不覆盖历史资料。"""
     key = digest(str(release_id))
-    path = PROJECT / ".local-runs" / "holding-advice-evidence" / "008888" / f"{key}.json"
+    path = (PROJECT / ".local-runs" if root is None else root) / "holding-advice-evidence" / "008888" / f"{key}.json"
     if not release_id or path.resolve() != path:
         raise ValueError("V2_ADVICE_EVIDENCE_PATH")
     return path
 
 
-def _advice_evidence(fund_code, release_id, cutoff):
-    if fund_code == "008888" and (path := advice_evidence_path(release_id)).exists():
+def _advice_evidence(fund_code, release_id, cutoff, *, root=None):
+    if fund_code == "008888" and (path := advice_evidence_path(release_id, root=root)).exists():
         evidence = read(path, resolve_shared=False, resolve_history=False)
+    elif root is not None:
+        return None
     else:
         path = PROJECT / "app" / "data" / "holding_advice_evidence" / f"{fund_code}.json"
         if not path.is_file():
@@ -591,6 +593,15 @@ def _advice_evidence(fund_code, release_id, cutoff):
 
 def current_forecast(fund_code, *, clock=None, include_advice=False):
     """趋势页读本期已发布的判断，未发布时只显示已核实的预计日期。"""
+    def active(code, deadline):
+        with get_engine().connect() as connection:
+            return _active(connection, code, deadline=deadline)
+
+    return forecast_from_store(fund_code, clock=clock, include_advice=include_advice, active=active)
+
+
+def forecast_from_store(fund_code, *, clock, include_advice, active, evidence_root=None):
+    """同一发布投影。演练只换只读存储和原件目录，禁止回落到正式目录。"""
     from datetime import timedelta
 
     from app.services.prediction_window_v2 import window
@@ -605,8 +616,7 @@ def current_forecast(fund_code, *, clock=None, include_advice=False):
         if str(error) != "CALENDAR_UNAVAILABLE":
             raise
         return response
-    with get_engine().connect() as connection:
-        row = _active(connection, fund_code, deadline=planning["deadline_at"])
+    row = active(fund_code, planning["deadline_at"])
     if row is not None:
         review = public_view(row["views"][fund_code], row["adopted_at"], clock=clock)
         first = review["periods"][0]
@@ -615,7 +625,7 @@ def current_forecast(fund_code, *, clock=None, include_advice=False):
                                   calendarVersion=planning["calendar_version"])
         if include_advice:
             # 专项持有分析只随它实际核对过的预测版本提供。
-            if evidence := _advice_evidence(fund_code, row["release_id"], first["sourceCutoff"]):
+            if evidence := _advice_evidence(fund_code, row["release_id"], first["sourceCutoff"], root=evidence_root):
                 response["adviceEvidence"] = evidence
         return response
 

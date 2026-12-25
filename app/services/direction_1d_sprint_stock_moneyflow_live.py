@@ -10,6 +10,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.integrations import tushare_sprint_stock_moneyflow as parser
+from app.integrations.tushare_access import reserve_free
 from app.services import direction_1d_sprint as b
 from app.services import direction_1d_sprint_stock_breadth_live as quote_live
 from app.services import direction_1d_sprint_stock_moneyflow_data as data
@@ -49,9 +50,11 @@ def fetch(t):
     require(cfg.tushare_api_url == URL, "URL_CHANGED")
     token = cfg.tushare_token.get_secret_value()
     require(bool(token), "TOKEN_MISSING")
+    request_query = query(t)
+    reserve_free(request_query["api_name"], request_query["params"])
     began = monotonic()
     with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
-        with client.stream("POST", URL, json=query(t) | {"token": token}) as response:
+        with client.stream("POST", URL, json=request_query | {"token": token}) as response:
             raw = bytearray()
             for chunk in response.iter_bytes():
                 raw.extend(chunk)

@@ -42,8 +42,7 @@ def test_each_query_valid_and_missing_each_requested_column(case):
     assert probe.assess(case, doc)["status"] == "TRUNCATED"
 
 
-def test_boundary_scope_and_no_extrapolation(monkeypatch):
-    monkeypatch.setattr(probe, "wait_for_tushare_slot", lambda rate: None)
+def test_boundary_scope_and_no_extrapolation(historical_tushare_http):
     calls = []
 
     def handler(req):

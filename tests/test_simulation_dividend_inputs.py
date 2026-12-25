@@ -33,7 +33,7 @@ def sample_nav(day):
 
 
 @pytest.fixture
-def example(monkeypatch, tmp_path):
+def example(monkeypatch, tmp_path, historical_tushare):
     monkeypatch.setattr(common, "ROOT", tmp_path)
     monkeypatch.setattr(source, "ROOT", tmp_path)
     monkeypatch.setattr(inputs, "RECEIPTS", tmp_path / "requests")

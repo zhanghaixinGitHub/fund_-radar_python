@@ -150,16 +150,26 @@ def stage(folder, state, tasks, previous, *, source, guard, clock, deadline, dep
 
     order = ("quotes", "disclosures", "breadth", "account", "research")
     if dependent:
-        from app.services.fund_008888_auto_account import DEFERRED
+        from app.services import fund_008888_auto_account as account
 
-        order = tuple("dependent_" + t["field"] for t in selected if t["field"] in DEFERRED)
+        late = [t for t in selected if t["field"] in account.DEFERRED
+                and "dependent_" + t["field"] not in groups]
+        order = tuple("dependent_" + t["field"] for t in late)
     try:
+        if dependent and order:
+            # 只读一次同一账户、建议、评分和四期。逐项留原有独立凭证，验收仍逐项重读。
+            check()
+            checks = account.collect(source, state, late, guard=check)
+            _require(checks.keys() <= {task_key(t) for t in late}, "UNKNOWN_FIELD")
         for group in order:
             if group in groups:
                 continue
             check()
-            requested = [t for t in selected if task_key(t) not in additions]
-            found = _collect(group, source, state, requested, quotes=additions, guard=check, clock=clock)
+            if dependent:
+                found = {key: value for key, value in checks.items() if "dependent_" + key[1] == group}
+            else:
+                requested = [t for t in selected if task_key(t) not in additions]
+                found = _collect(group, source, state, requested, quotes=additions, guard=check, clock=clock)
             if not found:
                 continue
             if group == "quotes" and formal_quotes:
@@ -264,14 +274,21 @@ def _audit(folder, state, tasks, rows, *, source):
                     _require(evidence and datetime.fromisoformat(evidence["at"]) <= at, "BREADTH_TIME")
                     inputs.update({key: r for key, r in actual.items() if key[1] in evidence["verified"]})
             found = _collect(group, source, state, selected, quotes=inputs, guard=lambda: None, clock=now)
+            if group == "account" or group.startswith("dependent_"):
+                # 审阅期间，其他持仓结算也会改变组合分母。先核账户版本，不能把新摘要当成丢失的旧文件。
+                for key, value in found.items():
+                    if key[1] in passed:
+                        prior = actual[key]["observations"].get("account_version")
+                        _require(prior == value["observations"].get("account_version"), "ACCOUNT_CHANGED")
             if group == "quotes":
-                from app.services.fund_008888_auto_index import verify
+                from app.services.fund_008888_auto_index import QUOTE_POLICY, verify
 
                 indexed = {key: row for key, row in actual.items()
                            if key[1] in passed and row.get("evidence_index_ref")}
-                if folder.parent == PROJECT / ".local-runs" and state["checked_at"][:10] >= FIRST:
+                if (state.get("quote_policy") == QUOTE_POLICY
+                        or folder.parent == PROJECT / ".local-runs" and state["checked_at"][:10] >= FIRST):
                     _require(len(indexed) == len(passed), "MISSING_INDEX")
-                verify(state, indexed.values())
+                verify(state, indexed.values(), directory=folder)
                 for key, row in indexed.items():
                     _require(key in found, "INDEX_SOURCE")
                     found[key] = dict(found[key], evidence_index_ref=row["evidence_index_ref"])
@@ -325,6 +342,10 @@ def publish(directory, state, *, dependent=False):
     _require(len(previous) == len(prior["items"]) == len(tasks)
              and previous.keys() == {task_key(t) for t in tasks}, "COVERAGE")
     updated = dict(state)
+    if not dependent:
+        from app.services.fund_008888_auto_index import QUOTE_POLICY
+
+        updated["quote_policy"] = QUOTE_POLICY
     added = stage(directory, updated, tasks, previous, source=directory, guard=guard,
                   clock=now, deadline=deadline, dependent=dependent, formal_quotes=not dependent)
     if not added:

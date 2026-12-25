@@ -2,37 +2,35 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime, time
-from functools import partial
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 from sqlalchemy import URL, create_engine
 
+from app.integrations import tushare_access
 from app.models.fund_evidence_v1 import TABLES
 from app.repositories import fund_evidence_index as repo
-from app.services import fund_008888_auto_quotes as prices
 from app.services import fund_008888_daily_scope as daily
+from app.services import fund_008888_free_evidence as public_close
 from app.services import fund_008888_freeze_market as market
 from app.services import fund_008888_quotes as chip
 from app.services import fund_008888_sandbox_sources_remote as remote
 from app.services import fund_evidence_index as idx
 from app.services import fund_ready_sources_receipts as indices
 from app.services.daily_shared_inputs import check_object_path
-from app.services.direction_1d_protocol import ZONE, digest
+from app.services.direction_1d_protocol import digest
 from app.services.fund_008888_sandbox_identity import bound, require
-from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS, profiles
-from app.services.fund_daily_supplements import task_key
+from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
 from app.services.fund_evidence_index import stamp
-from app.services.fund_evidence_quotes import parse_index_response
 from app.services.fund_evidence_workflow import EvidenceStore
 from app.services.fund_exposure_common import now, read, save
 from app.services.fund_f03_preparation import scope_of
-from app.services.fund_f03_sources import Unavailable
+from app.services.fund_f03_sources import verify_indexed
 from app.services.fund_information_contracts import time_context
 from app.services.fund_ready_research import _research_plan_from_pairs, current_rows
-from app.services.fund_ready_runtime import BINDING, REV
-from app.services.fund_ready_sources import ReadySources
+from app.services.fund_ready_runtime import BINDING, REV, TransactionalSources
+from app.services.fund_ready_sources import DomesticSources, ReadySources
 from app.services.prediction_window_v2 import window
 from app.services.simulation_recovery import check_storage
 
@@ -52,7 +50,8 @@ def _context(directory, state):
     period = daily.trading_day(state["window"], cutoff)
     pairs = current_rows(directory, scope, state["window"])
     chosen = {t["field"]: (t, r) for t, r in pairs if t["field"].startswith("CLOSE:")}
-    require(chosen.keys() == FIELDS and len(chosen) == sum(t["field"] in FIELDS for t, _ in pairs)
+    expected = {"CLOSE:" + s for s in (*daily.INDICES, *chip.symbols_at(cutoff))}
+    require(chosen.keys() == expected and len(chosen) == sum(t["field"] in expected for t, _ in pairs)
             and all(task["required_date"] == period and task["information_cutoff"] == scope.cutoff
                     for task, _ in chosen.values()), "PRICE_PLAN")
     root = Path(directory) / "live-quotes"
@@ -61,143 +60,137 @@ def _context(directory, state):
 
 
 @contextmanager
-def _store(root, *, create=False):
+def _store(root, *, create=False, per_task=False):
     """生产连接由只读事务提供。索引、事实、查变、清单和四期对象全部留在显式隔离目录。"""
     database = root / "index.db"
     require(database.is_file() != create, "PRICE_DATABASE")
     engine = create_engine(URL.create("sqlite", database=str(database)))
     try:
-        with engine.begin() as conn, chip._session() as session:
+        with (engine.connect() if per_task else engine.begin()) as conn, chip._session() as session:
             conn.exec_driver_sql("PRAGMA foreign_keys=ON")
             if create:
                 for table in TABLES:
                     table.create(conn)
+            if per_task:
+                conn.commit()
             source = ReadySources(session.connection(), budget=lambda: require(False, "SHARED_FETCH"))
-            store = EvidenceStore(conn, source._raw, source.store.parsers, partial(remote.read_check, root),
+
+            def reader(key):
+                return public_close.read_check(root, key) or remote.read_check(root, key, source=source)
+
+            store = EvidenceStore(conn, source._raw, source.store.parsers, reader,
                                   source._publication, source._authorize, now, root=root / "freeze")
             yield store, source
     finally:
         engine.dispose()
 
 
-def _index_basis(symbol):
-    """研究对照范围按项目 d120d40 已登记的基金配置核实，不读取以前日批的运行状态。"""
-    profile = profiles()[chip.CODE]
-    version = digest(profile)
-    require(version == "8f42d4ef38b6b83c83bf8106200c67f3ad8ac23a63421a04fd13c9a4f68963a1"
-            and symbol in daily.INDICES and indices.DomesticQuote.supports(chip.CODE, "CLOSE:" + symbol),
-            "INDEX_PROFILE")
-    if symbol == "980017.SZ":
-        require("国证半导体芯片（980017）" in profile["supplement_focus"]["benchmark_source"], "INDEX_BASIS")
-    else:
-        require(profile["market_references"].get(symbol) == indices.URL, "INDEX_BASIS")
-    disclosed = "2026-12-11T11:39:30+08:00"
-    return dict(domain=indices.DOMAIN, subject="fund:" + chip.CODE, related="index:" + symbol, kind="INDEX",
-                valid_from=disclosed[:10], disclosed=stamp(disclosed), version=digest([chip.CODE, symbol, version]))
-
-
-def _register(store, source, scope, period, symbol, first):
-    if symbol in daily.INDICES:
-        domain, kind, entity = indices.DOMAIN, "INDEX", "index:" + symbol
-        parser, rule, parse = source.consumer.parser, source.consumer.rule, parse_index_response
-        query = indices.request(symbol, period)
-        grant = indices.permission(source.conn, scope.cutoff)
-        indices.validate(first, query, grant, now())
-        raw = indices.original(first)
-        idx.add_relation(store.conn, **_index_basis(symbol))
-    else:
-        domain, kind, entity = chip.DOMAIN, "QUOTE", chip._entity(symbol)
-        parser, rule, parse = *chip.CODEC, chip.parse
-        field = "CLOSE:" + symbol
-        query, grant, item, raw, _ = source.chip._context(scope, field, period)
-        require(first == item, "PRICE_ORIGINAL")
-        roster = source.chip.roster(scope)
-        idx.add_relation(store.conn, domain=domain, subject="fund:" + chip.CODE, related=entity,
-                         kind="TARGET" if symbol == chip.TARGET else "HOLDING", valid_from=roster["as_of"],
-                         disclosed=max(stamp(r["received_at"]) for r in roster["reports"].values()),
-                         version=digest(roster))
-    require(all(first[k] == v for k, v in query.items()), "PRICE_QUERY")
-    params = dict(provider=indices.TS, domain=domain, resource=query["api"], entity=entity, market="CN",
-                  field="CLOSE:" + symbol, basis="PRICE", period=period, kind=kind)
-    version = idx.register(store.conn, **params, raw=raw, checksum=first["sha256"], size=len(raw),
-                           locator=digest(first), parser=parser, rule=rule, parse=parse, url=chip.URL,
-                           happened_at=datetime.combine(date.fromisoformat(period), time(15), ZONE))
-    require(idx.candidates(store.conn, **params) == [version], "PRICE_AMBIGUOUS")
-    return version, grant
-
-
-def _sign(client, root, store, source, scope, period, symbol, local, guard):
-    first = indices.receipt(local["observations"]["local_check"]["first_receipt"])
-    require(first["sha256"] == local["evidence_sha256"], "PRICE_FIRST")
-    version, grant = _register(store, source, scope, period, symbol, first)
-    fact = repo.read_node(store.conn, version, "FACT")["data"]
-    origin = repo.read_node(store.conn, fact["source_version_id"], "SOURCE")["data"]
-    access = store.authorize(scope, origin, fact, "PREDICTION")
-    require(access["version"] == local["observations"]["local_check"]["grant"] == grant["version"], "PRICE_GRANT")
-    observation = remote.fetch(client, root, scope, first, grant, guard)
-    signed = remote.sign(root, scope, version, fact["source_version_id"], first, observation, access,
-                         store.read_publication(origin, None))
-    key = idx.certify(store.conn, scope, version, domain=origin["domain"], purpose="PREDICTION",
-                      read_raw=store.read_raw, parsers=store.parsers, authorize=store.authorize,
-                      recheck=lambda *_: signed, read_publication=store.read_publication, clock=now())
-    ref = store.verify(scope, key)
-    return dict(status="REUSED_VERIFIED", evidence_index_ref=ref, evidence_sha256=first["sha256"],
-                received_at=first["received_at"], observed_at=observation["received_at"],
-                observed_sha256=observation["sha256"], check=signed[0]["check_locator"],
-                attempted_at=now().isoformat(), comparison=signed[0].get("comparison"))
-
-
 def _report(scope, period, rows):
     missing = [r["field"] for r in rows if not r.get("evidence_index_ref")]
+    archived = [r["field"] for r in rows if r.get("replay")]
     return dict(version=VERSION, formal=False, published=False, binding=digest(scope.keys()), cutoff=scope.cutoff,
                 period=period, total=len(rows), checked=len(rows) - len(missing), missing=missing, rows=rows,
-                verified=not missing and len(rows) == len(FIELDS))
+                verified=not missing and len(rows) == len(FIELDS), **({"replayed": archived} if archived else {}))
 
 
-def _eligible(local, row):
-    return (local["status"] in VERIFIED_SOURCE_RESULTS and row["status"] in VERIFIED_SOURCE_RESULTS
-            and local["evidence_sha256"] == row["evidence_sha256"]
-            and local["observations"]["local_check"]["first_receipt"]
-            == row["observations"]["local_check"]["first_receipt"])
+@contextmanager
+def isolated_consumer(directory, state, guard):
+    """使用正式逐项事务和同一份主清单。正式库只读，查变回包和索引只写本轮隔离目录。"""
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
+    scope, _, _, chosen, root = _context(directory, state)
+    require(state.get("quote_policy") == QUOTE_POLICY and scope.cutoff[:10] == now().date().isoformat()
+            and state.get("formal") is False and state.get("sandbox_only") is True, "PRICE_SCOPE")
+    guard()
+    check_storage()
+    root.mkdir(exist_ok=False)
+    with (_store(root, create=True, per_task=True) as (store, source),
+          httpx.Client(timeout=httpx.Timeout(20, connect=5), trust_env=False) as client):
+        def check_current(binding, version, original):
+            first = indices.receipt(original["locator"])
+            indices.check(tushare_access.is_free(first["api"]), "PAID_API_DISABLED")
+            grant = chip._grant(source.conn, first["api"], binding.cutoff)
+            observation = remote.fetch(client, root, binding, first, grant, guard)
+            return remote.sign(root, binding, version, original["source_id"], first, observation, grant,
+                               store.read_publication(original, None), source=source)
+
+        def lookup(binding, task):
+            indices.check(task["field"] in chosen and task == chosen[task["field"]][0], "WRONG_BASIS")
+            return source.chip.consume_into(binding, task, store.conn, check_current)
+
+        routes = {field: [replace(route, lookup=lookup) for route in group]
+                  for field, group in source.chip.routes(scope).items() if field in chosen}
+        routes.update(public_close.routes(store, root, guard))
+        consumer = DomesticSources(scope=scope, routes=routes, verify=verify_indexed(store),
+                                   clock=now, budget=guard, shared_lock=source.lock)
+        yield TransactionalSources(store.conn, consumer, scope, guard)
+
+
+def verify_references(directory, state, rows):
+    from app.services.fund_008888_auto_index import verify_store
+
+    scope, _, _, chosen, root = _context(directory, state)
+    with _store(root) as (store, _):
+        store.conn.exec_driver_sql("PRAGMA query_only=ON")
+        for row in rows:
+            require(chosen[row["field"]][1] == row, "PRICE_MAIN_LEDGER")
+        verify_store(store, scope, rows)
+
+
+def _from_main(store, scope, period, chosen, root):
+    """报告只是清单的投影，不从独立报告回填证据或改变签收时间。"""
+    rows = []
+    for symbol in (*daily.INDICES, *chip.symbols_at(datetime.fromisoformat(scope.cutoff))):
+        field = "CLOSE:" + symbol
+        _, main = chosen[field]
+        ref = main.get("evidence_index_ref")
+        row = dict(field=field, required_date=period)
+        if ref:
+            _, proof = idx.inspect_use(store.conn, scope, ref["receipt_id"])
+            signed = read(remote._path(root, proof["check_locator"], ".check"))
+            require("replay" not in signed and main["status"] in VERIFIED_SOURCE_RESULTS, "PRICE_ARCHIVE_DISABLED")
+            row.update(status=main["status"], evidence_index_ref=ref, evidence_sha256=main["evidence_sha256"],
+                       received_at=proof["received_at"], observed_at=signed["observed_at"],
+                       observed_sha256=signed["observed_sha256"], check=proof["check_locator"],
+                       attempted_at=main["attempted_at"], comparison=signed.get("comparison"))
+        else:
+            info = main.get("observations") or {}
+            require(main["status"] not in VERIFIED_SOURCE_RESULTS, "PRICE_MAIN_LEDGER")
+            row.update(status="REVIEW_REQUIRED", reason=info.get("formal_check") or info.get("reason")
+                       or "UNVERIFIED_FIRST_RECEIPT")
+        rows.append(row)
+    return _report(scope, period, rows)
 
 
 def collect(directory, state, *, guard):
-    """同批只访问一次。报告已存则仅重验；中断后保留原始现场，不重复发起取件。"""
+    """主清单已完成查变，后续只有读回，不再签收。"""
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
     guard()
     scope, period, _, chosen, root = _context(directory, state)
     if (root / "report.json").is_file():
         return verify(directory, state)
-    require(scope.cutoff[:10] == now().date().isoformat(), "PRICE_DAY")
-    local = prices.collect(directory, state, [task for task, _ in chosen.values()], guard=guard)
-    rows = []
-    check_storage()
-    root.mkdir(exist_ok=False)
-    with _store(root, create=True) as (store, source), httpx.Client(timeout=httpx.Timeout(20, connect=5)) as client:
-        for symbol in SYMBOLS:
-            guard()
-            field = "CLOSE:" + symbol
-            task, row = chosen[field]
-            current = local[task_key(task)]
-            result = dict(field=field, required_date=period, status="REVIEW_REQUIRED")
-            if not _eligible(current, row):
-                result["reason"] = "UNVERIFIED_FIRST_RECEIPT"
-            else:
-                try:
-                    with store.conn.begin_nested():
-                        result.update(_sign(client, root, store, source, scope, period, symbol, current, guard))
-                except Unavailable as exc:
-                    result["reason"] = str(exc)
-            rows.append(result)
+    require(state.get("quote_policy") == QUOTE_POLICY and scope.cutoff[:10] == now().date().isoformat(), "PRICE_DAY")
+    with _store(root) as (store, _):
+        store.conn.exec_driver_sql("PRAGMA query_only=ON")
+        report = _from_main(store, scope, period, chosen, root)
     guard()
     check_storage()
-    save(root / "report.json", _report(scope, period, rows), share_materials=False)
+    save(root / "report.json", report, share_materials=False)
     return verify(directory, state)
 
 
 def _checked(store, scope, period, chosen, root):
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
     report = read(root / "report.json")
+    current = bound(root.parent).get("quote_policy") == QUOTE_POLICY
+    if current:
+        require(not report.get("replayed") and report == _from_main(store, scope, period, chosen, root),
+                "PRICE_MAIN_LEDGER")
     rows = report["rows"]
-    require(report == _report(scope, period, rows) and [r["field"] for r in rows] == ["CLOSE:" + s for s in SYMBOLS],
+    expected = [*daily.INDICES, *chip.symbols_at(datetime.fromisoformat(scope.cutoff))]
+    require(report == _report(scope, period, rows) and [r["field"] for r in rows] == ["CLOSE:" + s for s in expected],
             "PRICE_REPORT")
     refs = {}
     for row in rows:
@@ -222,9 +215,10 @@ def _checked(store, scope, period, chosen, root):
         signed = read(remote._path(root, row["check"], ".check"))
         require(signed["observed_at"] == row["observed_at"] and signed["observed_sha256"] == row["observed_sha256"]
                 and signed.get("comparison") == row["comparison"]
+                and signed.get("replay") == row.get("replay")
                 and signed["original_receipt"] == prior["observations"]["local_check"]["first_receipt"],
                 "PRICE_OBSERVED")
-        refs[field] = dict(prior, evidence_index_ref=ref, attempted_at=row["attempted_at"]), proof
+        refs[field] = prior, proof
     return report, refs
 
 
@@ -237,14 +231,16 @@ def verify(directory, state):
 
 @contextmanager
 def research(directory, state):
-    """提供正式研究计划的隔离存储。只在内存中追加本轮的真实查变引用，原签收逐字不变。"""
+    """读取当批主清单。旧版回执允许核档，不允许再次用于研究。"""
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
+    require(state.get("quote_policy") == QUOTE_POLICY, "PRICE_ARCHIVE_DISABLED")
     scope, period, pairs, chosen, root = _context(directory, state)
     cutoff = datetime.fromisoformat(scope.cutoff)
     with _store(root) as (store, _):
         report, refs = _checked(store, scope, period, chosen, root)
-        require(report["verified"] and refs.keys() == FIELDS, "PRICE_NOT_VERIFIED")
-        combined = [(task, refs[task["field"]][0] if task["field"] in refs else row) for task, row in pairs]
-        plan = _research_plan_from_pairs(directory, scope, state["window"], store, combined)
+        require(report["verified"] and refs.keys() == chosen.keys(), "PRICE_NOT_VERIFIED")
+        plan = _research_plan_from_pairs(directory, scope, state["window"], store, pairs)
         quotes = {r["evidence_index_ref"]["receipt_id"]: (r, p) for r, p in refs.values()}
         require(plan and set(plan.plan.receipts) == quotes.keys() and len(quotes) == len(FIELDS), "PRICE_LAYOUT")
 

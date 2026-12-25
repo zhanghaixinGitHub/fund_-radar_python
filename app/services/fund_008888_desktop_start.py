@@ -1,4 +1,4 @@
-"""仅供 12 月 23 日隔离桌面演练。沿用启动脚本各步入口，票据和业务样本分开存放。"""
+"""仅供当日隔离桌面演练。沿用启动脚本各步入口，票据和业务样本分开存放。"""
 
 import json
 import os
@@ -6,14 +6,15 @@ import re
 import sys
 import time
 import traceback
-from contextlib import chdir
-from datetime import date, datetime, timedelta
+from collections import Counter
+from contextlib import chdir, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parents[2]
-DAY = date(2026, 12, 23)
+DAY = datetime.now(timezone(timedelta(hours=8))).date()
 CODE = "008888"
 
 
@@ -26,7 +27,7 @@ def _paths(work):
     work = Path(work).absolute()
     home, here = work / "home", work / "03-python"
     _require(work.drive.upper() == "D:" and work.parent == PROJECT / ".test-tmp"
-             and re.fullmatch(r"d23[a-z0-9_-]{5,8}", work.name) and work.resolve() == work
+             and re.fullmatch(rf"d{DAY:%d}[a-z0-9_-]{{5,8}}", work.name) and work.resolve() == work
              and all(p.is_dir() and p.resolve() == p for p in (home, here))
              and Path(os.environ["ISOLATED_IMPORT"]) == PROJECT and Path(os.environ["CODEX_HOME"]) == home,
              "ISOLATION")
@@ -57,8 +58,8 @@ def configure(work, trial):
     _require(all(p.resolve() == p for p in (directory, ticket, ticket.with_name("active-session.json"))), "LINK")
     check.PROJECT = gate.PROJECT = store.PROJECT = here
     gate.GATE_ROOT = budget.GATE_ROOT = gate_root
-    check.JOINT_FROM = DAY
-    guard.NATIVE_START = meter.NATIVE_START = usage.NATIVE_START = str(DAY)
+    _require(DAY >= check.JOINT_FROM and str(DAY) >= guard.NATIVE_START == meter.NATIVE_START
+             == usage.NATIVE_START, "DEPLOYMENT")
     return SimpleNamespace(here=here, trial=root, batch=root / "batch", directory=directory, ticket=ticket,
                            gate=gate, guard=guard, check=check)
 
@@ -78,7 +79,9 @@ def _start(ctx, args):
         return scheduled + timedelta(seconds=time.time() - epoch)
 
     def delay(seconds):
-        _require(0 < seconds <= 180 and not ctx.ticket.exists() and not ctx.directory.exists(), "WAIT")
+        due = check.plan(DAY, CODE)
+        _require(0 < seconds <= (due - scheduled).total_seconds()
+                 and not ctx.ticket.exists() and not ctx.directory.exists(), "WAIT")
         start = time.perf_counter()
         time.sleep(seconds)
         (ctx.here / "waited.txt").write_text(str(time.perf_counter() - start), encoding="utf8")
@@ -89,6 +92,37 @@ def _start(ctx, args):
     with (patch.object(check, "now", clock), patch.object(check, "sleep", delay),
           patch.object(check, "_prior", previous)):
         return check.main(args)
+
+
+@contextmanager
+def audit_tushare(here, stage):
+    """仅在隔离子进程统计实际发送次数。拒绝未获准的接口，不保存令牌或报文。"""
+    import httpx
+
+    from app.integrations import tushare_access
+
+    counter = Counter()
+    blocked = Counter()
+    original = httpx.HTTPTransport.handle_request
+
+    def send(client, request):
+        if request.url.host == "tushare.pro" or request.url.host.endswith(".tushare.pro"):
+            data = json.loads(request.content)
+            if request.method != "POST" or data.get("api_name") != "daily":
+                blocked["other"] += 1
+                raise ValueError("DESKTOP_TRIAL_PAID_DISABLED")
+            tushare_access.require_free("daily", data.get("params"))
+            counter["daily"] += 1
+        return original(client, request)
+
+    path = here / f"requests-{stage}.json"
+    _require(not path.exists() and path.resolve() == path, "REQUEST_AUDIT")
+    try:
+        with patch.object(httpx.HTTPTransport, "handle_request", send):
+            yield
+    finally:
+        with path.open("x", encoding="utf-8") as fp:
+            json.dump(dict(sent=counter, blocked=blocked), fp)
 
 
 def _initialize(ctx):
@@ -106,7 +140,8 @@ def _initialize(ctx):
     # 与原独立准备进程相同，业务目录从空白样本创建，绝不让正式开票身份进入准备模块。
     with chdir(PROJECT), patch.dict(os.environ), patch.object(store, "PROJECT", PROJECT):
         os.environ.pop("CODEX_THREAD_ID", None)
-        root = flow.start(ctx.trial.name)
+        with audit_tushare(ctx.here, "initialize"):
+            root = flow.start(ctx.trial.name)
         _require(root == ctx.trial, "TRIAL")
         launch, _, state = flow.binding(root)
     _require(datetime.fromisoformat(ticket["armed_at"]) <= datetime.fromisoformat(launch["started_at"])

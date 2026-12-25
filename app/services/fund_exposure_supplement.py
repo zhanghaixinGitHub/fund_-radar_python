@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import get_engine
+from app.integrations import tushare_access
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import ROOT, blob, now, read, save
 from app.services.fund_exposure_quotes import permission, safe_error
@@ -96,6 +97,7 @@ class SupplementProvider:
             if datetime.fromisoformat(receipt["expires_at"]) <= now():
                 raise ValueError("EXPOSURE_EVIDENCE_EXPIRED")
             return json.loads(verified_bytes(receipt)), receipt
+        tushare_access.require_free(api, params)
         cfg = get_settings()
         if cfg.tushare_api_url != "https://api.tushare.pro":
             raise ValueError("EXPOSURE_PROVIDER_URL_UNEXPECTED")
@@ -125,6 +127,7 @@ class SupplementProvider:
                             save(clock_path, {"at": now().isoformat()}, replace=True)
                         finally:
                             connection.execute(text("SELECT pg_advisory_unlock(20260925,211201)"))
+                    tushare_access.reserve_free(api, params, self.source["rate_limit_per_minute"])
                     self.count += 1
                 with httpx.Client(timeout=httpx.Timeout(30, connect=5)) as client:
                     with client.stream(

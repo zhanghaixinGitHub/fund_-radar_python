@@ -37,7 +37,7 @@ def task(target, symbol=SYMBOL, day=DAY):
 
 
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(tmp_path, monkeypatch, historical_tushare):
     db = create_engine("sqlite://")
     root = tmp_path / ".local-runs" / "shared"
     (root / "raw").mkdir(parents=True)

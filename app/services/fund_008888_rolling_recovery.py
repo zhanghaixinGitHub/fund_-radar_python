@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.integrations import tushare_access
 from app.services import fund_008888_rolling as rolling
 from app.services import fund_008888_rolling_source as source
 from app.services.direction_1d_protocol import ZONE, digest
@@ -35,21 +36,25 @@ def _due(times, when):
 
 
 def collect(ctx, start_before, *, home=HOME):
-    limits, wait, blocked = {}, [], set()
+    limits, wait, blocked = {}, [], {}
     providers = {}
     nav_ctx = dict(ctx, grant=source.grant_at(now(), source.NavProvider))
     source.check(ctx["grant"]["version"] == nav_ctx["grant"]["version"], "VERSION_CHANGED")
     deadline, nav_start = _bounds(now(), ctx["days"][-1])
-    # 先做有收盘数据的项目。基金净值通常较晚，首试留到晚间，并为第二次预留时间。
-    for req in rolling.requests(ctx["days"], stocks=ctx.get("weights")):
+    # 先给可采的股票留足时间，其余项目只读已有回执，不改变封存范围和授权版本。
+    requests = rolling.requests(ctx["days"], stocks=ctx.get("weights"))
+    for req in sorted(requests, key=lambda r: not tushare_access.is_free(r["api"])):
         api, code = req["api"], req["params"]["ts_code"]
         key = api + "/" + code
         binding = nav_ctx if api == "fund_nav" else ctx
         try:
             if source.load(binding, req, now(), home=home):
                 continue
+            if not tushare_access.is_free(api):
+                limits[key] = "PAID_API_DISABLED"
+                continue
             if api in blocked or api not in binding["grant"]["apis"]:
-                limits[key] = "NO_PERMISSION_OR_PROVIDER_REJECTED"
+                limits[key] = blocked.get(api, "NO_PERMISSION_OR_PROVIDER_REJECTED")
                 continue
             if api == "fund_nav" and now() < nav_start:
                 limits[key] = "WAIT_NAV"
@@ -62,7 +67,7 @@ def collect(ctx, start_before, *, home=HOME):
                 limits[key] = str(old)
                 _due(wait, old.retry_at)
                 if str(old) in {"DENIED", "NO_PERMISSION", "PROVIDER_REJECTED"}:
-                    blocked.add(api)
+                    blocked[api] = "NO_PERMISSION_OR_PROVIDER_REJECTED"
                 continue
             if now() >= min(start_before, deadline - timedelta(seconds=30)):
                 limits[key] = "DEFERRED"
@@ -76,12 +81,21 @@ def collect(ctx, start_before, *, home=HOME):
             limits[key] = "DEFERRED" if not exc.attempts and str(exc) == "LATE" else str(exc)
             _due(wait, exc.retry_at)
             if str(exc) in {"DENIED", "NO_PERMISSION", "PROVIDER_REJECTED"}:
-                blocked.add(api)
+                blocked[api] = "NO_PERMISSION_OR_PROVIDER_REJECTED"
             if str(exc) in {"RATE_LIMITED", "NETWORK_ERROR"}:
                 # 不把整个名单用作网络可用性探针。
                 if not exc.retry_at:
                     _due(wait, now() + timedelta(minutes=30))
                 break
+        except tushare_access.TushareAccessDenied as exc:
+            # 扣额前的限制未发出请求。保留具体原因，不继续逐个试探剩余额度。
+            limits[key] = blocked[api] = _reason(exc)
+            if str(exc) == "FREE_DAILY_LIMIT":
+                reset = datetime.combine(now().date() + timedelta(days=1), time.min, ZONE)
+                if reset < deadline:
+                    _due(wait, reset)
+            elif str(exc) == "RATE_LIMITED":
+                _due(wait, now() + timedelta(minutes=5))
         except REVIEW_ERRORS as exc:
             limits[key] = _reason(exc)
     return sum(p.count for p in providers.values()), limits, min(wait, default=None)

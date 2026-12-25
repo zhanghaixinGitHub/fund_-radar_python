@@ -10,7 +10,7 @@ from time import monotonic
 import httpx
 
 from app.core.config import get_settings
-from app.integrations.source_request_budget import wait_for_tushare_slot
+from app.integrations import tushare_access
 from app.repositories import fund_evidence_index as repo
 from app.services import fund_008888_document_watch as documents
 from app.services import fund_evidence_index as index
@@ -162,11 +162,16 @@ def _latest(query):
     return quotes.ROOT / "quote-receipts" / (digest(query) + ".json")
 
 
+def _before_send(query, grant, owner, code, budget):
+    budget()
+    check(_owner(code) == owner and _current(query["api"]) == grant, "DENIED")
+    budget()
+
+
 def _request(provider, query, grant, owner, deadline, clock, budget, *, code=CODE, since=None):
     budget()
     cfg = get_settings()
     check(cfg.tushare_api_url == URL and cfg.tushare_token.get_secret_value().strip(), "NO_PERMISSION")
-    wait_for_tushare_slot(min(45, grant["rate"]))
     api = query["api"]
     check(_owner(code) == owner and _current(api) == grant, "DENIED")
     check(provider.source["rate_limit_per_minute"] == grant["rate"]
@@ -207,7 +212,8 @@ def _capture(proofs, provider, owner, roster, query, grant, cutoff, budget, book
                                      checked_at=checked.isoformat()), key=digest(binding))
             return item
 
-        attempt(proofs, query, grant, cutoff, now, fetch)
+        attempt(proofs, query, grant, cutoff, now, fetch, provider=provider,
+                before_attempt=partial(_before_send, query, grant, owner, book.code, budget))
         # 已发出的请求先核实原件和截点、保存首收绑定，再停止超预算的本次取件。
         budget()
 
@@ -259,10 +265,17 @@ def _collect(period, live, budget=None, *, book=None):
             if live:
                 budget()
             query = _query(symbol, day, roster["symbols"])
+            disabled = live and not tushare_access.is_free(query["api"])
             try:
                 check(owner is not None, "DENIED")
                 grant = _grant(session.connection(), query["api"], at)
                 row = _read_row(proofs, query, grant, owner, roster, now(), cutoff, book)
+                if disabled:
+                    # 不动旧的首收、授权和失败记录。停用的 ETF 接口不能拦住股票。
+                    if row["status"] == "MISSING" or "attempts" in row:
+                        row = dict(status="PAID_API_DISABLED")
+                    rows[symbol] = dict(api=query["api"], **row)
+                    continue
                 retry_due = (live and row["status"] in {"NETWORK_ERROR", "RATE_LIMITED", "EMPTY",
                                                         "NOT_PUBLISHED", "TRUNCATED"}
                              and row.get("retry_at") and stamp(row["retry_at"]) <= stamp(now()))
@@ -287,7 +300,8 @@ def _collect(period, live, budget=None, *, book=None):
             except (*INVALID, httpx.HTTPError, RuntimeError, TimeoutError) as exc:
                 reason = _reason(exc)
                 rows[symbol] = dict(api=query["api"], status=reason)
-                stopped = stopped or reason
+                if not disabled:
+                    stopped = stopped or reason
     missing = [symbol for symbol, row in rows.items() if row["status"] != "OBSERVED"]
     result = dict(fund_code=book.code, period=day, cutoff=cutoff.isoformat(), rows=rows, missing=missing,
                   observed=len(rows) - len(missing), ready_for_recheck=not missing, stopped=stopped,
@@ -476,6 +490,7 @@ class ChipQuotes:
             if location_exists(pointer):
                 key = read(pointer)["check"]
             else:
+                check(tushare_access.is_free(query["api"]), "PAID_API_DISABLED")
                 check(location_exists(_latest(query)), "VERSION_CHANGED")
                 latest = read(_latest(query))
                 _unchanged(raw, _validate(latest, query, grant, self.clock())[0])
@@ -488,7 +503,9 @@ class ChipQuotes:
                     return _request(self.service.provider, query, grant, scope.owner_hash, deadline, self.clock,
                                     self.service.budget, code=self.code, since=self.clock())[1]
 
-                fresh = attempt(self.proofs, identity, grant, deadline, self.clock, refresh)
+                fresh = attempt(self.proofs, identity, grant, deadline, self.clock, refresh,
+                                provider=self.service.provider, before_attempt=partial(
+                                    _before_send, query, grant, scope.owner_hash, self.code, self.service.budget))
                 _unchanged(raw, _validate(fresh, query, grant, self.clock())[0])
                 published = stamp(item["received_at"])
                 proof = dict(**identity, status="UNCHANGED", purpose="PREDICTION", checked_at=stamp(self.clock()),
@@ -506,35 +523,39 @@ class ChipQuotes:
             return {**value, "check_sha256": key, "check_locator": key}, signed
 
     def consume(self, scope, task):
+        return self.consume_into(scope, task, self.conn, self._recheck)
+
+    def consume_into(self, scope, task, conn, recheck):
+        """共用持仓关系、首收、注册、授权、复核和签收。隔离时只换存储和查变收件位置。"""
         field, day = task["field"], task["required_date"]
         symbol = field.split(":")[1]
         query, _, item, raw, _ = self._context(scope, field, day)
         roster = self.roster(scope)
         link = _entity(symbol)
         disclosed = max(stamp(r["received_at"]) for r in roster["reports"].values())
-        index.add_relation(self.conn, domain=self.domain, subject="fund:" + self.code, related=link,
+        index.add_relation(conn, domain=self.domain, subject="fund:" + self.code, related=link,
                            kind="TARGET" if symbol == TARGET else "HOLDING", valid_from=roster["as_of"],
                            disclosed=disclosed, version=digest(roster))
         params = dict(provider=TS, domain=self.domain, resource=query["api"], entity=link, market="CN",
                       field=field, basis="PRICE", period=day, kind="QUOTE")
         parser = partial(self.parser, symbols=roster["symbols"]) if self.code == CODE else self.parser
-        version = index.register(self.conn, **params, raw=raw, checksum=item["sha256"], size=len(raw),
+        version = index.register(conn, **params, raw=raw, checksum=item["sha256"], size=len(raw),
                                  locator=digest(item), parser=self.codec[0], rule=self.codec[1],
                                  parse=parser, url=URL,
                                  happened_at=datetime.combine(date.fromisoformat(day), time(15), ZONE))
-        live = [v for v in index.candidates(self.conn, **params) if not repo.changed_inputs(self.conn, v)]
+        live = [v for v in index.candidates(conn, **params) if not repo.changed_inputs(conn, v)]
         check(live == [version], "AMBIGUOUS")
-        fact = repo.read_node(self.conn, version, "FACT")["data"]
+        fact = repo.read_node(conn, version, "FACT")["data"]
 
-        source = repo.read_node(self.conn, fact["source_version_id"], "SOURCE")["data"]
+        source = repo.read_node(conn, fact["source_version_id"], "SOURCE")["data"]
         self.authorize(scope, source, fact, "PREDICTION")
-        checked = self._recheck(scope, version, dict(source, source_id=fact["source_version_id"]))
+        checked = recheck(scope, version, dict(source, source_id=fact["source_version_id"]))
 
-        result = index.certify(self.conn, scope, version, domain=self.domain, purpose="PREDICTION",
+        result = index.certify(conn, scope, version, domain=self.domain, purpose="PREDICTION",
                                read_raw=self.raw, parsers={self.codec: parser}, authorize=self.authorize,
                                recheck=lambda *_: checked,
                                read_publication=self.service._publication, clock=self.clock())
-        ref, proof = index.inspect_use(self.conn, scope, result)
+        ref, proof = index.inspect_use(conn, scope, result)
         return _result(scope, ref, proof, item, query, raw)
 
 

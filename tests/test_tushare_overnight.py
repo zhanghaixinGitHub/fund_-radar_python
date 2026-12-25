@@ -31,6 +31,7 @@ def test_bounded_official_request(monkeypatch, case):
 
     original = httpx.Client
     monkeypatch.setattr(client.httpx, "Client", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(client, "reserve_free", lambda api, params: None)  # 只重放模拟响应，真实限制另测。
     if case == "success":
         assert b'"code":0' in client.fetch_spx(date(2026, 9, 10), date(2026, 9, 11))
     else:

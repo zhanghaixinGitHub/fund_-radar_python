@@ -195,7 +195,7 @@ def test_verified_dividend_does_not_hide_existing_conflict():
 
 
 @pytest.fixture
-def archive(tmp_path, monkeypatch):
+def archive(tmp_path, monkeypatch, historical_tushare):
     monkeypatch.setattr(source, "ROOT", tmp_path)
     monkeypatch.setattr(common, "ROOT", tmp_path)
     monkeypatch.setattr(source, "now", lambda: RECEIVED + timedelta(seconds=2))
@@ -251,7 +251,7 @@ def test_restart_uses_pinned_original_queries_without_redownload(archive):
     assert again["nav_missing"] == [str(PRIOR)]
 
 
-def test_provider_client_uses_original_request_with_receipt_and_no_token():
+def test_provider_client_uses_original_request_with_receipt_and_no_token(historical_tushare_http):
     requests = []
 
     def respond(request):

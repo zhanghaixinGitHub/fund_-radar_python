@@ -16,11 +16,13 @@ def main(argv=None):
     parser.parse_args(argv)
     code = 0
     try:
+        from app.services import fund_008888_preflight
         from app.services.fund_008888_rolling_recovery import after_close
 
         started = now()
         result = cycle()
         after_close(result, started)
+        fund_008888_preflight.after_close(result, started)
     except Busy:
         result = dict(status="BUSY", notify=False, message="008888 收盘巡检正在运行。")
     except (StorageStop, OSError):

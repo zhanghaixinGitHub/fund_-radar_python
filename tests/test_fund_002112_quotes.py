@@ -44,7 +44,7 @@ def case(tmp_path, monkeypatch):
     monkeypatch.setattr(exchange, "owner_id", lambda: state.owner)
     monkeypatch.setattr(exchange, "_holdings", lambda owner, code: {debon.CODE: True} if state.positive else {})
     monkeypatch.setattr(exchange, "now", lambda: state.at)
-    monkeypatch.setattr(exchange, "wait_for_tushare_slot", state.slots.append)
+    monkeypatch.setattr(exchange.tushare_access, "reserve_free", lambda api, params, rate: state.slots.append(rate))
     monkeypatch.setattr(account, "disclosed", lambda _: portfolio)
     monkeypatch.setattr(exchange, "get_settings", lambda: SimpleNamespace(
         tushare_api_url=exchange.URL, tushare_token=SimpleNamespace(get_secret_value=lambda: "test")))
@@ -54,7 +54,6 @@ def case(tmp_path, monkeypatch):
     monkeypatch.setattr(quotes, "get_settings", exchange.get_settings)
     monkeypatch.setattr(quotes, "initialize", lambda: {"maximum_provider_requests_per_command": 15})
     monkeypatch.setattr(quotes, "now", exchange.now)
-    monkeypatch.setattr(quotes, "time", SimpleNamespace(monotonic=lambda: 1, sleep=lambda _: None))
     common.save(root / "plan.json", {"maximum_provider_requests_per_command": 15})
 
     def response(request):

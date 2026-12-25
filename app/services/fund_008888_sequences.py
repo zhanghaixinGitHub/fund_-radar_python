@@ -288,6 +288,26 @@ def _local_points(row, symbol, days, grant, roster, scope, cutoff, as_of, points
         sources[day + ":" + symbol] = proof
 
 
+def _public_etf(row, days, scope, cutoff, as_of, points, sources):
+    from app.services import fund_008888_free_close as free
+
+    local = row["observations"]["local_check"]
+    for day in reversed(days[-5:]):
+        item, raw, grant, _ = free.first(TARGET, day, max(now(), as_of), scope["owner_hash"], cutoff=cutoff)
+        _check(grant["version"] == local["grant"])
+        locator = digest(item)
+        if day == days[-1]:
+            ref = row["observations"]["source"]
+            _check(row["evidence_sha256"] == ref["raw_sha256"] == item["sha256"]
+                   and row["evidence_ref"] == ref["raw_path"] == str(free.raw_path(item["sha256"]))
+                   and locator == local["first_receipt"] == ref["receipt"] and ref["url"] == item["url"]
+                   and item["received_at"] == ref["available_at"] == ref["received_at"]
+                   and _time(item["received_at"]) < cutoff <= _time(row["attempted_at"]) <= as_of)
+        points[day, TARGET] = free.public.parse(free.request(TARGET, day), raw)
+        sources[day + ":" + TARGET] = dict(sha256=item["sha256"], received_at=item["received_at"],
+                                          receipt=locator, source_code=item["source_code"])
+
+
 def _series(directory, identity, days, cutoff, as_of, sources, *, local=None):
     holdings = _holdings(directory, cutoff, as_of)
     _check(holdings["basis"] == "DISCLOSED_ONLY" and holdings["target"] == "159995"
@@ -327,6 +347,9 @@ def _series(directory, identity, days, cutoff, as_of, sources, *, local=None):
         try:
             symbol = row["field"].split(":")[1]
             if symbol not in roster["symbols"]:
+                continue
+            if local and symbol == TARGET and row["observations"]["source"]["url"] != quotes.URL:
+                _public_etf(row, days, scope, cutoff, as_of, points, sources)
                 continue
             query = quotes._query(symbol, days[-1], roster["symbols"])
             api = query["api"]

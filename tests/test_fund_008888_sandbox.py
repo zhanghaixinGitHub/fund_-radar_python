@@ -8,8 +8,8 @@ from app.commands import fund_008888_sandbox as cli
 from app.commands.fund_prediction_v2_sources import _reference_dates
 from app.services import fund_008888_sandbox_identity as identity
 from app.services import fund_008888_sandbox_run as flow
-from app.services import fund_008888_sandbox_sources as sources
 from app.services.direction_1d_protocol import digest
+from tests import fund_008888_legacy_index as legacy
 
 DAY = "2026-12-21"
 START = datetime.fromisoformat(DAY + "T17:30:00+08:00")
@@ -64,15 +64,15 @@ def test_reference_is_never_an_official_date(code, horizon, status, end, convert
 
 
 def test_project_profile_is_the_basis_not_an_old_daily_receipt(monkeypatch):
-    monkeypatch.setattr(sources.indices, "reference", lambda *_: pytest.fail("旧日批"))
-    for symbol in sources.daily.INDICES:
-        relation = sources._index_basis(symbol)
+    monkeypatch.setattr(legacy.indices, "reference", lambda *_: pytest.fail("旧日批"))
+    for symbol in legacy.daily.INDICES:
+        relation = legacy._index_basis(symbol)
         assert relation["subject"] == "fund:008888" and relation["related"] == "index:" + symbol
     with pytest.raises(ValueError):
-        sources._index_basis("000171.SH")
-    monkeypatch.setattr(sources, "profiles", lambda: {"008888": {"typo": True}})
+        legacy._index_basis("000171.SH")
+    monkeypatch.setattr(legacy, "profiles", lambda: {"008888": {"typo": True}})
     with pytest.raises(ValueError):
-        sources._index_basis("000300.SH")
+        legacy._index_basis("000300.SH")
 
 
 def test_verify_never_calls_a_model_and_failures_cannot_retry(monkeypatch, tmp_path):

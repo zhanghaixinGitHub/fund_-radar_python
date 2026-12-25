@@ -309,23 +309,43 @@ def test_t11_december_15_clues_only_promote_when_fully_proven(case, monkeypatch,
         assert reason(left) == "LATE" and len(case.calls) == 1
 
 
-def test_real_provider_rechecks_minutes_old_quote_with_mock_transport(case, monkeypatch):
-    case.time = datetime.fromisoformat(CUTOFF) - timedelta(minutes=1)
-    first = stage(case)
+def _isolated_index_provider(case, monkeypatch, transport):
+    """按历史指数规则验证真实解析和重试，强制走内存传输。"""
+    client = httpx.Client
+    monkeypatch.setattr(quotes.httpx, "Client", lambda **kw: client(transport=transport, **kw))
+    monkeypatch.setattr(quotes.tushare_access, "require_free", lambda *_: None)
+    monkeypatch.setattr(quotes.tushare_access, "reserve_free", lambda *_: None)
     real = quotes.Provider.__new__(quotes.Provider)
-    real.source, real.limit, real.count, real.last = case.grant, 2, 0, 0
+    real.source, real.limit, real.count, real.before_send = case.grant, 2, 0, None
     cfg = SimpleNamespace(tushare_api_url=receipts.URL,
                           tushare_token=SimpleNamespace(get_secret_value=lambda: "isolated"))
     monkeypatch.setattr(quotes, "get_settings", lambda: cfg)
     monkeypatch.setattr(quotes, "now", lambda: case.time)
+    return real
+
+
+def test_real_provider_rechecks_minutes_old_quote_with_mock_transport(case, monkeypatch):
+    case.time = datetime.fromisoformat(CUTOFF) - timedelta(minutes=1)
+    first = stage(case)
     payload = json.loads(receipts.original(receipts.receipt(first["locator"])))
     payload["request_id"] = "isolated-recheck"
-    client = httpx.Client
     transport = httpx.MockTransport(lambda r: httpx.Response(200, request=r, json=payload))
-    monkeypatch.setattr(quotes.httpx, "Client", lambda **kw: client(transport=transport, **kw))
+    real = _isolated_index_provider(case, monkeypatch, transport)
     case.source.provider = real
     assert consume(case, scope())["status"] == "REUSED_VERIFIED" and real.count == 1
     assert consume(case, scope("008888"))["status"] == "REUSED_VERIFIED" and real.count == 1
+
+
+def test_real_provider_disabled_index_recheck_keeps_unverified_gap(case, monkeypatch):
+    stage(case)
+    real = quotes.Provider.__new__(quotes.Provider)
+    real.source, real.limit, real.count, real.before_send = case.grant, 2, 0, None
+    monkeypatch.setattr(quotes, "now", lambda: case.time)
+    monkeypatch.setattr(quotes.httpx, "Client", lambda **kw: pytest.fail("不应发包"))
+    case.source.provider = real
+    result = consume(case, scope("008888"))
+    assert result["status"] == "ACCESS_REQUIRED" and reason(result) == "PAID_API_DISABLED"
+    assert not real.count and "evidence_index_ref" not in result
 
 
 def test_recheck_lost_rights_during_provider_call_never_pins_or_uses(case):
@@ -355,13 +375,6 @@ def test_real_provider_empty_or_rate_limit_shared_and_recovered_once(run, case, 
                     expires_at=(EARLY + timedelta(days=7)).isoformat())
         save(quotes.ROOT / "quote-receipt-versions" / (digest(item) + ".json"), item)
         save(latest, item)
-    real = quotes.Provider.__new__(quotes.Provider)
-    real.source, real.limit, real.count, real.last = case.grant, 2, 0, 0
-    case.provider = real
-    cfg = SimpleNamespace(tushare_api_url=receipts.URL,
-                          tushare_token=SimpleNamespace(get_secret_value=lambda: "isolated"))
-    monkeypatch.setattr(quotes, "get_settings", lambda: cfg)
-    monkeypatch.setattr(quotes, "now", lambda: case.time)
 
     def response(request):
         if initial == "429" and real.count == 1:
@@ -370,16 +383,13 @@ def test_real_provider_empty_or_rate_limit_shared_and_recovered_once(run, case, 
             payload["data"]["items"] = [[SYMBOL, "20261216", 101, 100, 1, 400]]
         return httpx.Response(200, request=request, json=payload)
 
-    client = httpx.Client
-    transport = httpx.MockTransport(response)
-    monkeypatch.setattr(quotes.httpx, "Client", lambda **kw: client(transport=transport, **kw))
+    real = case.provider = _isolated_index_provider(case, monkeypatch, httpx.MockTransport(response))
     first = run(symbol=SYMBOL)
     assert first["status"] == "PENDING" and first["retry_at"] == (EARLY + timedelta(hours=1)).isoformat()
     assert first["items"][0]["checks"] == dict.fromkeys(case.held, "RATE_LIMITED" if initial == "429" else "EMPTY")
     assert latest.exists() == (initial == "legacy_empty") and not (case.directory / "first").exists()
     assert run(symbol=SYMBOL) == first and real.count == 1
     case.time += timedelta(hours=1)
-    real.last = 0
     second = run(symbol=SYMBOL)
     assert second["status"] == "OBSERVED" and run(symbol=SYMBOL) == second and real.count == 2
     assert latest.exists() and len(list((case.directory / "first").glob("*.json"))) == 1

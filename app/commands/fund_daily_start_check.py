@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import sleep
 
+from app.core.service_version import verify_running_services
 from app.services.direction_1d_protocol import digest
 from app.services.fund_daily_budget import runtime_deadline
 from app.services.fund_daily_commander import identity
@@ -130,6 +131,8 @@ def inspect_start(code):
             raise ValueError("DAILY_START_ORIGINAL_STATE_MISMATCH")
     result = {"run_dir": str(directory), "initialize": not initialized, "day": day,
               "no_position": initialized and state["status"] == "NO_POSITIVE_POSITION"}
+    if code == "008888":
+        result["service_versions"] = verify_running_services()
     if code == "008888" and not initialized:
         result["prior"] = _prior(root, code, at)
         if at.date() >= JOINT_FROM:

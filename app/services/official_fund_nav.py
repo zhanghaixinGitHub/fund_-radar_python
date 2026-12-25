@@ -4,6 +4,7 @@ import json
 import time
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -142,25 +143,28 @@ def sync_official_nav(code: str, start: date, end: date) -> dict | None:
     source_id, rate, *_ = grant
     last_request = None
 
-    def check_retry(_request):
+    def check_request(_request):
         nonlocal last_request
         if last_request is not None:
-            # 下载器可能重试。等待期间不持有数据库连接，重试前重新核权。
+            # 后续页和重试均限速、重验授权。等待期间不持有数据库连接。
             time.sleep(max(0, 60 / rate - (time.monotonic() - last_request)))
             with Session(engine) as session:
                 if _official_grant(session) != grant:
                     raise PermissionError("OFFICIAL_NAV_GRANT_CHANGED")
         last_request = time.monotonic()
 
+    page_hashes = []
     with client() as http:
-        http.event_hooks["request"].append(check_retry)
-        raw, receipt = fetch(
-            http,
-            NAV_URL,
-            params={"fundcode": code, "from": str(start), "to": str(end), "pages": "1-100"},
-            reuse=False,
-        )
-    records = official_nav_records(raw, cutoff=end)
+        http.event_hooks["request"].append(check_request)
+
+        def get_page(params):
+            raw, receipt = fetch(http, NAV_URL, params=params, reuse=False)
+            if sha256(raw).hexdigest() != receipt["sha256"]:
+                raise RuntimeError("OFFICIAL_NAV_RECEIPT_CHANGED")
+            page_hashes.append(receipt["sha256"])
+            return raw
+
+        records = official_nav_pages(code, start, end, get_page)
     with Session(engine) as session, session.begin():
         if _official_grant(session, lock=True) != grant:
             raise PermissionError("OFFICIAL_NAV_GRANT_CHANGED")
@@ -190,5 +194,6 @@ def sync_official_nav(code: str, start: date, end: date) -> dict | None:
         "updated_count": stats.updated_count,
         "skipped_count": stats.skipped_count,
         "latest_nav_date": max((record.nav_date for record in records), default=None),
-        "receipt_sha256": receipt["sha256"],
+        "receipt_sha256": page_hashes[0] if len(page_hashes) == 1 else None,
+        "page_sha256s": page_hashes,
     }

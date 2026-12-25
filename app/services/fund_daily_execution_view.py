@@ -173,12 +173,19 @@ def markdown(r):
         action = "沿用库内" if refresh["nav_reused"] else "已读回"
         sync = f"部分完成。{action} {refresh['nav_date_count']} 个净值日的记录，未发现缺日或冲突"
         dividend = "待核。分红接口返回空表，无法据此认定没有分红"
+        if review := refresh.get("eid_review"):
+            dividend = "待核。证监会平台已查主码和 C 类，未命中分红公告，无法据此认定全期没有分红"
+            if review.get("reports_through"):
+                dividend += "。定期报告明确未分配的期间截至 " + review["reports_through"]
     lines.extend(["", f"同步回执　{sync}。库内最新净值日期 {refresh.get('latest_nav_date') or '待核'}。"
                   "最新一期是否应当公布仍按估值日历核实。",
                   "", f"分红　{dividend}。最近核验时刻 {_time(refresh.get('dividends_verified_at'))}。"])
     saved = r.get("saved_period_count")
     verified = r.get("verified_periods")
     advice = "已读回" if r.get("advice_readback") else "已保存，待验收" if r.get("advice_saved") else "待核"
+    separate = r.get("forecast_readback") or {}
+    if separate.get("advice_body") and r.get("advice_saved") and not r.get("advice_readback"):
+        advice = "正文已读回，账户待核，建议未通过验收" if separate.get("position_pending") else "正文已读回，待验收"
     lines.extend(["", f"预测已保存 {saved if saved is not None else '待核'}/4，"
                   f"同批正式读回 {len(verified) if verified is not None else '待核'}/4。买卖建议{advice}。",
                   "", f"专项验收{_verdict(r.get('special_checks'))}。整轮业务读回{_verdict(r.get('live_verified'))}。"])

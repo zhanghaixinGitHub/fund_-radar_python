@@ -20,6 +20,7 @@ def when(seconds):
 
 @pytest.fixture
 def sample(tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop.start, "DAY", AT.date())
     monkeypatch.setattr(desktop, "now", lambda: AT + timedelta(seconds=250))
     monkeypatch.setattr(flow, "now", desktop.now)
     monkeypatch.setattr(joint, "question", lambda context: "joint-" + context["batch"])

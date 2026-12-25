@@ -32,12 +32,12 @@ def candidate(task):
         field in FIELDS or bool(re.fullmatch(r"CLOSE:(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ)", field)))
 
 
-def _source(item, kind, values=None):
+def _source(item, kind, values=None, *, path=None):
     checksum = item["sha256"]
     seen = item["received_at"]
     # 查询收件时刻只能证明最迟已可见，不能把 15 点收盘或接口公告日当作精确发布时间。
-    doc = dict(id="local-" + item["api"] + ":" + checksum, kind=kind, url=chip.URL,
-               raw_path=str(path_for(checksum)), raw_sha256=checksum, source_hash=checksum,
+    doc = dict(id="local-" + item["api"] + ":" + checksum, kind=kind, url=item["url"] if path else chip.URL,
+               raw_path=str(path or path_for(checksum)), raw_sha256=checksum, source_hash=checksum,
                receipt=digest(item), available_at=seen, received_at=seen, visibility_basis="RECEIVED_BY")
     if values is not None:
         body = canonical(values)
@@ -73,12 +73,19 @@ def _security(conn, proofs, symbol, day, cutoff, current, owner, roster):
     return item, raw, grant, latest, None
 
 
-def _close(record, symbol, day):
+def _close(record, symbol, day, *, public_query=None):
     item, raw, grant, latest, comparison = record
     check(stamp(item["received_at"]) <= stamp(latest["received_at"]), "VERSION_CHANGED")
-    values = chip.quote_row(json.loads(raw), symbol, day, item["api"])
+    if public_query:
+        from app.services import fund_008888_free_close as free
+
+        values = free.public.parse(public_query, raw)
+        path = free.raw_path(item["sha256"])
+    else:
+        values = chip.quote_row(json.loads(raw), symbol, day, item["api"])
+        path = None
     check(values["amount"] is not None, "UNVERIFIED")
-    source = _source(item, "MARKET_DATA", values)
+    source = _source(item, "MARKET_DATA", values, path=path)
     source["id"] = f"reference-quote:{symbol}:{item['sha256']}"
     quote = dict(source_ref=source["id"], date=day, symbol=symbol, close=values["close"],
                  previous_close=values["pre_close"], change_pct=values["pct_chg"],
@@ -88,8 +95,9 @@ def _close(record, symbol, day):
     local = dict(first_receipt=digest(item), latest_sha256=latest["sha256"], grant=grant["version"],
                  method=comparison["method"] if comparison else "SAME_CONTENT", remote_recheck=False)
     evidence = dict(quote=quote, source={k: v for k, v in source.items() if k != "body"}, local_check=local)
-    return dict(status="REUSED_VERIFIED", attempted_source=chip.URL, next_source=chip.URL,
-                summary=f"{symbol} {day} 收盘 {values['close']}，已核单日首收原件、授权和本地最新登记。",
+    receipt_text = "官网收盘仅本机核验" if public_query else f"收盘 {values['close']}"
+    return dict(status="REUSED_VERIFIED", attempted_source=source["url"], next_source=source["url"],
+                summary=f"{symbol} {day} {receipt_text}，已核单日首收原件、授权和本地最新登记。",
                 observations=evidence, public_sources=[source], evidence_ref=source["raw_path"],
                 evidence_sha256=item["sha256"])
 
@@ -157,6 +165,7 @@ def _target(task, scope, day, cutoff, rows):
     benchmark = index["observations"]["quote"]
     components, direct_docs = _daily(ctx, cutoff, day, quote)
     values, sources = {}, [etf["public_sources"][0], index["public_sources"][0]]
+    local_price = sources[0]["url"] != chip.URL
     for api in ("fund_basic", "fund_daily", "fund_nav", "fund_share"):
         try:
             values[api], source = _series(ctx, api, cutoff)
@@ -168,7 +177,8 @@ def _target(task, scope, day, cutoff, rows):
                         public_sources=sources[:2] + direct_docs,
                         observations=dict(day=day, symbol=chip.TARGET, quote=quote, index_quote=benchmark,
                                           independent=components, missing_series=api, reason=chip._reason(exc)),
-                        summary=f"159995 {day} 场内收盘 {quote['close']}。{_daily_summary(components)}"
+                        summary=(f"159995 {day} 官网收盘仅本机核验。" if local_price else
+                                 f"159995 {day} 场内收盘 {quote['close']}。") + _daily_summary(components) +
                                 "区间资料未核齐，不据此确认份额变动或跟踪偏离。")
         sources.append(source)
     market.compare_daily(components, values)
@@ -204,9 +214,11 @@ def _target(task, scope, day, cutoff, rows):
                         limits="仅按本次登记比较净值与价格指数的单日涨幅。区间资料不能补签单日首收或证明实际现金流。")
     basis = "单日回执已核" if "premium_pct" in components else "区间观察"
     relation = "当前登记同基准" if identity["current_match"] else "当前基准仍待核"
+    price_text = (f"单位净值 {unit}，官网收盘及折溢价仅本机核验" if local_price else
+                  f"收盘 {quote['close']}，单位净值 {unit}，折溢价 {premium:.6f}%")
     return dict(status="REVIEW_REQUIRED", attempted_source=chip.URL, public_sources=sources,
                 next_source=task["next_source"], observations=observations,
-                summary=f"159995 {day} 收盘 {quote['close']}，单位净值 {unit}，折溢价 {premium:.6f}%（{basis}）。"
+                summary=f"159995 {day} {price_text}（{basis}）。"
                         f"区间原件显示当日份额变动 {delta} 万份。{_daily_summary(components)}"
                         f"{relation}，组合项正式签收仍待核。")
 
@@ -220,6 +232,9 @@ def _pending(task, error):
 
 def collect(directory, state, tasks, *, guard):
     """只读当轮签收候选。不访问旧轮清单或派工记录，不创建事实索引或查变回执。"""
+    from app.services import fund_008888_free_close as free
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
     selected = [task for task in tasks if candidate(task)]
     if not selected:
         return {}
@@ -261,8 +276,16 @@ def collect(directory, state, tasks, *, guard):
         conn, current = session.connection(), chip.now()
         for symbol, task in requests.items():
             guard()
+            public_query = None
             try:
                 check(profile["market_references"][symbol] == chip.URL, "WRONG_BASIS")
+                if state.get("quote_policy") == QUOTE_POLICY and symbol in free.public.SOURCES:
+                    public_query = free.request(symbol, day)
+                    if symbol == chip.TARGET:
+                        check(roster and symbol in roster["symbols"], "VERSION_CHANGED")
+                    item, raw, grant, _ = free.first(symbol, day, current, scope.owner_hash, cutoff=cutoff)
+                    rows[symbol] = _close((item, raw, grant, item, None), symbol, day, public_query=public_query)
+                    continue
                 if symbol in daily.INDICES:
                     record = _index(conn, proofs, symbol, day, cutoff, current)
                 else:
@@ -271,6 +294,12 @@ def collect(directory, state, tasks, *, guard):
                 rows[symbol] = _close(record, symbol, day)
             except chip.INVALID as exc:
                 rows[symbol] = _pending(dict(task, field="CLOSE:" + symbol, next_source=chip.URL), exc)
+                if public_query:
+                    row = rows[symbol]
+                    row.update(attempted_source=public_query["url"], next_source=public_query["url"])
+                    row["observations"].update(source_code=public_query["source_code"], gap_effect="BLOCK")
+                    if row["observations"]["reason"] in free.DENIED:
+                        row["status"] = "ACCESS_REQUIRED"
     for task in selected:
         key = task_key(task)
         if key in results:

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from app.integrations import tushare_access
 from app.services.direction_1d_protocol import ZONE, digest
 from app.services.fund_exposure_common import PROJECT, now
 from app.services.simulation_recovery_ledger import _owner, read_ledger
@@ -108,6 +109,9 @@ def _due(item, at, required):
         return True
     if result["status"] in {"BUSY", "WORKING"}:
         return True
+    # 停用的付费接口不会在本档重试。官网尚未公布净值时仍保留原限次补取。
+    if result["dividend_status"] == "PAID_API_DISABLED" and result["nav_status"] in {"SUCCEEDED", "PAID_API_DISABLED"}:
+        return False
     # 空事件表没有变成新证据之前，不在每次巡检时重抓。
     if result["nav_status"] == "SUCCEEDED" and result["dividend_status"] in {"VERIFIED", "EMPTY_UNRESOLVED"}:
         return False
@@ -147,7 +151,7 @@ def _guard(owner_hash, start, root):
     return budget
 
 
-def _refresh(state, ledger, root, budget, sync):
+def _refresh(state, ledger, root, budget, sync, *, eid_interval=None):
     book = state["funds"]
     at = now()
     needed = _required(ledger, at)
@@ -155,6 +159,7 @@ def _refresh(state, ledger, root, budget, sync):
     queue = sorted(ledger["codes"], key=lambda c: (book.get(c, {}).get("at", ""), c))
     selected = [code for code in queue if _due(book.get(code), at, needed[code])]
     completed, requests, written = [], 0, 0
+    run = dict(attempted=completed)
     for code in selected:
         budget()
         old = book.get(code, {})
@@ -181,13 +186,18 @@ def _refresh(state, ledger, root, budget, sync):
         item["result"] = result
         item["gaps"] = sorted((missing - set(result.get("read_back_dates", [])))
                               | set(result.get("nav_missing", [])) | set(result.get("nav_conflicts", [])))
-        _save(root / "state.json", state)
         requests = None if requests is None or result.get("network_requests") is None else (
             requests + result["network_requests"]
         )
         completed.append(code)
         written += len(result.get("written_dates", []))
-    return dict(attempted=completed, network_requests=requests, written_dates_count=written)
+        if code == "008888" and eid_interval:
+            # 当只基金返回即检查。避免后续基金耗尽预算导致本次更正/冲突未撤证。
+            run["network_requests"] = requests
+            eid_interval(state, ledger, run, budget)
+            requests = run["network_requests"]
+        _save(root / "state.json", state)
+    return dict(run, network_requests=requests, written_dates_count=written)
 
 
 def _alerts(ledger, state, at):
@@ -257,7 +267,16 @@ def _report(ledger, state, run, alerts, notification):
     counts = ledger["counts"]
     pending = Counter()
     intervals = {code: state["funds"][code]["interval"] for code in results
-                 if state["funds"][code].get("interval", {}).get("status") == "VERIFIED"}
+                 if state["funds"][code].get("interval", {}).get("status") == "VERIFIED"
+                 and state["funds"][code]["interval"].get("end")
+                 and state["funds"][code]["interval"]["end"] == (
+                     results[code].get("latest_nav_date") or max(results[code].get("read_back_dates", []), default=None)
+                 )}
+    if intervals.get("008888", {}).get("basis") == "CSRC_EID_008888_INTERVAL_V1":
+        from app.services.simulation_dividend_eid import current_pointer
+
+        if not current_pointer(intervals["008888"]):
+            del intervals["008888"]
     waiting = Counter()
     for order in ledger["pending_orders"]:
         pending[order["fund_code"]] += order["count"]
@@ -316,7 +335,8 @@ def _report(ledger, state, run, alerts, notification):
                   "|---|---|---|---|---|---|---:|"])
     names = dict(SUCCEEDED="齐备", VERIFIED="通过", EMPTY_UNRESOLVED="空表待核", WAITING="来源待查",
                  FAILED="待重试", BUSY="同步中", PARTIAL="有缺项", UNKNOWN="待查", WORKING="核对中",
-                 DIVIDEND_CONFLICT="分红冲突", NO_PERMISSION="未获授权", TRANSPORT_FAILED="来源暂不可用")
+                 DIVIDEND_CONFLICT="分红冲突", NO_PERMISSION="未获授权", TRANSPORT_FAILED="来源暂不可用",
+                 PAID_API_DISABLED="付费接口已停用")
     for code in ledger["codes"]:
         r = results.get(code, {})
         stamp = state["funds"].get(code, {}).get("at", "")[:16].replace("T", " ")
@@ -347,8 +367,14 @@ def run_cycle(root=ROOT, *, sync=None, notify=_notify):
             state = {"owner_hash": ledger["owner_hash"], "funds": {}}
         budget = _guard(ledger["owner_hash"], start, root)
         try:
-            run = _refresh(state, ledger, root, budget, sync)
-            if reconcile:
+            use_original = reconcile and tushare_access.is_free("fund_div") and tushare_access.is_free("fund_nav")
+            eid_interval = None
+            if reconcile and not use_original and "008888" in ledger["codes"]:
+                from app.services.simulation_dividend_eid import after_sync
+
+                eid_interval = after_sync
+            run = _refresh(state, ledger, root, budget, sync, eid_interval=eid_interval)
+            if use_original:
                 report = reconcile(state, ledger, budget=budget)
                 run["intervals_checked"] = report["checked"]
                 if run["network_requests"] is not None:

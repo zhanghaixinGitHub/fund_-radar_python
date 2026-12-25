@@ -94,6 +94,8 @@ def test_scheduled_label_read_never_submits_missing_nav_job(monkeypatch):
     from app.services import direction_1d_jobs as jobs
 
     body = {
+        "task_key": "LABEL:002112:20260915",
+        "input_snapshot_id": str(uuid4()),
         "target_nav_date": "2026-09-15",
         "base_nav_date": "2026-09-14",
         "fund_code": "002112",
@@ -111,7 +113,9 @@ def test_scheduled_label_read_never_submits_missing_nav_job(monkeypatch):
     )
     monkeypatch.setattr(inference.repo, "clock", lambda: datetime(2026, 9, 16, tzinfo=UTC))
     connection = MagicMock()
-    connection.execution_options.return_value = nullcontext(connection)
+    connection.__enter__.return_value = connection
+    connection.invalidated = False
+    connection.execution_options.return_value = connection
     connection.begin.return_value = nullcontext()
     monkeypatch.setattr(inference, "get_engine", lambda: SimpleNamespace(connect=lambda: connection))
     monkeypatch.setattr(inference.repo, "source", lambda _: {"source_id": uuid4()})

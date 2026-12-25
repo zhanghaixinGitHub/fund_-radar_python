@@ -9,6 +9,7 @@ from hashlib import sha256
 
 import httpx
 
+from app.integrations import tushare_access
 from app.integrations.dbfund_supplement import NAV_URL, client, fetch
 from app.integrations.tushare import (
     TushareIntegrationError,
@@ -17,6 +18,7 @@ from app.integrations.tushare import (
     _to_fund_nav,
 )
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE as TS
+from app.services import fund_008888_eid as eid
 from app.services.direction_1d_protocol import digest
 from app.services.fund_exposure_common import ROOT, blob, now, read, save
 from app.services.material_content import location_exists, source_bytes
@@ -31,6 +33,7 @@ from app.services.tushare_fund_sync import (
 )
 
 FIELDS = MARKET_PAGE_FIELDS
+PAID_DISABLED = "PAID_API_DISABLED"
 
 
 class SourceIssue(Exception):
@@ -65,6 +68,10 @@ class Transport:
                 if self.verify_grant is not None and self.verify_grant(grant, api) is not True:
                     raise SourceIssue("GRANT_CHANGED")
 
+            if grant.source == eid.SOURCE:
+                if self.verify_grant is None:
+                    raise SourceIssue("NO_PERMISSION")
+                return eid.download(grant, api, params, check_grant)
             if grant.source == OFFICIAL:
                 def before_request(_request):
                     if self.last_official is not None:
@@ -80,6 +87,8 @@ class Transport:
                 if sha256(raw).hexdigest() != receipt["sha256"]:
                     raise RuntimeError("OFFICIAL_NAV_RECEIPT_CHANGED")
                 return raw, 200, datetime.fromisoformat(receipt["received_at"])
+            if grant.source != TS or not tushare_access.is_free(api):
+                raise SourceIssue(PAID_DISABLED)
             if self.service is None:
                 self.service = TushareFundSyncService()
             result = self.service.read_market_page(api, params, rate=min(grant.rate, 200), before_request=check_grant)
@@ -115,12 +124,18 @@ class Pages:
         if (not grant or grant.source != source or api not in grant.apis or grant.rate <= 0
                 or grant.retention <= 0 or grant.verified.tzinfo is None or grant.verified > now()):
             raise SourceIssue("NO_PERMISSION")
+        if source == eid.SOURCE and (grant.verified > self.cutoff or api not in eid.APIS):
+            raise SourceIssue("NO_PERMISSION")
         query = {"source": source, "api": api, "params": params, "cutoff": self.cutoff.isoformat(),
-                 "fields": FIELDS[api] if source == TS else NAV_URL, "authorization": grant.fingerprint}
+                 "fields": FIELDS[api] if source == TS else eid.APIS[api] if source == eid.SOURCE else NAV_URL,
+                 "authorization": grant.fingerprint}
         key = digest(query)
         path = self.root / (key + ".json")
         reused = location_exists(path)
         if not reused:
+            # 仅拦新请求。相同授权、截点、参数的凭据仍按原流程核原件、哈希和保留期。
+            if source == TS and not tushare_access.is_free(api):
+                raise SourceIssue(PAID_DISABLED)
             raw, status, at = self.transport(grant, api, params)
             if at.tzinfo is None or not grant.verified <= at <= now():
                 raise RuntimeError("NAV_RECEIPT_TIME_INVALID")
@@ -193,6 +208,8 @@ def _ts_rows(pages, api, params, *, limit=100):
 
 def fetch_nav(pages, source, symbol, start, end):
     code = symbol.split(".")[0]
+    if source == eid.SOURCE:
+        return eid.fetch_nav(pages, symbol, start, end)
     if source == OFFICIAL:
         try:
             return official_nav_pages(code, start, end, lambda args: pages.get(OFFICIAL, "fund_nav", args))

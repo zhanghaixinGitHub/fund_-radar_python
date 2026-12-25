@@ -17,10 +17,10 @@ from app.commands.fund_daily_f01_qualification import UNITS, WINDOW, sample_swit
 from app.commands.fund_daily_publisher_review import compare
 from app.core.config import get_settings
 from app.db.session import get_nav_preview_engine
+from app.integrations import tushare_access
 from app.integrations.dbfund_supplement import NAV_URL, PRODUCT
 from app.integrations.fund_pilot_markets import CHIPS, index_quotes
 from app.integrations.fund_publisher_samples import PAGES, csindex_000171, publisher_nav
-from app.integrations.source_request_budget import wait_for_tushare_slot
 from app.models.fund import SourceRegistry
 from app.repositories.fund_sync import TUSHARE_AUTHORIZED_API_NAMES as APIS
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE as TS
@@ -98,11 +98,20 @@ def grant(row, code, at):
             "allowed_use": "本机基金雷达，限登记接口和用途。保留天数不代表许可截止日期。"}
 
 
-def bounded(http, url, deadline, *, payload=None, params=None, referer=None):
+def bounded(http, url, deadline, *, payload=None, params=None, referer=None, rate=45):
     cap = probe.LIMIT_BYTES if payload else LIMIT
     method = "POST" if payload else "GET"
     if time.monotonic() >= deadline:
         return {"status": "BUDGET_REACHED"}, None
+    if payload:
+        if url != probe.API:
+            return {"status": "NO_PERMISSION"}, None
+        try:
+            tushare_access.reserve_free(payload["api_name"], payload["params"], min(45, rate))
+        except tushare_access.TushareAccessDenied as error:
+            return {"status": str(error)}, None
+        if time.monotonic() >= deadline:
+            return {"status": "BUDGET_REACHED"}, None
     record = {"started_at": now().isoformat()}
     try:
         with http.stream(method, url, json=payload, params=params,
@@ -221,8 +230,7 @@ def collect(grants, live, settings, http):
             row["status"] = halted or "BUDGET_REACHED"
         else:
             try:
-                wait_for_tushare_slot(min(45, authority["rate_per_minute"]))
-                response, raw = bounded(http, probe.API, deadline, payload={
+                response, raw = bounded(http, probe.API, deadline, rate=authority["rate_per_minute"], payload={
                     "api_name": case.api, "fields": case.fields, "params": case.params(), "token": token})
                 row.update(response)
                 if raw is not None:
@@ -431,8 +439,8 @@ def follow_up():
             payload = {"api_name": case.api, "params": case.params(), "fields": case.fields}
             if market:
                 payload["params"]["market"] = market
-            wait_for_tushare_slot(min(grant_ts["rate_per_minute"], 45))
-            response, raw = bounded(http, probe.API, start + 35, payload=dict(payload, token=token))
+            response, raw = bounded(http, probe.API, start + 35, payload=dict(payload, token=token),
+                                    rate=grant_ts["rate_per_minute"])
             items[key] = {**response, **payload, "request_sha256_without_credentials": digest(payload)}
             if raw is not None:
                 items[key].update(detail(case, raw, old, market))
@@ -546,8 +554,8 @@ def cross_check():
     deadline = time.monotonic() + 22
     with httpx.Client(timeout=httpx.Timeout(5.0, connect=3.0), follow_redirects=False) as http:
         for query in queries:
-            wait_for_tushare_slot(min(authority["rate_per_minute"], 45))
-            response, raw = bounded(http, probe.API, deadline, payload=dict(query, token=token))
+            response, raw = bounded(http, probe.API, deadline, payload=dict(query, token=token),
+                                    rate=authority["rate_per_minute"])
             key = query["api_name"]
             item = {**response, **query, "request_sha256_without_credentials": digest(query)}
             samples[key] = item

@@ -1,4 +1,4 @@
-"""已签收的本机收盘价要进入预测，另走原有的当批授权查变。离线演练不调用取件入口。"""
+"""原派发和桌面演练均在写主清单前查变，凭据随主清单签收。"""
 
 from datetime import datetime
 
@@ -13,6 +13,8 @@ from app.services.fund_f03_preparation import scope_of
 from app.services.fund_f03_sources import CONFLICT, DENIED, INVALID, TEMPORARY
 from app.services.fund_ready_runtime import BINDING, REV, ReadyPreparation
 from app.services.fund_ready_sources import ReadySources
+
+QUOTE_POLICY = "LIVE_FREE_ONLY_V1"
 
 
 def _require(ok):
@@ -38,52 +40,80 @@ def _compare(key, before, after, result):
 def enroll(directory, state, tasks, found, guard):
     selected = [t for t in tasks if t["field"].startswith("CLOSE:")
                 and found.get(task_key(t), {}).get("status") in VERIFIED_SOURCE_RESULTS]
-    if not selected:
-        return found
     from app.services.fund_daily_scope import single_run_name
 
     scope = scope_of(state)
     cutoff = datetime.fromisoformat(scope.cutoff)
     runtime = state["research_runtime"]
-    _require(directory == PROJECT / ".local-runs" / single_run_name(cutoff, prices.chip.CODE)
-             and runtime["version"] == BINDING and runtime["schema"] == REV
+    _require(runtime["version"] == BINDING and runtime["schema"] == REV
              and runtime["binding"] == digest([scope.keys(), state["window"]]))
+    if state.get("sandbox_008888"):
+        from app.services.fund_008888_sandbox_sources import isolated_consumer
+
+        _require(state.get("quote_policy") == QUOTE_POLICY)
+        with isolated_consumer(directory, state, guard) as consumer:
+            return _enroll(directory, state, selected, found, guard, consumer)
+    _require(directory == PROJECT / ".local-runs" / single_run_name(cutoff, prices.chip.CODE))
+    if not selected:
+        return found
     guard()
     service = ReadyPreparation(directory)
     service.guard = guard
-    checks = {}
     try:
         service.open(scope)
         consumer = service._sources(scope)
-        for task in selected:
-            guard()
-            _require(consumer.supports(prices.chip.CODE, task["field"]))
-            checks[task_key(task)] = consumer.consume(task, scope=scope)
+        return _enroll(directory, state, selected, found, guard, consumer)
     finally:
         service.close()
+
+
+def _enroll(directory, state, selected, found, guard, consumer):
+    scope = scope_of(state)
+    if state.get("quote_policy") == QUOTE_POLICY:
+        from app.services import fund_008888_free_close as free
+
+        for task in selected:
+            symbol = task["field"][6:]
+            if symbol in free.public.SOURCES:
+                query = free.request(symbol, task["required_date"])
+                _require(found[task_key(task)]["attempted_source"] == query["url"])
+    checks = {}
+    for task in selected:
+        guard()
+        _require(consumer.supports(prices.chip.CODE, task["field"]))
+        checks[task_key(task)] = consumer.consume(task, scope=scope)
     # 远端响应可能刚更新最近登记，按更新后的本机版本重核，不能沿用查变之前的指针。
     guard()
     current = prices.collect(directory, state, selected, guard=guard)
     return {**found, **{key: _compare(key, found[key], current[key], result) for key, result in checks.items()}}
 
 
-def verify(state, rows):
+def verify(state, rows, *, directory=None):
     """复查只读已保存的签收、授权、原始字节与时间。禁止重新请求或登记。"""
     bound = [r for r in rows if r.get("evidence_index_ref")]
     if not bound:
         return
     scope = scope_of(state)
+    if state.get("sandbox_008888") and state.get("quote_policy") == QUOTE_POLICY:
+        from app.services.fund_008888_sandbox_sources import verify_references
+
+        verify_references(directory, state, bound)
+        return
     with prices.chip._session() as session:
         conn = session.connection()
         store = ReadySources(conn, budget=lambda: None, clock=now).store
-        for row in bound:
-            ref = row["evidence_index_ref"]
-            key = ref["receipt_id"]
-            _require(store.verify(scope, key) == ref)
-            _, proof = inspect_use(conn, scope, key)
-            fact = repo.read_node(conn, ref["fact_version_id"], "FACT")["data"]
-            _require(not repo.changed_inputs(conn, ref["fact_version_id"]) and fact["field"] == row["field"]
-                     and fact["period"] == row["required_date"] and proof["purpose"] == "PREDICTION"
-                     and proof["raw_sha256"] == row["evidence_sha256"]
-                     and scope.keys()["cutoff"] <= proof["checked_at"] <= stamp(row["attempted_at"])
-                     and stamp(now()) < proof["expires_at"])
+        verify_store(store, scope, bound)
+
+
+def verify_store(store, scope, rows):
+    for row in rows:
+        ref = row["evidence_index_ref"]
+        key = ref["receipt_id"]
+        _require(store.verify(scope, key) == ref)
+        _, proof = inspect_use(store.conn, scope, key)
+        fact = repo.read_node(store.conn, ref["fact_version_id"], "FACT")["data"]
+        _require(not repo.changed_inputs(store.conn, ref["fact_version_id"]) and fact["field"] == row["field"]
+                 and fact["period"] == row["required_date"] and proof["purpose"] == "PREDICTION"
+                 and proof["raw_sha256"] == row["evidence_sha256"]
+                 and scope.keys()["cutoff"] <= proof["checked_at"] <= stamp(row["attempted_at"])
+                 and stamp(now()) < proof["expires_at"])

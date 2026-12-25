@@ -5,6 +5,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from app.integrations import tushare_access
 from app.integrations.tushare import TushareIntegrationError
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_evidence_index import day, stamp
@@ -17,7 +18,8 @@ from app.services.material_file_access import file_write_lock
 # 与行情试点计划一致，每个缺件只允许一次重试。
 LIMIT = 2
 ERRORS = (ValueError, LookupError, TypeError, ArithmeticError, AttributeError, FileNotFoundError,
-          NotImplementedError, TushareIntegrationError, httpx.HTTPError, TimeoutError)
+          NotImplementedError, TushareIntegrationError, tushare_access.TushareAccessDenied,
+          httpx.HTTPError, TimeoutError)
 
 
 def window(at, period=None):
@@ -104,8 +106,12 @@ def source_request(proofs, grant, clock, operation, *, deadline=None):
             raise
 
 
-def attempt(proofs, query, grant, deadline, clock, fetch, *, throttle_proofs=None, before_attempt=None):
+def attempt(proofs, query, grant, deadline, clock, fetch, *, throttle_proofs=None, before_attempt=None, provider=None):
     """持锁调用。成功件由原有版本库负责重放。失败只留原因和下一次允许取件的时刻。"""
+    # 此时已查过本地回执。停用接口不排队、不消费尝试次数，也不激活旧重试。
+    api = query.get("request", query).get("api")
+    if api is not None:
+        check(tushare_access.is_free(api), "PAID_API_DISABLED")
     key = digest([query, grant["version"]])
     path = proofs.path("attempts", key)
     current = clock().astimezone(ZONE)
@@ -122,15 +128,35 @@ def attempt(proofs, query, grant, deadline, clock, fetch, *, throttle_proofs=Non
     count += 1
     record = {}
 
-    def start():
+    def mark():
         # 入口限流时不消耗单个缺件的取件次数。真正开始后中断也占一次。
         if before_attempt is not None:
             before_attempt()
         at = clock().astimezone(ZONE)
+        check(at < deadline, "LATE")
         record.update(key=key, attempts=count, attempted_at=at.isoformat(), reason="NETWORK_ERROR",
                       retry_at=_retry("NETWORK_ERROR", at, count, None, deadline))
         save(path, record, replace=True, share_materials=False)
-        return fetch()
+
+    def start():
+        if not hasattr(provider, "before_send"):
+            mark()
+            return fetch()
+        # 统一限频可能等待。扣额后、真实发包前再核范围和时间，未发包不记尝试。
+        previous = provider.before_send
+
+        def before_send():
+            if previous:
+                previous()
+            mark()
+
+        provider.before_send = before_send
+        try:
+            result = fetch()
+            check(bool(record), "UNVERIFIED")
+            return result
+        finally:
+            provider.before_send = previous
 
     try:
         result = source_request(throttle_proofs or proofs, grant, clock, start, deadline=deadline)

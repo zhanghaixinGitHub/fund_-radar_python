@@ -315,7 +315,8 @@ def local(batch, monkeypatch, tmp_path):
     for row in rows:
         row["evidence_index_ref"] = refs[row["field"]]
 
-    def check_index(current, indexed):
+    def check_index(current, indexed, *, directory):
+        assert directory.is_dir()
         assert current["scope"] == [chip.CODE]
         assert {r["field"]: r["evidence_index_ref"] for r in indexed} == refs
 

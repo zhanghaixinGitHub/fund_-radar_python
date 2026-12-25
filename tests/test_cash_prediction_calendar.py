@@ -54,7 +54,9 @@ def test_count_after_cutoff_skips_mid_autumn_and_national_holidays():
 
 
 @pytest.mark.parametrize("day", [date(2020, 12, 31), date(2027, 1, 1)])
-def test_no_unverified_year_fallback(day):
+def test_no_unverified_year_fallback(day, tmp_path, monkeypatch):
+    # 显式模拟未取得新年度原件，避免本机已登记的官方年历改变这个反例。
+    monkeypatch.setattr(calendars, "EXTENSION_MANIFEST", tmp_path / "missing.json")
     with pytest.raises(calendars.CalendarCoverageError):
         calendars.load_prediction_calendar(day)
 

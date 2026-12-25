@@ -10,7 +10,7 @@ import httpx
 
 from app.commands.fund_daily_source_audit import _review
 from app.core.config import get_settings
-from app.integrations.source_request_budget import wait_for_tushare_slot
+from app.integrations import tushare_access
 from app.services import fund_exposure_quotes as quotes
 from app.services.direction_1d_protocol import calendar, digest
 from app.services.fund_evidence_index import stamp
@@ -131,7 +131,6 @@ def _current():
 
 def _fetch(proofs, owner, grant, provider):
     # 与正式入口共用供应商预算。旧缓存没有当次验权记录时，不给它追加签名。
-    wait_for_tushare_slot(min(grant["rate"], 45))
     check(_current() == grant and digest(owner_id()) == owner, "DENIED")
     started = now()
     _, item = provider.query(**QUERY)
@@ -223,6 +222,7 @@ def acquire():
             if location_exists(proofs.path(SECTION, digest(binding))):
                 return run()
             check(not location_exists(quotes.ROOT / "quote-receipts" / (digest(QUERY) + ".json")), "REVISION_PENDING")
+            check(tushare_access.is_free(QUERY["api"]), "PAID_API_DISABLED")
             cfg = get_settings()
             check(cfg.tushare_api_url == URL and cfg.tushare_token.get_secret_value().strip(), "NO_PERMISSION")
             check(location_exists(quotes.ROOT / "plan.json"), "UNVERIFIED")

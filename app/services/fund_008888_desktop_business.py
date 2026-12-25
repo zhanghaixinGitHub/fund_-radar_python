@@ -1,4 +1,4 @@
-"""12 月 23 日隔离交付适配器。仅接收当前桌面会话已经提交的一次联合审阅。"""
+"""当日隔离交付适配器。仅接收当前桌面会话已经提交的一次联合审阅。"""
 
 import json
 import os
@@ -181,9 +181,12 @@ def execute(action):
     ctx = start.configure(work, os.environ["FUND_TRIAL"])
     require(Path.cwd() == ctx.here, "DESKTOP_CWD")
     _, at = ctx.check._scheduled_session(start.CODE)
-    require(at.date() == ctx.check.JOINT_FROM == start.DAY, "DESKTOP_DAY")
+    require(at.date() == start.DAY and start.DAY >= ctx.check.JOINT_FROM, "DESKTOP_DAY")
+    if action == "submit":
+        ctx.check.verify_running_services()
     line = command.answer_line() if action == "submit" else None
-    return command.run(ctx.directory, action, Backend(ctx), line)
+    with start.audit_tushare(ctx.here, action):
+        return command.run(ctx.directory, action, Backend(ctx), line)
 
 
 def main(argv):

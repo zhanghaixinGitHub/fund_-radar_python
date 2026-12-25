@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import get_settings
+from app.integrations.tushare_access import reserve_free
 
 CODES = ("000832.CSI", "000906.SH", "H11001.CSI")
 FIELDS = ["ts_code", "trade_date", "close", "pre_close"]
@@ -31,18 +32,15 @@ def fetch_convertible(code: str, start: date, end: date) -> bytes:
     token = settings.tushare_token.get_secret_value()
     if not token:
         raise ValueError("CB_TOKEN_MISSING")
+    payload = {
+        "api_name": "index_daily",
+        "params": {"ts_code": code, "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")},
+        "fields": ",".join(FIELDS),
+    }
+    reserve_free(payload["api_name"], payload["params"])
     began = monotonic()
     with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
-        with client.stream(
-            "POST",
-            settings.tushare_api_url,
-            json={
-                "api_name": "index_daily",
-                "token": token,
-                "params": {"ts_code": code, "start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")},
-                "fields": ",".join(FIELDS),
-            },
-        ) as response:
+        with client.stream("POST", settings.tushare_api_url, json=payload | {"token": token}) as response:
             if response.status_code != 200:
                 raise ValueError("CB_PROVIDER_HTTP_FAILED")
             body = bytearray()

@@ -32,6 +32,11 @@ def workspace(tmp_path, monkeypatch):
     (work / "03-python").mkdir(parents=True)
     (home / "sqlite").mkdir(parents=True)
     monkeypatch.setattr(entry, "PROJECT", tmp_path)
+    monkeypatch.setattr(entry, "DAY", NOW.date())
+    monkeypatch.setattr(check, "JOINT_FROM", NOW.date())
+    for module in (guard, meter, usage):
+        monkeypatch.setattr(module, "NATIVE_START", str(NOW.date()))
+    monkeypatch.setattr(check, "verify_running_services", lambda: {"python": "a" * 64, "java": "b" * 64})
     monkeypatch.setattr(sandbox, "BASE", tmp_path / "reports")
     monkeypatch.setattr(common, "now", lambda: NOW)
     monkeypatch.setenv("ISOLATED_IMPORT", str(tmp_path))
@@ -55,7 +60,12 @@ def workspace(tmp_path, monkeypatch):
     return work
 
 
-def test_check_waits_for_cutoff_and_gate_keeps_unknown_meter_stopped(workspace, monkeypatch, capsys):
+@pytest.mark.parametrize("seconds_before", [113.262, 236.042])
+def test_check_waits_for_cutoff_and_gate_keeps_unknown_meter_stopped(workspace, monkeypatch, capsys, seconds_before):
+    sent = SENT if seconds_before < 180 else "2026-12-23T00:26:03.958+08:00"
+    monkeypatch.setenv("SIMULATED_DISPATCH", sent)
+    with closing(sqlite3.connect(workspace / "home/sqlite/codex.db")) as db, db:
+        db.execute("UPDATE automation_runs SET created_at=?", (int(datetime.fromisoformat(sent).timestamp() * 1000),))
     seconds = [1000.0]
 
     def delay(amount):
@@ -69,7 +79,7 @@ def test_check_waits_for_cutoff_and_gate_keeps_unknown_meter_stopped(workspace, 
     assert entry._run(ctx, "start_check", ["--fund-code", "008888"]) == 0
     expected = json.loads(capsys.readouterr().out)
     assert expected["initialize"] and expected["joint_review"] and expected["run_dir"] == str(ctx.directory)
-    assert float((ctx.here / "waited.txt").read_text("utf8")) == pytest.approx(113.262)
+    assert float((ctx.here / "waited.txt").read_text("utf8")) == pytest.approx(seconds_before)
     assert not ctx.ticket.exists() and not ctx.trial.exists()
     assert entry._run(ctx, "arm", []) == 0
     armed = json.loads(capsys.readouterr().out)

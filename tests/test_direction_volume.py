@@ -116,6 +116,7 @@ def test_rejects_source_identity_changes(change):
         data.validate_rows(rows, {"2021-01-04": "100"})
 
 
+@pytest.mark.usefixtures("historical_tushare_http")
 def test_activity_client_retains_amount_and_identity():
     def handler(request):
         import json

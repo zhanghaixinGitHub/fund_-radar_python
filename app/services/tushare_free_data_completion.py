@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.db.session import get_engine
+from app.integrations.tushare import require_free_sync
 from app.repositories.fund_sync import (
     TUSHARE_AUTHORIZED_API_NAMES,
     WriteStats,
@@ -69,6 +70,7 @@ class TushareFreeDataCompletionService:
             TushareIntegrationError: 外部来源、字段、一致性或某一阶段失败。
             ValueError: 来源未启用、能力未登记或本地配置无效。
         """
+        require_free_sync(TUSHARE_AUTHORIZED_API_NAMES)
         target_date = as_of_date or date.today()
         with Session(self._engine) as session, session.begin():
             # 当前能力仅在最小验权成功后由实现方登记；来源仍可在后续被管理员禁用。

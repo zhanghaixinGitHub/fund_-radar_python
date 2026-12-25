@@ -163,11 +163,18 @@ def _cancel_pending(home, owner, at):
 
 
 def _alerts(state, stocks):
+    from app.services.fund_008888_document_catalog import accounting_notice
+
     for item in state["entries"].values():
         row = item["row"]
         if row["entity"] not in stocks or row["kind"] not in ("COMPANY_REPORT", "ORDER"):
             continue
         report = row["kind"] == "COMPANY_REPORT"
+        # 老目录可能把“采用会计准则编制财务报告”记成报表。保留其版本和待核原件，
+        # 不把会计准则公告的目录版本变化算成一份定期报告的更正。
+        if (report and not row["revision"] and not row["period"]
+                and accounting_notice(row["source"], row["title"])):
+            continue
         if not (row["revision"] or item.get("previous") or
                 (report and (row["period"] or "") > state["base"]["as_of"])):
             continue

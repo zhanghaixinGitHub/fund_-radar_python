@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
+from app.services import fund_008888_quote_projection as projection
 from app.services.direction_1d_protocol import canonical, digest
 from app.services.fund_008888_rehearsal_account import reference_terms
 from app.services.fund_008888_rehearsal_model import _choices, _object, basis_for
@@ -206,7 +207,8 @@ def review_input(batch, prepared, packet, data):
                 measures={k: metrics[k] for k in ("breadth", "top_ten", "risk", "operations")},
                 signals=signals(local), companies=_comparison(local), risk=local["nav"],
                 rating={k: prepared["rating"][k] for k in ("score", "as_of", "kind", "gaps")},
-                account_reference=reference_terms(batch, data["information_cutoff"]))
+                account_reference=reference_terms(batch, data["information_cutoff"]),
+                **projection.bindings(data, sources))
 
 
 def _brief(public):
@@ -237,6 +239,7 @@ def _brief(public):
 def prompt(context):
     public = dict(context, evidence={k: {n: item[n] for n in ("title", "kind", "published", "text")}
                                      for k, item in context["evidence"].items()})
+    public = projection.project(context, public)
     if context.get("input_layout") == "TABLE_V1":
         public = _brief(public)
     return RULES + "\n" + canonical(public)

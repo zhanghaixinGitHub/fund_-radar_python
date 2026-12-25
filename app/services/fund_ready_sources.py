@@ -12,6 +12,7 @@ from sqlalchemy import select
 from app.models.fund_evidence_v1 import usage
 from app.repositories import fund_evidence_index as repo
 from app.services import fund_002112_quotes as debon
+from app.services import fund_008888_free_evidence as public_close
 from app.services import fund_008888_quotes as chip
 from app.services import fund_evidence_index as index
 from app.services import fund_exposure_quotes as quotes
@@ -87,12 +88,15 @@ class ReadySources:
                                        grant_reader=overseas_grant_reader)
         self.store = EvidenceStore(
             conn, self._raw, {**PARSERS, chip.CODEC: chip.parse, debon.CODEC: debon.parse,
+                              public_close.CODEC: public_close.parse,
                               (self.consumer.parser, self.consumer.rule): parse_index_response,
                               CSI_CODEC: parse_csi_response},
             self._read_check, self._publication, self._authorize, clock,
         )
 
     def _read_check(self, key):
+        if value := public_close.read_check(public_close.free.HOME / "checks", key):
+            return value
         if value := self.chip.read_check(key):
             return value
         if value := self.debon.read_check(key):
@@ -240,6 +244,8 @@ class ReadySources:
         return path_for(source["raw_sha256"])
 
     def _raw(self, source):
+        if source["domain"] == public_close.free.DOMAIN:
+            return public_close.raw(source)
         if source["domain"] == chip.DOMAIN:
             return self.chip.raw(source)
         if source["domain"] == debon.DOMAIN:
@@ -251,6 +257,8 @@ class ReadySources:
         return original(item)
 
     def _publication(self, source, key):
+        if source["domain"] == public_close.free.DOMAIN:
+            return public_close.publication(source, key)
         if source["domain"] == OVERSEAS_DOMAIN:
             return self.overseas.read_publication(source, key)
         # 同版完整原件的真实收取时间只证明“不晚于此时可见”，不声称是发布方首发时间。
@@ -262,6 +270,8 @@ class ReadySources:
         return canonical(value).encode()
 
     def _authorize(self, scope, source, fact, purpose):
+        if source["domain"] == public_close.free.DOMAIN:
+            return public_close.authorize(scope, source, fact, purpose)
         if source["domain"] == chip.DOMAIN:
             return self.chip.authorize(scope, source, fact, purpose)
         if source["domain"] == debon.DOMAIN:
@@ -373,6 +383,8 @@ class ReadySources:
         if scope.fund_code == "008888":
             routes["CLOSE:980017.SZ"] = [replace(route, origin="CNINDEX")]
             routes.update(self.chip.routes(scope))
+            if stamp(scope.cutoff) >= stamp("2026-12-24T00:30:00+08:00"):
+                routes.update(public_close.routes(self.store, public_close.free.HOME / "checks", self.budget))
         elif scope.fund_code == "002112":
             routes["CLOSE:000171.SH"] = [replace(route, origin="CSINDEX")]
             routes["CLOSE:CBA00203"] = [Route("CHINABOND", "CHINABOND", lambda *_: False, lambda *_: None)]

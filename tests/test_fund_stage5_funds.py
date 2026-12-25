@@ -94,7 +94,7 @@ def _trial(directory, scope, research, inputs):
 
 
 @pytest.fixture(params=["002112", "008888", "017437"])
-def linked(request, tmp_path, monkeypatch):
+def linked(request, tmp_path, monkeypatch, historical_tushare):
     code = request.param
     scope, task, row, store, remove = _source(request, code)
     monkeypatch.setattr(trial, "PROJECT", tmp_path)

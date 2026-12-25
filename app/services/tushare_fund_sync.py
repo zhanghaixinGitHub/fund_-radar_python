@@ -32,6 +32,7 @@ from app.integrations.tushare import (
     TushareFundNav,
     TushareFundShare,
     TushareIntegrationError,
+    require_free_sync,
 )
 from app.repositories.fund_sync import (
     TUSHARE_SOURCE_CODE,
@@ -998,6 +999,7 @@ class TushareFundSyncService:
         return source
 
     def _start_run(self, *, sync_type: str, requested_nav_date: date | None) -> tuple[UUID, UUID]:
+        require_free_sync(_SYNC_APIS[sync_type])
         with Session(self._engine) as session, session.begin():
             # 首次目录初始化可登记已核准的来源。日常增量、分红和备用补拉不能补建授权。
             if sync_type in ("CATALOG", "MARKET_CATALOG"):

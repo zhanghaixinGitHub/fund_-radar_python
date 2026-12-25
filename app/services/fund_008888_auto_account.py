@@ -115,6 +115,11 @@ def _ledger(raw, portfolio, review, values, at):
     keys = ("positive", "available", "pending_buy", "pending_sell", "active_plans", "unavailable_lots",
             "availability_basis", "nav_date")
     details = dict(checks=checks, nav_version=nav, **{k: review[k] for k in keys})
+    if not checks["position_checked"] and account.position_issue(raw) == "POSITION_DIVIDEND_PENDING":
+        return _entry("本人正份额、结算账本和正式净值版本",
+                      "净值与账本分开核验。分红凭据不足，持仓仍待结算，建议未通过账户核验。",
+                      "待分红核验覆盖最新净值并由账本重新结算后，核对持仓版本和组合占比。",
+                      dict(details, position_issue="POSITION_DIVIDEND_PENDING"))
     return _entry("本人正份额、结算账本和正式净值版本",
                   "已核份额、当期待卖冻结、估值、组合占比、成本盈亏、待确认订单及定投。" if ok else
                   "已读本人账本，仍有份额、估值、订单、成本盈亏或组合占比未核齐。",
@@ -306,23 +311,35 @@ def _outcomes(directory, state, cutoff, at, guard):
                   "NEW_VERIFIED" if ok else "REVIEW_REQUIRED")
 
 
-def _report_matches(directory, scope, business, report, at):
+def _bound_report(scope, business, report, at, *, pending=False):
     from app.commands.verify_holding_advice import VERSION
 
     item, = business["advice"]["items"]
     execution = dict(business["advice"]["f03_execution"])
     version = execution.pop("receipt_hash")
-    if (version != digest(execution) or execution["status"] not in {"VERIFIED", "ESTIMATED"}
+    if (version != digest(execution)
             or execution["binding"] != digest(scope.keys()) or execution["code"] != CODE
             or item["fund_code"] != report["fundCode"] or item["read_back"] is not True
             or item["inputs_current"] is not True or report["fundCode"] != CODE
             or item["report_id"] != report["reportId"] or report["strategyVersion"] != VERSION
             or report["decision"] != item["decision"] or report["adviceState"] != item["advice_state"]
             or report["adviceState"] not in {"READY", "QUALIFIED"}
-            or not datetime.fromisoformat(scope.cutoff) <= datetime.fromisoformat(execution["checked_at"]) <= at
             or not datetime.fromisoformat(scope.cutoff) <= datetime.fromisoformat(report["generatedAt"])
             <= at < datetime.fromisoformat(report["validUntil"])):
         return False
+    if pending:
+        # 缺证回执没有执行核准时间。只允许重读同批建议，不能据此确认账户。
+        return (execution["status"] == "PENDING" and isinstance(execution.get("missing"), list)
+                and bool(execution["missing"]) and all(isinstance(k, str) and k.strip() for k in execution["missing"]))
+    return (execution["status"] in {"VERIFIED", "ESTIMATED"}
+            and datetime.fromisoformat(scope.cutoff) <= datetime.fromisoformat(execution["checked_at"]) <= at)
+
+
+def _report_matches(directory, scope, business, report, at):
+    if not _bound_report(scope, business, report, at):
+        return False
+    execution = business["advice"]["f03_execution"]
+    item, = business["advice"]["items"]
     if execution["status"] == "ESTIMATED":
         from app.services.fund_008888_research_estimate import reference_report, verify_current
 
@@ -334,6 +351,20 @@ def _report_matches(directory, scope, business, report, at):
     latest = AccountReaders(directory, clock=lambda: at).account_reader(scope)
     return (not latest.get("pending") and digest(latest["business_version"]) == execution["version"]
             and digest(latest["trade_conditions"]) == execution["conditions"])
+
+
+def execution_verified(directory, scope, business, report, at):
+    """只能在正式凭证通过或确实读到同批待核凭证时核查后置关联。"""
+    if _report_matches(directory, scope, business, report, at):
+        return True
+    _check(_bound_report(scope, business, report, at, pending=True), "REPORT_BINDING")
+    return False
+
+
+def dated_predictions(item, periods):
+    return (item.get("checklist_current_predictions") is True and len(periods) == 4
+            and all(r.get("kind") == "DATED_ANALYSIS" and r.get("endDate") and not r.get("estimatedEndDate")
+                    for r in periods))
 
 
 def _business(directory, state, scope, report, at, fields, guard):
@@ -353,15 +384,23 @@ def _business(directory, state, scope, report, at, fields, guard):
         return {}
     guard()
     try:
-        if not _report_matches(directory, scope, business, report, at):
-            return {}
+        execution_ok = execution_verified(directory, scope, business, report, at)
     except INVALID:
         return {}
     source = "本轮正式建议、当前账本及对应的数据库发布记录"
     versions = dict(report_version=digest(report), execution_version=digest(business["advice"]["f03_execution"]))
+    if not execution_ok:
+        versions["pending"] = ["ACCOUNT_EXECUTION"]
     rating_version = None
     item, = business["advice"]["items"]
     result = {}
+    tradeoff = "advice_announcement_tradeoff" in fields and str(cutoff.date()) >= "2026-12-24"
+    if tradeoff:
+        # 只有同批本人的正式报告已读回才登记核查。缺公司依据不能写成已核，也不能漏记此次检查。
+        result["advice_announcement_tradeoff"] = _entry(source,
+            "已读回本次建议。公司依据、预测发布、评分或正文尚未全部对上，影响待核。",
+            "核对本轮发布编号、前十名单、公告原文、影响说明与页面重开记录。",
+            dict(versions, body_checked=False, page_reopened=False))
     if fields & {"advice_rating", "advice_announcement_tradeoff"}:
         guard()
         try:
@@ -376,9 +415,11 @@ def _business(directory, state, scope, report, at, fields, guard):
                     and diagnosis["fundCode"] == rating["fundCode"] == CODE and len(diagnosis["items"]) == 7):
                 rating_version = digest(rating)
                 result["advice_rating"] = _entry(source,
-                    f"已核本次建议的五项月评和七项持有诊断，评分口径为{coverage['kind']}。",
+                    f"已核本次建议的五项月评和七项持有诊断，评分口径为{coverage['kind']}。"
+                    + ("" if execution_ok else "账户执行凭证仍待核。"),
                     "评分、诊断或本人持仓变更后重新核对。",
-                    dict(versions, rating_version=rating_version, coverage=coverage), "NEW_VERIFIED")
+                    dict(versions, rating_version=rating_version, coverage=coverage),
+                    "NEW_VERIFIED" if execution_ok else "REVIEW_REQUIRED")
         except INVALID:
             pass
     if fields & {"advice_predictions", "advice_announcement_tradeoff"} and business.get("periods"):
@@ -395,15 +436,26 @@ def _business(directory, state, scope, report, at, fields, guard):
                     or snapshot.get("releaseId", release) != release):
                 return result
             versions["release_version"] = digest([release, original, business["periods"]])
-            dated = item.get("checklist_current_predictions") is True and all(
-                r["kind"] == "DATED_ANALYSIS" and r.get("endDate") and not r.get("estimatedEndDate")
-                for r in original["periods"])
+            dated = dated_predictions(item, original["periods"])
             result["advice_predictions"] = _entry(source,
-                "已核建议采用的四期方向、期限和发布版本。" if dated else "四期同批读回，正式日期或适用性仍待核。",
+                ("已核建议采用的四期方向、期限和发布版本。" if dated else "四期同批读回，正式日期或适用性仍待核。")
+                + ("" if execution_ok else "账户执行凭证仍待核。"),
                 "复核正式估值日期、发布版本及本人偏好所需周期。", dict(versions, dated=dated),
-                "NEW_VERIFIED" if dated else "REVIEW_REQUIRED")
+                "NEW_VERIFIED" if dated and execution_ok else "REVIEW_REQUIRED")
             evidence = snapshot.get("adviceEvidence") or {}
-            if (rating_version and evidence.get("fundCode") == CODE
+            if (tradeoff and rating_version):
+                from app.services.fund_008888_announcement_check import _impact
+                from app.services.fund_daily_advice import announcement_readback
+
+                checked = announcement_readback(report, CODE, str(cutoff.date()), True, release_id=release)
+                saved = dict(item, **checked)
+                impact = _impact(directory, state, [saved], cutoff)
+                result["advice_announcement_tradeoff"] = _entry(source,
+                    "已对照本轮建议与十家公司影响。目录线索不当作已核正文，公告缺件和页面重开仍待核。",
+                    "按本轮原件核对公告取舍、页面重开和改判条件，未确认的日期另列。",
+                    dict(versions, rating_version=rating_version, body_checked=True, page_reopened=False,
+                         dated=dated, impact_hash=impact))
+            elif (not tradeoff and rating_version and evidence.get("fundCode") == CODE
                     and evidence.get("releaseId") == release
                     and datetime.fromisoformat(evidence["sourceCutoff"]) == cutoff
                     and _complete_advice_body(report, evidence)):

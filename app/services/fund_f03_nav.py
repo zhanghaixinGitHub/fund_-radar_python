@@ -18,9 +18,18 @@ from app.repositories.fund_sync import (
     upsert_nav_daily_batch,
     valid_source_grant,
 )
+from app.services import fund_008888_eid as eid
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_exposure_common import PROJECT, now, read, save
-from app.services.fund_f03_nav_source import Grant, Pages, SourceIssue, Transport, fetch_dividends, fetch_nav
+from app.services.fund_f03_nav_source import (
+    PAID_DISABLED,
+    Grant,
+    Pages,
+    SourceIssue,
+    Transport,
+    fetch_dividends,
+    fetch_nav,
+)
 from app.services.fund_rating_period import last_completed_month
 from app.services.material_content import location_exists
 from app.services.nav_repair import contiguous_ranges
@@ -41,7 +50,10 @@ class Snapshot:
 
 def _grant(item):
     scopes = {TS: TUSHARE_SOURCE_LICENSE_SCOPE, OFFICIAL: DBFUND_LICENSE_SCOPE}
-    if item is None or item.source_code not in scopes or not valid_source_grant(
+    if item is not None and item.source_code == eid.SOURCE:
+        if not eid.valid(item):
+            return None
+    elif item is None or item.source_code not in scopes or not valid_source_grant(
         item, code=item.source_code, scope=scopes[item.source_code]
     ):
         return None
@@ -64,10 +76,15 @@ def _snapshot(session, code, start, end):
     if not symbol or not re.fullmatch(code + r"\.(OF|SH|SZ)", symbol):
         raise ValueError("MARKET_REGISTERED_SHARE_MISMATCH")
     names = (TS, OFFICIAL) if code in OFFICIAL_NAV_CODES else (TS,)
+    if code == eid.CODE:
+        names += (eid.SOURCE,)
     grants, ids = {}, {}
     for item in session.scalars(select(SourceRegistry).where(SourceRegistry.source_code.in_(names))):
+        grant = _grant(item)
+        if item.source_code == eid.SOURCE and not grant:
+            continue
         ids[item.source_code] = item.source_id
-        if grant := _grant(item):
+        if grant:
             grants[item.source_code] = grant
     available = select(NavDaily, SourceRegistry.source_code).join(SourceRegistry).where(
         NavDaily.fund_code == code, NavDaily.source_id.in_(tuple(ids.values())), NavDaily.nav_date <= end
@@ -87,6 +104,14 @@ def _usable(snapshot):
     rows, conflicts = defaultdict(list), set()
     for row, source in snapshot.navs:
         grant = snapshot.grants.get(source)
+        if source == eid.SOURCE:
+            received = row.source_published_at
+            if (not grant or row.fund_code != eid.CODE or snapshot.symbol != eid.CODE + ".OF"
+                    or row.source_id != snapshot.source_ids.get(source) or received is None
+                    or not grant.verified <= received <= row.created_at <= row.updated_at <= now()
+                    or received.astimezone(ZONE).date() < row.nav_date
+                    or now() >= received + timedelta(days=grant.retention)):
+                continue
         if (grant and "fund_nav" in grant.apis and grant.verified.tzinfo is not None
                 and grant.verified <= now() and row.unit_nav and row.unit_nav > 0):
             rows[row.nav_date].append((row, source))
@@ -146,6 +171,13 @@ def _collect(snapshot, pages, ranges, days, code, *, observed_on=None):
     selected, conflicts = _usable(snapshot)
     gathered, attempts, errors = defaultdict(list), [], set()
     sources = (OFFICIAL, TS) if code in OFFICIAL_NAV_CODES else (TS,)
+    personal = code == eid.CODE and eid.SOURCE in snapshot.grants
+    if personal:
+        sources = (eid.SOURCE,)
+        # 当日已由晚间巡检首次收取时，凌晨只核一次同日版本。修订保留冲突，禁止覆盖。
+        if (observed_on is None and days and selected.get(days[-1]) == eid.SOURCE
+                and not any(a <= days[-1] <= b for a, b in ranges)):
+            ranges = (*ranges, (days[-1], days[-1]))
     for first, last in ranges:
         for source in sources:
             attempt = {"source": source, "start": str(first), "end": str(last)}
@@ -184,6 +216,8 @@ def _collect(snapshot, pages, ranges, days, code, *, observed_on=None):
                 break
         if day not in conflicts:
             for row, source in values:
+                if source == eid.SOURCE and any(src == source for _, src in previous):
+                    continue
                 staging[source].append(row)
     for day in conflicts:
         selected.pop(day, None)
@@ -194,8 +228,15 @@ def _collect(snapshot, pages, ranges, days, code, *, observed_on=None):
         errors.add("NAV_GAP_UNKNOWN")
     if not days and ranges and not gathered:
         errors.add("NAV_PUBLICATION_UNVERIFIED")
-    dividend_rows, verified = (), None
+    dividend_rows, verified, review = (), None, None
     try:
+        if personal:
+            # 公告目录与实施事件是两类证据。分红公告缺件不能用空事件、净值相等或旧水位代替。
+            through = pages.cutoff.astimezone(ZONE).date()
+            review = eid.check_dividends(pages, through)
+            if review["status"] != "NO_MATCHING_NOTICE" or snapshot.dividends:
+                raise SourceIssue("DIVIDEND_NOTICE_REVIEW")
+            raise SourceIssue("EMPTY_UNRESOLVED")
         dividend_rows, row_count = fetch_dividends(pages, snapshot.symbol)
         if observed_on is not None and any(
             announced and announced > observed_on
@@ -225,6 +266,8 @@ def _collect(snapshot, pages, ranges, days, code, *, observed_on=None):
               "dividend": dividend, "receipts": pages.receipts,
               "calendar_basis": "WATERMARK_AND_EXPLICIT_DATES" if code == "017437" else "VERIFIED_CN_SESSIONS",
               "forecast_use": "REQUIRES_INDEPENDENT_CUTOFF_PROOF"}
+    if review:
+        result["distribution_review"] = review
     return result, staging, dividend_rows
 
 
@@ -234,6 +277,13 @@ def _identity(snapshot):
                    sorted((row.source_event_key, row.content_hash) for row in snapshot.dividends), snapshot.last])
 
 
+def paid_only_skipped(result):
+    """只有停用提示、没有新证据时，不能把原有行情/分红核验状态覆盖为一次失败。"""
+    return (result.get("dividend", {}).get("status") == PAID_DISABLED
+            and not result["receipts"] and not result["nav_conflicts"]
+            and all(a["status"] == PAID_DISABLED for a in result["nav_attempts"]))
+
+
 def _commit(engine, before, start, end, result, staged, dividends, checked_at):
     """事务内重验来源与基线。失败不提升分红水位，也不让一方先写入有冲突的估值日。"""
     code = result["fund_code"]
@@ -241,8 +291,13 @@ def _commit(engine, before, start, end, result, staged, dividends, checked_at):
         current = _snapshot(session, code, start, end)
         if _identity(before) != _identity(current):
             raise RuntimeError("NAV_SOURCE_OR_BASELINE_CHANGED")
+        if paid_only_skipped(result):
+            result["read_back_at"] = now().isoformat()
+            return
         for source, values in staged.items():
             upsert_nav_daily_batch(session, source_id=current.source_ids[source], records=tuple(values))
+            if source == eid.SOURCE:
+                eid.bind_receipts(session, current, values, result)
         if dividends:
             upsert_fund_dividends_batch(session, source_id=current.source_ids[TS], records=dividends)
         state = session.get(SimulationMarketRefresh, code)

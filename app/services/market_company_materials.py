@@ -2,7 +2,6 @@
 
 # 原始响应统一归档外接盘；历史路径只作为数据库别名，不生成C盘源文件。
 import re
-import time
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -11,6 +10,7 @@ from pathlib import Path
 import httpx
 
 from app.core.config import get_settings
+from app.integrations import tushare_access
 from app.services import material_content as _sources
 from app.services.direction_1d_protocol import calendar, digest
 from app.services.fund_exposure_common import now, read
@@ -31,7 +31,7 @@ class MarketCompanyCollector:
 
     def __init__(self, root: Path):
         self.root = root
-        self.count, self.last = 0, 0.0
+        self.count = 0
         self.source = None
         self.client = None
         self._daily_cache = None
@@ -76,15 +76,15 @@ class MarketCompanyCollector:
                 if api == "daily":
                     self._daily_cache = (key, cached["rows"], cached)
                 return cached["rows"], cached
+        tushare_access.require_free(api, params)
         if self.count >= 200:
             raise ValueError("MARKET_COMPANY_REQUEST_LIMIT")
         settings = get_settings()
         token = settings.tushare_token.get_secret_value()
-        if not token:
+        if not token or settings.tushare_api_url != "https://api.tushare.pro":
             raise ValueError("MARKET_COMPANY_SOURCE_UNAVAILABLE")
         self.client = self.client or httpx.Client(timeout=httpx.Timeout(25, connect=5), follow_redirects=False)
-        time.sleep(max(0, 0.45 - (time.monotonic() - self.last)))
-        self.last = time.monotonic()
+        tushare_access.reserve_free(api, params, self.source["rate_limit_per_minute"])
         self.count += 1
         started = now()
         response = self.client.post(
@@ -198,13 +198,15 @@ class MarketCompanyCollector:
                         raise ValueError("MARKET_COMPANY_FINANCIALS_MISSING")
                     value["financials"][api] = own
                 value["sources"].append(source)
-            except (ValueError, OSError, httpx.HTTPError, KeyError, InvalidOperation) as error:
+            except (ValueError, OSError, httpx.HTTPError, KeyError, InvalidOperation,
+                    tushare_access.TushareAccessDenied) as error:
                 value["gaps"].append(f"{api}：{type(error).__name__}")
                 value["errors"].append(
                     {
                         "api": api,
                         "type": type(error).__name__,
-                        "reason": str(error) if isinstance(error, ValueError) else type(error).__name__,
+                        "reason": str(error) if isinstance(error, (ValueError, tushare_access.TushareAccessDenied))
+                        else type(error).__name__,
                     }
                 )
         versioned_save(self.root / "companies" / (code + ".json"), value)

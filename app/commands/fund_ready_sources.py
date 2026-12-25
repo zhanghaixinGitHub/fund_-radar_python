@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.session import get_engine
+from app.integrations import tushare_access
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_evidence_quotes import CSI_KEY, provider_symbol
 from app.services.fund_exposure_common import now
@@ -158,6 +159,7 @@ def prefetch_trial_close(code, *, period=None):
         from app.services.fund_002112_quotes import SYMBOLS as exchange_symbols
     elif code == "008888":
         from app.services.fund_008888_quotes import SYMBOLS as exchange_symbols
+        from app.services.fund_008888_quotes import symbols_at
     else:
         return dict(status="PENDING", reason="WRONG_SHARE")
     deadline = monotonic() + 45
@@ -183,6 +185,8 @@ def prefetch_trial_close(code, *, period=None):
         owner = owner_id()
         if code not in _holdings(owner, code):
             return dict(result, status="NO_POSITIVE_POSITION")
+        if code == "008888":
+            exchange_symbols = symbols_at(cutoff - timedelta(hours=7, minutes=30))
 
         def check_scope():
             guard()
@@ -207,11 +211,15 @@ def prefetch_trial_close(code, *, period=None):
         if pending_precision:
             result["review"] = [CSI_KEY]
         waiting = [row for row in items if row["status"] != "OBSERVED" and row not in pending_precision]
+        # 本地仍可核对指数旧件。停用接口没有首收时，保留该缺口并单独核股票许可。
+        allowed_pending = {"EMPTY", "NOT_PUBLISHED"}
+        if not tushare_access.is_free("index_daily"):
+            allowed_pending.update({"PAID_API_DISABLED", "NO_PERMISSION", "DENIED"})
         if (indices["status"] != ("PENDING" if waiting or pending_precision else "OBSERVED") or indices.get("reason")
                 or indices["period"] != day or indices["cutoff"] != cutoff.isoformat()
                 or len(items) != len(SYMBOLS[code]) or {row["symbol"] for row in items} != set(SYMBOLS[code])
                 or not all(row["period"] == day and row["consumers"] == [code] for row in items)
-                or not all(row["status"] == "PENDING" and row.get("reason") in {"EMPTY", "NOT_PUBLISHED"}
+                or not all(row["status"] == "PENDING" and row.get("reason") in allowed_pending
                            and not row["observed"] and row["checks"] == {code: row["reason"]} for row in waiting)):
             return dict(result, reason=indices.get("reason", "INDEX_RECEIPTS"))
         fetch = _prefetch_exchange if code == "002112" else prefetch_exchange

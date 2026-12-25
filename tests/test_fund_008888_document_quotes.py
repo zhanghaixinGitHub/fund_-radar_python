@@ -2,7 +2,6 @@
 
 import json
 from datetime import date, datetime, timedelta
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -44,7 +43,7 @@ def replacement(monkeypatch):
     return book
 
 
-def test_new_stock_first_receipt_registration_and_readback(case, replacement, monkeypatch):
+def test_new_stock_first_receipt_registration_and_readback(case, replacement, monkeypatch, historical_tushare):
     requested = []
 
     def response(request):
@@ -60,7 +59,8 @@ def test_new_stock_first_receipt_registration_and_readback(case, replacement, mo
     monkeypatch.setattr(chip.quotes, "permission", lambda: case.row)
     monkeypatch.setattr(chip.quotes, "get_settings", chip.get_settings)
     monkeypatch.setattr(chip.quotes, "now", chip.now)
-    monkeypatch.setattr(chip.quotes, "time", SimpleNamespace(monotonic=lambda: 1, sleep=lambda _: None))
+    monkeypatch.setattr(chip.tushare_access, "require_free", lambda *_: None)
+    monkeypatch.setattr(chip.tushare_access, "reserve_free", lambda *_: None)
     monkeypatch.setattr(chip.quotes.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(response), **kw))
     before = OPEN - timedelta(seconds=1)
     assert tuple(chip._roster(before)["symbols"]) == chip.SYMBOLS

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import get_settings
+from app.integrations.tushare_access import reserve_free
 
 FIELDS = ["date", "m3", "y2", "y5", "y10", "y30"]
 MAX_BYTES = 262144
@@ -30,18 +31,15 @@ def fetch_us_tycr(start: date, end: date) -> bytes:
     token = settings.tushare_token.get_secret_value()
     if not token:
         raise ValueError("US_TREASURY_TOKEN_MISSING")
+    payload = {
+        "api_name": "us_tycr",
+        "params": {"start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")},
+        "fields": ",".join(FIELDS),
+    }
+    reserve_free(payload["api_name"], payload["params"])
     began = monotonic()
     with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
-        with client.stream(
-            "POST",
-            settings.tushare_api_url,
-            json={
-                "api_name": "us_tycr",
-                "token": token,
-                "params": {"start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")},
-                "fields": ",".join(FIELDS),
-            },
-        ) as response:
+        with client.stream("POST", settings.tushare_api_url, json=payload | {"token": token}) as response:
             if response.status_code != 200:
                 raise ValueError("US_TREASURY_PROVIDER_HTTP_FAILED")
             body = bytearray()

@@ -119,7 +119,7 @@ def test_manager_requires_matching_announcement_and_share():
 
 
 @pytest.fixture
-def isolated_pages(monkeypatch):
+def isolated_pages(monkeypatch, historical_tushare):
     grant = source.Grant(source.TS, frozenset({"fund_div", "fund_manager"}), AT - timedelta(days=2), 120, 365, "grant")
     blobs, calls = {}, []
 

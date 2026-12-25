@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import get_nav_preview_engine
+from app.integrations.tushare_access import reserve_free
 from app.repositories import direction_1d as repo
 from app.services import direction_1d_independent as protocol
 from app.services import direction_1d_independent_audit as audit
@@ -37,22 +38,19 @@ def fetch_index(index: str, start: date, end: date) -> bytes:
     token = settings.tushare_token.get_secret_value()
     if not token:
         raise ValueError("PROVIDER_TOKEN_MISSING")
+    payload = {
+        "api_name": "index_daily",
+        "params": {
+            "ts_code": index,
+            "start_date": start.strftime("%Y%m%d"),
+            "end_date": end.strftime("%Y%m%d"),
+        },
+        "fields": ",".join(FIELDS),
+    }
+    reserve_free(payload["api_name"], payload["params"])
     began = monotonic()
     with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
-        with client.stream(
-            "POST",
-            settings.tushare_api_url,
-            json={
-                "api_name": "index_daily",
-                "token": token,
-                "params": {
-                    "ts_code": index,
-                    "start_date": start.strftime("%Y%m%d"),
-                    "end_date": end.strftime("%Y%m%d"),
-                },
-                "fields": ",".join(FIELDS),
-            },
-        ) as response:
+        with client.stream("POST", settings.tushare_api_url, json=payload | {"token": token}) as response:
             if response.status_code != 200:
                 raise ValueError("INDEX_PROVIDER_HTTP_FAILED")
             body = bytearray()

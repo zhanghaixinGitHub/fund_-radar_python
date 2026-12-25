@@ -1,4 +1,4 @@
-"""只在隔离目录运行已有 Java 持仓策略和 Vue 组件。无后端服务、无订单、无正式报告写入。"""
+"""隔离目录运行 Java 持仓策略、只读接口和 Vue 组件。无订单、无正式报告写入。"""
 
 import hashlib
 import json
@@ -76,6 +76,10 @@ def personal(batch, state):
 _STRATEGY = """import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fundradar.core.advice.HoldingAdvicePolicy;
+import com.fundradar.core.advice.HoldingAdviceInputs;
+import com.fundradar.core.prediction.MultiPredictionClient;
+import com.fundradar.core.integration.ai.AiServiceProperties;
+import org.springframework.web.client.RestClient;
 import com.fundradar.core.simulation.SimulationAccounting;
 import java.time.Instant;
 import java.math.BigDecimal;
@@ -94,11 +98,19 @@ class Decision {
             qty(p,"shares"), qty(p,"availableShares"), qty(p,"frozenShares"), p.path("issue").asText(null)
         ).toPlainString());
         var policy = new HoldingAdvicePolicy(json);
-        var result = policy.decide("008888", personal, input.get("rating"), input.get("review"),
+        var rating = input.get("rating");
+        var review = input.get("review");
+        if (input.has("transport")) {
+            var config = new AiServiceProperties();
+            config.setBaseUrl(input.path("transport").get("url").asText());
+            config.setToken(input.path("transport").get("token").asText());
+            var client = new MultiPredictionClient(RestClient.builder(), config, json);
+            rating = client.rating("008888");
+            review = HoldingAdviceInputs.currentPrediction("008888", client, json);
+        }
+        var result = HoldingAdviceInputs.decide(policy,"008888", personal, rating, review,
             input.get("diagnosis"), Instant.parse(input.get("at").asText()), true,
             input.path("alipayEstimate").asBoolean(false));
-        result.set("personalSnapshot",personal);
-        result.set("positionSnapshot",p);
         json.writeValue(System.out, result);
     }
 }
@@ -143,10 +155,17 @@ def _run(args, work, data, cwd, key):
 
 
 def decide(batch, payload):
-    """已有本地字节码只运行纯策略。输入用标准输入传递，JVM 不装载应用或 Spring 容器。"""
+    """本地编译产物只启动请求客户端和策略，不启动 Spring 容器。"""
     bound(batch)
+    if "transport" in payload:
+        import re
+
+        require(re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", payload["transport"]["url"])
+                and "rating" not in payload and "review" not in payload, "TRANSPORT_SCOPE")
     classes = JAVA / "target/classes"
-    for stem in (POLICY, Path("com/fundradar/core/simulation/SimulationAccounting")):
+    for stem in (POLICY, POLICY.parent / "HoldingAdviceInputs",
+                 Path("com/fundradar/core/prediction/MultiPredictionClient"),
+                 Path("com/fundradar/core/simulation/SimulationAccounting")):
         require((classes / stem.with_suffix(".class")).stat().st_mtime >=
                 (JAVA / "src/main/java" / stem.with_suffix(".java")).stat().st_mtime, "JAVA_REBUILD_REQUIRED")
     with tempfile.TemporaryDirectory(dir=batch, prefix=".strategy-") as part:
@@ -156,8 +175,12 @@ def decide(batch, payload):
         jar, = (JAVA / "target").glob("fund-core-*.jar")
         paths = [classes]
         with zipfile.ZipFile(jar) as archive:
-            for name in ("jackson-databind", "jackson-core", "jackson-annotations"):
-                entry, = (path for path in archive.namelist() if path.startswith(f"BOOT-INF/lib/{name}-2.")
+            for name in ("jackson-databind", "jackson-core", "jackson-annotations", "spring-web", "spring-core",
+                         "spring-beans", "spring-context", "commons-logging", "jspecify", "slf4j-api",
+                         "micrometer-commons", "micrometer-observation"):
+                prefix = "2." if name.startswith("jackson-") else ""
+                entry, = (path for path in archive.namelist() if path.startswith(f"BOOT-INF/lib/{name}-" + prefix)
+                          and path[len(f"BOOT-INF/lib/{name}-")].isdigit()
                           and path.endswith(".jar") and "/" not in path[13:])
                 dest = work / f"{name}.jar"
                 dest.write_bytes(archive.read(entry))

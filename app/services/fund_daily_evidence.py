@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
 from app.core.workspace_paths import PYTHON_ROOT, SOURCE_ROOT, runtime_material_path
-from app.services.direction_1d_protocol import ZONE, digest
+from app.services.direction_1d_protocol import ZONE, canonical, digest
 from app.services.fund_daily_checklist_dates import public_by_cutoff
 from app.services.material_file_access import original_bytes
 from app.services.prediction_daily_guidance import FUND_SCHEDULE_START, scheduled_information_cutoff
@@ -141,6 +141,40 @@ def _tushare_matches(original, body, cutoff, stamp):
     return bool(rows)
 
 
+def _public_quote_row(doc, raw, cutoff, code):
+    """按实际首收重放官网日线，不接受改址、截点后下载、借用其他持仓或只核收盘价。"""
+    from app.integrations import fund_008888_public_quotes as public
+    from app.services import fund_008888_free_close as close
+
+    body = json.loads(doc["body"])
+    symbol, day = body["ts_code"], date.fromisoformat(body["trade_date"])
+    if (code != "008888" or symbol not in public.SOURCES or doc.get("codes", [code]) != [code]
+            or day >= cutoff.astimezone(ZONE).date() or doc["kind"] != "MARKET_DATA"
+            or doc["body_scope"] != "VERIFIED_SOURCE_TRANSFORM" or doc["body_hash"] != digest(doc["body"])):
+        raise ValueError("DAILY_PUBLIC_QUOTE_SCOPE")
+    query = close.request(symbol, day.isoformat())
+    path, checksum = _original_path(doc)
+    if (doc["url"] != query["url"] or path != close.raw_path(checksum)
+            or checksum != doc["source_hash"] or checksum != sha256(raw).hexdigest()
+            or doc["id"] != f"reference-quote:{symbol}:{checksum}" or not _SHA.fullmatch(doc["receipt"])):
+        raise ValueError("DAILY_PUBLIC_QUOTE_SOURCE")
+    item, original = close.original(doc["receipt"])
+    if (digest(item) != doc["receipt"] or item["sha256"] != checksum or original != raw
+            or any(item.get(k) != v for k, v in query.items())
+            or not all(_SHA.fullmatch(item[k]) for k in ("grant", "owner_hash"))):
+        raise ValueError("DAILY_PUBLIC_QUOTE_RECEIPT")
+    received = datetime.fromisoformat(item["received_at"])
+    # 仅有交易日，不能把收盘或零点当精确发布时间。按收到完整原件的时刻核最迟已公开。
+    if (not datetime.combine(day, datetime.min.time(), ZONE).replace(hour=15) <= received <= cutoff
+            or _quote_time(doc, cutoff) != received
+            or any(datetime.fromisoformat(doc[k]) != received for k in ("received_at", "available_at"))):
+        raise ValueError("DAILY_PUBLIC_QUOTE_TIME")
+    values = public.parse(query, raw)
+    if canonical(values) != doc["body"]:
+        raise ValueError("DAILY_PUBLIC_QUOTE_BODY")
+    return values
+
+
 def _price_matches(doc, raw, cutoff, host, code):
     """对已接入的报价接口重放实际响应。不同日期、代码、币种或数值都不能借同一份摘要过关。"""
     from app.integrations.fund_pilot_markets import index_quotes, prices, rates, real_yield
@@ -151,6 +185,10 @@ def _price_matches(doc, raw, cutoff, host, code):
             return _tushare_matches(json.loads(raw), body, cutoff, _quote_time(doc, cutoff))
         if not isinstance(body, dict):
             return False
+        if host in {"www.csindex.com.cn", "hq.cnindex.com.cn", "www.szse.cn"} and (
+                str(doc.get("id", "")).startswith("reference-quote:") or "pre_close" in body
+                or ("ts_code" in body and "receipt" in doc)):
+            return host == urlsplit(doc["url"]).hostname and bool(_public_quote_row(doc, raw, cutoff, code))
         if "USD_CNY" in body or doc["kind"] == "FX_REFERENCE_DATA":
             if (not _official_fx(host) or not body.get("USD_CNY")
                     or date.fromisoformat(body["date"]) >= cutoff.astimezone(ZONE).date()):
@@ -192,7 +230,8 @@ def _price_matches(doc, raw, cutoff, host, code):
         quotes = [q for q in rows if q["trade_date"] == body["trade_date"]]
         return (len(quotes) == 1 and Decimal(str(quotes[0]["close"])) == Decimal(str(body["close"]))
                 and quotes[0].get("currency", "CNY") == body.get("currency", "CNY"))
-    except (KeyError, IndexError, AttributeError, TypeError, ValueError, InvalidOperation, OverflowError, ParseError):
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError, InvalidOperation, OverflowError,
+            ParseError, FileNotFoundError):
         return False
 
 

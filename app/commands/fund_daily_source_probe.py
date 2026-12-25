@@ -16,8 +16,8 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import get_nav_preview_engine
+from app.integrations import tushare_access
 from app.integrations.fund_pilot_authorized import API
-from app.integrations.source_request_budget import wait_for_tushare_slot
 from app.integrations.tushare import TushareIntegrationError, _parse_response
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
 from app.services.direction_1d_protocol import canonical
@@ -207,7 +207,9 @@ def assess(case, body):
 
 
 def _query(http, token, case, rate, deadline):
-    wait_for_tushare_slot(min(45, rate))
+    if time.monotonic() >= deadline:
+        return {"status": "BUDGET_REACHED"}
+    tushare_access.reserve_free(case.api, case.params(), min(45, rate))
     if time.monotonic() >= deadline:
         return {"status": "BUDGET_REACHED"}
     payload = {"api_name": case.api, "params": case.params(), "fields": case.fields, "token": token}
@@ -248,6 +250,8 @@ def run(registry, settings, *, live=False, transport=None, boundary=False, divid
                 item.update(status="NOT_REGISTERED")
             elif not live:
                 item.update(status="NOT_TESTED")
+            elif not tushare_access.is_free(case.api):
+                item.update(status="PAID_API_DISABLED")
             elif not endpoint or not token:
                 item.update(status="CONFIG_UNAVAILABLE")
             elif halted or time.monotonic() - start >= MAX_SECONDS:
@@ -258,6 +262,9 @@ def run(registry, settings, *, live=False, transport=None, boundary=False, divid
                     item.update(_query(http, token, case, registry["rate"], start + MAX_SECONDS))
                 except httpx.HTTPError:
                     item.update(status="NETWORK_ERROR")
+                except tushare_access.TushareAccessDenied as error:
+                    item.pop("started_at", None)
+                    item.update(status=str(error))
                 except RuntimeError:
                     item.update(status="REQUEST_BUDGET_BUSY")
                 item["finished_at"] = now().isoformat()

@@ -235,6 +235,7 @@ def test_client_official_query_and_byte_limits(monkeypatch, status, limit, error
         lambda: SimpleNamespace(tushare_api_url=client.URL, tushare_token=SecretStr("test-only-token")),
     )
     monkeypatch.setattr(client.httpx, "Client", Client)
+    monkeypatch.setattr(client, "reserve_free", lambda api, params: None)  # 只重放模拟响应，真实限制另测。
     monkeypatch.setattr(client, "MAX_BYTES", limit)
     if error:
         with pytest.raises(ValueError, match=error):

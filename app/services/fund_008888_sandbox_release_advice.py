@@ -9,7 +9,8 @@ from app.services.direction_1d_protocol import digest
 from app.services.fund_008888_daily_scope import _verified
 from app.services.fund_008888_rehearsal_account import reference_terms
 from app.services.fund_008888_sandbox_identity import CODE, require
-from app.services.fund_daily_advice import _complete_advice_body
+from app.services.fund_daily_advice import _complete_advice_body as _complete_advice_body
+from app.services.fund_daily_advice import announcement_readback
 from app.services.fund_daily_profiles import VERIFIED_SOURCE_RESULTS
 from app.services.fund_exposure_common import read
 from app.services.fund_f03_preparation import Preparation, scope_of
@@ -243,8 +244,13 @@ def advise(store, forecast, rating, account, clock):
                     adviceEvidence=forecast["adviceEvidence"])
     diagnosis = _diagnosis(batch, before, clock().date())
     at = clock()
-    report = runtime.decide(batch, dict(personal=before, review=snapshot, rating=rating, diagnosis=diagnosis,
-                                        alipayEstimate=receipt["status"] == "ESTIMATED", at=at.isoformat()))
+    from app.services.fund_008888_sandbox_http import transport
+
+    with transport(store, clock) as (endpoint, reads):
+        report = runtime.decide(batch, dict(personal=before, transport=endpoint, diagnosis=diagnosis,
+                                            alipayEstimate=receipt["status"] == "ESTIMATED", at=at.isoformat()))
+    require(report["ratingSnapshot"] == rating and report["predictionSnapshot"] == snapshot
+            and report["diagnosisSnapshot"] == diagnosis, "JAVA_HTTP_SNAPSHOT")
     if receipt["status"] not in {"VERIFIED", "ESTIMATED"}:
         note = ("支付宝按公开条款近似估算，仅供参考。开放状态、限额、分笔费用和实际到账须在办理时确认。"
                 if terms else "支付宝适用交易条款待核。此建议不能用于确认交易条件。")
@@ -252,14 +258,14 @@ def advise(store, forecast, rating, account, clock):
         if report.get("decision"):
             report["adviceState"] = "QUALIFIED"
     generated = clock()
-    report.update(diagnosisSnapshot=diagnosis, predictionSnapshot=snapshot, ratingSnapshot=rating, fundCode=CODE,
+    report.update(fundCode=CODE,
                   generatedAt=generated.isoformat(), knowledgeCutoff=generated.isoformat(), reportId=str(uuid4()),
                   assessmentDate=at.date().isoformat())
     if receipt["status"] == "ESTIMATED":
         check_estimate(receipt, terms, report)
     require(before == runtime.personal(batch, state) and generated < datetime.fromisoformat(report["validUntil"]),
             "PERSONAL_CHANGED")
-    readback = store.insert("advice", dict(report=report, account_hash=digest(before), version=version,
+    readback = store.insert("advice", dict(report=report, account_hash=digest(before), version=version, reads=reads,
                                            execution=receipt, reference_terms=terms))
     require(readback["report"] == report and report["periodAssessments"] == forecast["review"]["periods"]
             and report["positionSnapshot"] == report["personalSnapshot"]["position"]
@@ -284,25 +290,20 @@ def read_advice(store, clock):
 def business(state, periods, rating, report, execution, release_id):
     from app.services.fund_daily_commander import identity
 
-    evidence = report["predictionSnapshot"]["adviceEvidence"]
-    complete = _complete_advice_body(report, evidence)
+    current = report["applicability"] == "CURRENT"
+    checked = announcement_readback(report, CODE, identity(state)["day"], current, release_id=release_id)
     dated = all(row["counts_as_dated_forecast"] for row in periods)
     diagnosis = report["diagnosisSnapshot"]
     verified = []
     if rating["status"] == "SCORED" and diagnosis["fundCode"] == CODE and len(diagnosis.get("items", [])) == 7:
         verified.append("advice_rating")
-    item = dict(fund_code=CODE, read_back=True, inputs_current=report["applicability"] == "CURRENT",
+    item = dict(fund_code=CODE, read_back=True, inputs_current=current,
                 status=report["adviceState"], advice_state=report["adviceState"], decision=report["decision"],
                 report_id=report["reportId"], generated_at=report["generatedAt"],
                 daily_reference_advice=report.get("dailyReferenceAdvice") is True,
                 reassessment_conditions=report["reassessmentConditions"],
                 missing=report["missingOptionalFactors"], execution_constraints=report["executionConstraints"],
-                checklist_verified=verified, checklist_current_predictions=dated,
-                company_release_id=evidence["releaseId"],
-                company_source_cutoff=evidence["sourceCutoff"],
-                company_symbols=[row["stockCode"] for row in evidence["companies"]],
-                announcement_evidence_current=evidence["releaseId"] == release_id and complete,
-                advice_body_current=complete)
+                checklist_verified=verified, checklist_current_predictions=dated, **checked)
     return dict(identity=identity(state), fund_code=CODE, periods=periods,
                 ratings=dict(scope=[CODE], checklist_month_covered=[CODE], readback=[rating],
                              newRule=dict(items=[dict(fundCode=CODE, status=rating["status"])])),

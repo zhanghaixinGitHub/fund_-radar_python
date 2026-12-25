@@ -85,7 +85,7 @@ def supplement_input(directory, code):
     return digest(read(path)) if path.is_file() else None
 
 
-def merge_fund_result(directory, result, original_input, *, live_input_matches=True):
+def merge_fund_result(directory, result, original_input, *, live_input_matches=True, publish_dependent=True):
     """调用方持全局锁；合入本基金回执时禁止覆盖计算期间其他基金的更新。"""
     assert_daily_budget(directory, now())
     latest = read(directory / "run.json")
@@ -97,7 +97,7 @@ def merge_fund_result(directory, result, original_input, *, live_input_matches=T
         raise ValueError("DAILY_FUND_INPUT_CHANGED_BEFORE_MERGE")
     assert_daily_budget(directory, now())
     merged = aggregate_business(directory, latest, fund_code=code)
-    if code == "008888" and latest.get("chip_auto_receipts"):
+    if publish_dependent and code == "008888" and latest.get("chip_auto_receipts"):
         from app.services.fund_008888_auto_receipts import publish
 
         publish(directory, merged, dependent=True)

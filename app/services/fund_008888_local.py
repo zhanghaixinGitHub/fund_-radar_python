@@ -127,6 +127,20 @@ def daily(directory, cutoff, end, section=None):
                       for k, v in parts.items()})
     if section:
         selected = brief[section]
+        if section == "market":
+            from app.services.fund_008888_quote_projection import market_summary
+
+            selected = market_summary(selected)
+        if section == "valuation" and "etf_premium_pct" in selected:
+            quote = parts[section]["sources"].get("etf_quote", {})
+            if quote.get("url", "").startswith("https://www.szse.cn/"):
+                selected = dict(selected)
+                selected.pop("etf_premium_pct")
+                selected["etf_premium"] = "官网收盘及折溢价仅本机核验"
+        if section == "rolling":
+            from app.services.fund_008888_quote_projection import rolling_summary
+
+            selected = rolling_summary(selected)
         if section == "rolling" and parts[section].get("participation"):
             selected = dict(selected, participation=parts[section]["participation"])
             version = digest([version, selected["participation"]])
@@ -144,10 +158,12 @@ def daily(directory, cutoff, end, section=None):
 
 def overview(brief, version):
     """短启动和演练沿用相同字段及计量口径，不为检查输出再次读原件。"""
+    from app.services.fund_008888_quote_projection import rolling_summary
+
     prices, issuers = brief["market"], brief["companies"]
     scenario = brief["valuation"].get("scenario", {})
     nav = brief["nav"]
-    window = brief.get("rolling", {})
+    window = rolling_summary(brief.get("rolling", {}))
     verified = brief.get("fundamentals", {})
     watch = {k: verified[k] for k in ("close", "period", "priced", "reports", "quarter_count", "pe_ttm",
                                      "events_through", "event_count", "leads", "pending") if k in verified}

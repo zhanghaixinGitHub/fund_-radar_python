@@ -10,6 +10,8 @@ from app.services import fund_008888_sandbox_identity as identity
 from app.services import fund_008888_sandbox_prepare as prep
 from app.services import fund_008888_sandbox_prepare_deferred as late
 from app.services import fund_008888_sandbox_prepare_nav as nav
+from app.services import fund_008888_supplement_disclosures as notices
+from app.services import fund_ready_index_precision as precision
 from app.services.direction_1d_protocol import digest
 from app.services.fund_daily_commander import identity as binding
 from app.services.fund_exposure_common import read, save
@@ -60,6 +62,48 @@ def sandbox(tmp_path, monkeypatch):
                     generation_policy="CN_NAV_NEXT_VALUATION_MIDNIGHT_V1")
     monkeypatch.setattr(prep, "window", lambda at: planning)
     return identity.folder(DAY, "fixture") / "batch"
+
+
+def test_new_trial_reads_only_prior_index_and_retains_its_own_daily_queries(sandbox, tmp_path, monkeypatch):
+    state, cutoff = prep._start(sandbox, DAY, str(uuid4()), START)
+    assert state["announcement_history"] == "OWNER_ORIGINALS_V1"
+    history = tmp_path / ".local-runs"
+    monkeypatch.setattr(identity, "PROJECT", tmp_path)
+    monkeypatch.setattr(notices.company, "ROOT", history / "originals")
+    monkeypatch.setattr(precision, "owner_id", lambda: "fixture-owner")
+    doc = dict(identity=binding(state), cutoff=cutoff.isoformat(),
+               details={"summary": {"missing_company_channels": {}}})
+    book = {"top10": [dict(code=f"10000{i}.SZ", combined_pct="2.50", name="模拟" + str(i)) for i in range(10)]}
+    roots = []
+
+    def queries(root, *args):
+        roots.append(root)
+        return {("100001", "a"): ("2026-12-18", "2026-12-18T15:00:00+08:00", "新产品发布")}, [], {}
+
+    def prior(root, ctx, stocks, at, guard):
+        roots.append(root)
+        assert at == cutoff and ctx == doc["identity"]
+        return {"pdf": dict(title="新产品发布")}, set(), [], []
+
+    monkeypatch.setattr(notices, "_query_index", queries)
+    monkeypatch.setattr(notices, "_history", prior)
+    monkeypatch.setattr(notices, "_previous", lambda root, *args: roots.append(root))
+    monkeypatch.setattr(notices, "_financials", lambda *args: None)
+    monkeypatch.setattr(notices, "_leads", lambda root, doc, stocks, *args:
+                        roots.append(root) or {s: {"count": 0} for s in stocks})
+    monkeypatch.setattr(notices, "_read_original", lambda *a: ("100001", "", dict(listed="2026-12-18")))
+    result = notices.companies(sandbox.parent, doc, book, cutoff, lambda: None)
+    assert result["matched"] == 1 and roots == [sandbox.parent, history, history] + [sandbox.parent] * 6
+    assert read(sandbox / "run.json") == state
+    assert not history.exists()
+    monkeypatch.setattr(precision, "owner_id", lambda: "wrong")
+    with pytest.raises(ValueError, match="HISTORY_BINDING"):
+        notices._history_root(sandbox.parent, doc, cutoff)
+    with pytest.raises(ValueError, match="SAMPLE_BINDING"):
+        notices._history_root(sandbox.parent, doc, cutoff + timedelta(minutes=1))
+    del state["announcement_history"]
+    save(sandbox / "run.json", state, replace=True, share_materials=False)
+    assert notices._history_root(sandbox.parent, doc, cutoff) is None
 
 
 def test_fresh_start_binds_date_owner_and_single_holding_once(sandbox):
@@ -187,6 +231,9 @@ def test_explicit_identity_proof_does_not_accept_another_document():
 
 
 def test_deferred_keeps_missing_official_dates_and_diagnosis_pending(sandbox, monkeypatch):
+    from app.commands.verify_holding_advice import VERSION
+    from app.services.fund_f03_preparation import scope_of
+
     state, _ = prep._start(sandbox, DAY, str(uuid4()), START)
     jobs = [dict(fund_code=CODE, field=k, status="NOT_ATTEMPTED") for k in sorted(late.account.DEFERRED)]
     path = sandbox / "supplement-funds/008888.json"
@@ -202,14 +249,16 @@ def test_deferred_keeps_missing_official_dates_and_diagnosis_pending(sandbox, mo
                 announcement_evidence_current=True, advice_body_current=True, checklist_current_predictions=False)
     periods = [dict(record_ids=[f"fresh:{CODE}:{k}"], direction_available=True, review_complete=True, horizon=k)
                for k in ("T1", "T5_V1", "T20_V1", "M6_V1")]
+    execution = dict(status="PENDING", binding=digest(scope_of(state).keys()), code=CODE, missing=["POSITION_REVIEW"])
     business = dict(identity=binding(state), fund_code=CODE, periods=periods, ratings=dict(
         scope=[CODE], checklist_month_covered=[CODE], readback=[rating]),
-        advice=dict(items=[item], f03_execution=dict(status="PENDING")))
+        advice=dict(items=[item], f03_execution=dict(execution, receipt_hash=digest(execution))))
     save(sandbox / "fund-business/008888/business-status.json", business, share_materials=False)
     evidence = dict(fundCode=CODE, releaseId="fresh", sourceCutoff=CUTOFF.isoformat())
     view = dict(adoptedAt=START.isoformat(), periods=[dict(kind="ESTIMATED_OUTLOOK")] * 4)
     forecast = dict(fundCode=CODE, adviceEvidence=evidence, window={}, review=view)
     report = dict(reportId="same", fundCode=CODE, decision="HOLD", adviceState="QUALIFIED", validUntil=expiry,
+                  strategyVersion=VERSION,
                   generatedAt=START.isoformat(), predictionSnapshot=dict(view, adviceEvidence=evidence,
                   currentForecastWindow={}), ratingSnapshot=rating, periodAssessments=view["periods"])
     page = dict(renderer="VUE_SSR", component="HoldingAdviceDetails.vue", renders=2, same_content=True,
@@ -219,15 +268,22 @@ def test_deferred_keeps_missing_official_dates_and_diagnosis_pending(sandbox, mo
     monkeypatch.setattr(late, "rating_breakdown", lambda *a, **kw: {"kind": "估算分"})
     monkeypatch.setattr(late, "_complete_advice_body", lambda *a: True)
     monkeypatch.setattr(late, "now", lambda: START + timedelta(minutes=3))
+    monkeypatch.setattr(late, "_due_inventory", lambda scope: dict(mode="DUE_INVENTORY_ONLY", due=75))
     args = dict(business=business, forecast=forecast, report=report, page=page)
     result = late.verify(sandbox, state, **args)
     assert result["checked"] == 4 and not result["verified"] and result["verified_count"] == 0
     assert result == late.verify(sandbox, state, **args)
     assert "HOLDING_DIAGNOSIS" in result["rows"][0]["pending"]
     assert "OFFICIAL_DATES" in result["rows"][1]["pending"]
-    assert result["rows"][2]["proof"]["page_reopened"]
+    assert result["rows"][2]["proof"]["isolated_render_checked"]
+    assert not result["rows"][2]["proof"]["page_reopened"]
+    assert "PAGE_READBACK" in result["rows"][2]["pending"]
     assert result["rows"][3]["pending"] == ["DUE_OUTCOME_RECEIPTS"]
+    assert result["rows"][3]["proof"]["inventory"]["due"] == 75
+    assert not result["rows"][3]["proof"]["read_back"]
     assert read(path) == ledger
+    with pytest.raises(ValueError, match="REPORT_BINDING"):
+        late.verify(sandbox, state, **dict(args, report=dict(report, strategyVersion="old")))
     html.write_text("changed", encoding="utf-8")
     with pytest.raises(ValueError, match="LATE_PAGE"):
         late.verify(sandbox, state, **args)

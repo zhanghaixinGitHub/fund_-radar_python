@@ -39,7 +39,6 @@ def sample(monkeypatch, *, code=429, live=True, url=d.probe.API):
     monkeypatch.setattr(d, "registry", lambda at: granted)
     monkeypatch.setattr(d, "now", lambda: AT)
     monkeypatch.setattr(d, "calendar", lambda: ([d.date(2026, 12, 14), d.PREVIOUS, d.TARGET], "sample"))
-    monkeypatch.setattr(d, "wait_for_tushare_slot", lambda n: n)
     monkeypatch.setattr(d, "get_settings", lambda: SimpleNamespace(
         tushare_api_url=url, tushare_token=SimpleNamespace(get_secret_value=lambda: "token-not-for-output")))
     requests = []
@@ -58,7 +57,7 @@ def sample(monkeypatch, *, code=429, live=True, url=d.probe.API):
 
 
 @pytest.mark.parametrize("code,expected", [(429, 1), (401, 1), (403, 1), (503, 2)])
-def test_stop_before_repeated_requests(monkeypatch, code, expected):
+def test_stop_before_repeated_requests(monkeypatch, code, expected, historical_tushare_http):
     requests, report = sample(monkeypatch, code=code)
     assert sum(r.method == "POST" for r in requests) == expected
     assert len(requests) == report["network_requests"] == expected + 5

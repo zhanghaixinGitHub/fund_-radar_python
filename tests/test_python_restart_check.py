@@ -1,7 +1,6 @@
 """独立 Python 切换只读关卡，不访问真实任务队列或数据库。"""
 
 from datetime import UTC, datetime
-from hashlib import sha256
 
 import pytest
 from app.commands import python_restart_check as restart
@@ -48,9 +47,10 @@ def test_only_prior_process_orphans_are_ignored(table):
 
 
 def test_running_market_version_includes_both_sources_and_dispatch():
+    from app.core.service_version import MODULES, python_version
     from app.main import market_runtime_version
 
-    expected = sha256()
-    for name in ["simulation_market", "official_fund_nav", "tushare_fund_sync"]:
-        expected.update(sha256((restart.PROJECT / f"app/services/{name}.py").read_bytes()).digest())
-    assert market_runtime_version() == expected.hexdigest()
+    assert {"services.simulation_market", "services.official_fund_nav", "services.tushare_fund_sync",
+            "integrations.tushare_access", "integrations.tushare", "integrations.tushare_market_reference",
+            "services.prediction_review_v2_publication", "api.routes.prediction_review_v2"} <= MODULES.keys()
+    assert market_runtime_version() == python_version()

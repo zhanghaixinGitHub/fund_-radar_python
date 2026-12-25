@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.db.session import get_engine
-from app.integrations.tushare import TushareIntegrationError
+from app.integrations.tushare import TushareIntegrationError, TusharePaidDisabled
 from app.repositories.fund_sync import get_latest_successful_sync_time
 from app.repositories.market_reference_sync import SourceCapabilityError
 from app.services.direction_1d_spx_manual import synchronize as synchronize_spx
@@ -995,6 +995,8 @@ class LocalSyncJobManager:
             self._fail_job(job_id, "MARKET_SYNC_BASELINE_MISSING", "请先完成基金市场历史净值回填或来源代码校验。")
         except MarketNavIncrementalInProgressError:
             self._fail_job(job_id, "MARKET_SYNC_IN_PROGRESS", "已有基金市场同步正在执行，请稍后重试。")
+        except TusharePaidDisabled:
+            self._fail_job(job_id, "PAID_API_DISABLED", "Tushare 付费净值同步已停用。已授权的官网净值另行同步。")
         except TushareIntegrationError:
             self._fail_job(job_id, "MARKET_SYNC_FAILED", "基金市场净值同步未完成，请稍后重试。")
         except ValueError:
@@ -1097,6 +1099,8 @@ class LocalSyncJobManager:
             self._fail_job(job_id, "MARKET_DETAIL_BASELINE_MISSING", "请先完成基金市场目录和历史净值回填。")
         except MarketNavIncrementalInProgressError:
             self._fail_job(job_id, "MARKET_SYNC_IN_PROGRESS", "已有基金市场同步正在执行，请稍后重试。")
+        except TusharePaidDisabled:
+            self._fail_job(job_id, "PAID_API_DISABLED", "完整资料依赖已停用的 Tushare 付费接口。历史资料保留。")
         except TushareIntegrationError:
             self._fail_job(job_id, "MARKET_DETAIL_SYNC_FAILED", "基金完整资料同步未完成，请稍后重试。")
         except ValueError:
@@ -1147,6 +1151,8 @@ class LocalSyncJobManager:
                 "FREE_DATA_SYNC_CAPABILITY_DENIED",
                 "当前来源未完成接口授权核验，请先核对数据源能力登记。",
             )
+        except TusharePaidDisabled:
+            self._fail_job(job_id, "PAID_API_DISABLED", "该组合更新需要付费接口，已停用。免费股票日线仍独立采集。")
         except TushareIntegrationError:
             self._fail_job(job_id, "FREE_DATA_SYNC_FAILED", "基金资料与市场数据更新未完成，请检查来源限额或稍后重试。")
         except ValueError:

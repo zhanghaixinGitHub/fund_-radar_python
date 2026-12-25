@@ -204,14 +204,24 @@ def publish_rating(store, supplied, clock):
                  datetime.combine(date.fromisoformat(bundle["holding_date"]), time.min, UTC) + timedelta(days=210))
     require(clock() < expiry, "RATING_EXPIRED")
     stored = store.load("rating") if store.read_only else None
-    ref = stored["batch_id"] if stored else str(uuid4())
+    ref = stored.get("recalculation", stored)["batch_id"] if stored else str(uuid4())
     rating = dict(original, validUntil=expiry.isoformat(), ratingRef=ref)
     calc = computation["calculation"]
     computed = dict(status="PUBLISHED", batch_id=ref, bundle=bundle, rating=rating, valid_until=expiry.isoformat(),
                     raw_score=calc["partial_score"],
                     dimension_values={KEYS[k]: v["candidate"] for k, v in calc["dimensions"].items()})
-    record = stored if store.read_only else store.insert("rating", computed)
-    require(record == computed, "RATING_STORE_CHANGED")
+    # 月评已发布时，重算结果独立留存。Java 和业务读回只用运行中服务返回的原版月评。
+    live = cutoff.date() >= date(2026, 12, 24)
+    if live:
+        from app.services.fund_008888_sandbox_http import check_monthly, monthly
+
+        rating = stored["rating"] if store.read_only else monthly()
+        check_monthly(original, rating, cutoff)
+        require(clock() < datetime.fromisoformat(rating["validUntil"]), "MONTHLY_EXPIRED")
+        computed = dict(recalculation=computed, rating=rating)
+    saved = stored if store.read_only else store.insert("rating", computed)
+    require(saved == computed, "RATING_STORE_CHANGED")
+    record = saved["recalculation"] if live else saved
     checked = check_readback(computation, record)
     require(checked["read_back"] and record["rating"]["ratingRef"] == checked["batch_id"], "RATING_READBACK")
-    return record["rating"]
+    return saved["rating"]

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.session import get_engine
-from app.integrations.tushare import TushareIntegrationError
+from app.integrations.tushare import TushareIntegrationError, require_free_sync
 from app.integrations.tushare_market_reference import (
     TushareFundDaily,
     TushareIndexBasic,
@@ -140,6 +140,7 @@ class MarketReferenceSyncService:
         progress_reporter: ProgressReporter | None = None,
     ) -> MarketReferenceSyncResult:
         """执行场内基金、指数目录、分类、日线和权重的受控补齐。"""
+        require_free_sync(_MARKET_REFERENCE_API_NAMES)
         with _market_reference_sync_lock(self._engine):
             return self._sync_all_unlocked(
                 parent_sync_run_id=parent_sync_run_id,

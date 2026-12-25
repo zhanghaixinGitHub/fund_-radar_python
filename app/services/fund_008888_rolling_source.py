@@ -4,7 +4,7 @@ import json
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
-from app.integrations.source_request_budget import wait_for_tushare_slot
+from app.integrations import tushare_access
 from app.services import fund_008888_quotes as chip
 from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_008888_exposure import _disclosed
@@ -151,7 +151,16 @@ def _identity(ctx, request):
     return {"scope": digest(ctx), "request": request}
 
 
+def disabled(api, days):
+    """新交易日不让同键的旧付费缓存冒充免费首收。更早的历史窗口仍保留原有核验规则。"""
+    from app.services.fund_close_recovery import PUBLIC_FROM
+
+    return date.fromisoformat(days[-1]) >= PUBLIC_FROM and not tushare_access.is_free(api)
+
+
 def load(ctx, request, at, *, home=HOME):
+    if disabled(request["api"], ctx["days"]):
+        return None
     proofs = Proofs(home)
     identity = _identity(ctx, request)
     path = proofs.path("captured", digest(identity))
@@ -182,7 +191,6 @@ def acquire(ctx, request, provider, deadline, *, home=HOME, start_before=None):
             check(cfg.tushare_api_url == chip.URL and cfg.tushare_token.get_secret_value().strip()
                   and provider.source["rate_limit_per_minute"] == grant["rate"]
                   and provider.source["retention_days"] == grant["retention"], "NO_PERMISSION")
-            wait_for_tushare_slot(min(45, grant["rate"]))
             check(chip._owner() == ctx["owner_hash"] and grant_at(now(), type(provider)) == grant, "DENIED")
             at = now()
             if at >= min(start_before or deadline, deadline - timedelta(seconds=30)):
@@ -192,7 +200,10 @@ def acquire(ctx, request, provider, deadline, *, home=HOME, start_before=None):
         def fetch():
             start = now()
             check(start < deadline and required_session(start) == ctx["days"][-1], "LATE")
+            count = getattr(provider, "count", None)
             _, item = provider.query(**request, recheck_since=start)
+            if count is not None:
+                check(provider.count == count + 1, "UNVERIFIED")
             check(stamp(start) <= stamp(item["received_at"]), "LATE")
             check(chip._owner() == ctx["owner_hash"] and grant_at(now(), type(provider)) == grant, "DENIED")
             result = original(item, request, ctx, now())
@@ -207,7 +218,8 @@ def acquire(ctx, request, provider, deadline, *, home=HOME, start_before=None):
 
         # 同一供应商的冷却期也约束首收，失败次数则按各自请求分开。
         shared = Proofs(chip.DEFAULT_DIRECTORY) if home == HOME else proofs
-        attempt(proofs, identity, grant, deadline, now, fetch, throttle_proofs=shared, before_attempt=reserve)
+        attempt(proofs, identity, grant, deadline, now, fetch, throttle_proofs=shared, before_attempt=reserve,
+                provider=provider)
         return load(ctx, request, now(), home=home)
 
 

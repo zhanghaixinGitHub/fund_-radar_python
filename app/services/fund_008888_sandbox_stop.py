@@ -1,10 +1,17 @@
 """只读复核已有 008888 隔离批次。仅在临时目录回放 Stop，不创建正式派发或补签原批次。"""
 
-from datetime import datetime
+import io
+import json
+import os
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.commands.fund_daily_gate import _light_decision, _save_ticket
 from app.services import fund_daily_stop_receipt as receipts
@@ -156,17 +163,22 @@ def _mirror_originals(source, run):
     return versions
 
 
-def _replay(base, start, source, snapshot, callback_at):
-    at = source.at
-    gate = base / "g" / "funds" / CODE
+def _copy_controls(base, at, source):
     run = base / single_run_name(at, CODE)
     require(base.resolve() == base and base.drive.upper() == "D:"
             and len(str(run / "versions" / ("0" * 64 + ".json"))) <= 210, "STOP_TEMP")
-    for name in _CONTROLS:
+    for name in _CONTROLS if source else ():
         # 解开历史清单的版本指针，核对完整内容。
         value = _load(source.directory, name)
         save(run / name, value, share_materials=False)
         require(read(run / name) == value, "STOP_COPY")
+    return run
+
+
+def _replay(base, start, source, snapshot, callback_at):
+    at = source.at
+    gate = base / "g" / "funds" / CODE
+    run = _copy_controls(base, at, source)
     started = datetime.fromisoformat(start["started_at"])
     ticket = armed_ticket(run, source.state, "isolated-stop-" + CODE, started, fund_code=CODE)
     ticket["stop_protocol"] = receipts.PROTOCOL
@@ -225,3 +237,139 @@ def verify_stop(root):
         require(receipts._inputs(batch, CODE) == version, "STOP_CHANGED")
     return dict(**result, formal=False, simulation=True, published=False, read_back=True, execution_approved=False,
                 checked_at=checked.isoformat(), source_expired=checked >= deadline(start))
+
+
+def _desktop_hook(base, original, ticket, turn_id, at, native, source, snapshot):
+    """只替换临时目录绑定。保留原开票时间、预算停止和完成事件。计量器遇到目录变更会重读原日志。"""
+    from app.commands import fund_daily_gate as gate
+    from app.commands.fund_daily_prediction import run_lock
+    from app.services import fund_daily_execution as execution
+    from app.services import fund_daily_guard as guard
+
+    directory = base / "g" / "funds" / CODE
+    path = directory / "armed.json"
+    run = _copy_controls(base, at, source)
+    scratch = dict(ticket, run_dir=str(run))
+    _save_ticket(path, scratch)
+    previous = guard._read(guard._path(original, ticket), ticket)
+    save(guard._path(directory, scratch), dict(previous, key=guard._key(scratch)), share_materials=False)
+    accepted = bool(snapshot and snapshot["can_finish"])
+    phase = "STOP"
+    if source:
+        require(source.at <= at and source.binding == ticket["identity"], "STOP_BATCH")
+        phase = "FINISH" if accepted else "VERIFY"
+        if accepted:
+            require(not previous["summary"]["stop_new_work"], "STOP_ALREADY_PAUSED")
+            originals = _mirror_originals(source.directory, run)
+        receipts.prepare(directory, scratch, snapshot, phase, source.at)
+    elif ticket.get("identity"):
+        state = read(Path(ticket["run_dir"]) / "run.json")
+        receipts._bound(directory, scratch, state, at)
+        save(run / "run.json", state, share_materials=False)
+    # 提前终止不跑 BOUND/VERIFY 历史库补查，仅保存本轮已有状态。
+    require(execution.save_report(directory, scratch, source.at if source else at,
+                                  phase="FINISH" if accepted else "STOP", snapshot=snapshot), "STOP_REPORT")
+    args = SimpleNamespace(fund_code=CODE, thread_id=ticket["thread_id"])
+    payload = dict(hook_event_name="Stop", session_id=args.thread_id, turn_id=turn_id)
+    output = io.StringIO()
+    # 与正式入口一样计入检查耗时。回调答复只读回，不交给宿主触发续办。
+    started = monotonic()
+    with (run_lock(directory / "arm.lock"), redirect_stdout(output),
+          patch.object(gate, "now", lambda: at + timedelta(seconds=monotonic() - started))):
+        require(read(path) == scratch, "STOP_TICKET_CHANGED")
+        gate._hook(args, directory, path, scratch, payload, at, True, True, "enforce")
+    decision = json.loads(output.getvalue())
+    status = read(directory / "last-stop-check.json")
+    stats = read(directory / "last-hook-response.json")
+    final = read(path)
+    report = read(execution.report_path(directory, final))
+    info = status.get("guard") or {}
+    require(status["thread_id"] == args.thread_id and status["turn_id"] == turn_id
+            and stats["status"] == status["status"] and stats["report"] == "SAVED"
+            and report["phase"] == "STOP" and report["stop_invocation_id"] == status["invocation_id"]
+            == stats["invocation_id"] and report["guard"] == info and info.get("meter") == "OBSERVED"
+            and info["total_tokens"] == native["total_tokens"] and info["events"] == native["events"],
+            "STOP_NATIVE_READBACK")
+    require(status["accepted"] is accepted and (report["stop_status"] == "ACCEPTED") is accepted,
+            "STOP_DECISION")
+    if accepted:
+        receipts._check_originals(source.directory, originals)
+        require(status["status"] == "ACCEPTED" and status["receipt_phase"] == phase and decision == {}
+                and final["enabled"] is False and final["accepted_at"] == status["checked_at"], "STOP_FINISH")
+    else:
+        require(not final.get("accepted_at") and status.get("receipt_phase") != "FINISH", "STOP_EARLY")
+    return dict(stop=status["status"], accepted=accepted, receipt_phase=status.get("receipt_phase"),
+                finish="FINISH" if accepted else "NOT_REACHED", meter=info["meter"], events=info["events"],
+                token_total=info["total_tokens"], stop_new_work=info["stop_new_work"], new_work_status=info["status"],
+                reserve_tokens=info.get("reserve_tokens"), elapsed_ms=stats["elapsed_ms"], report=stats["report"],
+                continuation_requested=decision.get("decision") == "block", read_back=True, mode="enforce")
+
+
+def verify_desktop_stop(root, work, *, thread_id, turn_id, at, records, confirmed, failure=None):
+    """同一临时会话调用正式 Stop 逻辑。提前失败也核对实耗，不补造 FINISH 或派发。"""
+    from app.services import fund_daily_guard as guard
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+    from app.services.fund_daily_token_meter import measure
+    from app.services.fund_daily_usage import KEYS
+
+    day = str(at.date())
+    scratch = PROJECT / ".test-tmp"
+    home = work / "home"
+    local = work / "03-python/.local-runs"
+    original = local / "daily-recovery/funds" / CODE
+    path = original / "armed.json"
+    batch = root / "batch"
+    require(root == folder(day, root.name) and work.parent == scratch and work.name.startswith("d" + day[-2:])
+            and scratch.drive.upper() == "D:" and thread_id and turn_id and at <= now()
+            and all(p.resolve() == p for p in (work, home, path, work / ".trial-root", work / "usage.json",
+                                                batch / "objects", batch / "versions", *(batch / n for n in _CONTROLS)))
+            and (work / ".trial-root").read_text("utf8") == "008888 isolated", "STOP_DESKTOP")
+    usage = json.loads((work / "usage.json").read_text("utf8"))
+    require(usage["thread_id"] == thread_id and usage["records"] == records and records
+            and records[-1]["cumulative"] == confirmed > 0, "STOP_USAGE")
+    stamp = dict(formal=False, simulation=True, published=False, execution_approved=False,
+                 actual_desktop_hook=False, simulated_ticket=True, continuation_sent=False,
+                 failure=failure, replay_at=at.isoformat(), checked_at=now().isoformat())
+    if not path.exists():
+        require(failure, "STOP_NO_TICKET")
+        return dict(**stamp, stop="NOT_ARMED", accepted=False, read_back=False, finish="NOT_REACHED",
+                    meter="SESSION_ONLY", token_total=confirmed, events=len(records))
+    ticket = read(path)
+    run = local / single_run_name(at, CODE)
+    require(ticket["day"] == day and ticket["fund_code"] == CODE and ticket["thread_id"] == thread_id
+            and ticket["enabled"] is True and ticket["stop_protocol"] == receipts.PROTOCOL
+            and guard.mode(ticket) == "enforce" and ticket["token_reserve"] == guard.WAIT_POLICY
+            and ticket["run_dir"] == str(run) and (run / "run.json").resolve() == run / "run.json"
+            and not ticket.get("independent_rerun"), "STOP_TICKET")
+    native = measure(ticket, at, home=home)
+    require(native["status"] == "OBSERVED" and native["children"] == 0 and native["events"] == len(records)
+            and native["total_tokens"] == confirmed
+            and all(native[key] == sum(r["usage"][key] for r in records) for key in KEYS), "STOP_METER")
+    source = snapshot = None
+    with (isolated_directory(batch / "objects"),
+          patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=thread_id),
+          TemporaryDirectory(dir=scratch, prefix="sh-") as tmp):
+        if failure and (root / "validation.json").is_file():
+            failed = _load(root, "validation.json")
+            require(failed["passed"] is False and failed["formal"] is False, "STOP_FAILURE")
+            rejected = any(reason.startswith(_BUSINESS_BLOCKERS) for reason in failed["blockers"])
+        else:
+            rejected = False
+        if not failure or rejected:
+            version = receipts._inputs(batch, CODE)
+            _, source, snapshot, finished = _source(root, now())
+            require(snapshot["can_finish"] is (not failure) and finished <= at
+                    and source.state.get("quote_policy") == QUOTE_POLICY, "STOP_SCOPE")
+        elif (root / "prepared.json").is_file() and ticket.get("identity"):
+            _, _, state = binding(root)
+            require(state == read(run / "run.json") and state.get("quote_policy") == QUOTE_POLICY, "STOP_SCOPE")
+        if not failure:
+            require(len(records) == 5 and confirmed < guard.LIMIT, "STOP_BUDGET")
+            response = _load(root, "model-response.json")
+            require(response["session_hash"] == digest(thread_id) and response["review_index"] == 3
+                    and all(response["usage"][k] == records[2]["usage"][k] for k in KEYS), "STOP_REVIEW_SESSION")
+        result = _desktop_hook(Path(tmp), original, ticket, turn_id, at, native, source, snapshot)
+        if source:
+            require(receipts._inputs(batch, CODE) == version, "STOP_CHANGED")
+        require(read(path) == ticket, "STOP_TICKET_CHANGED")
+    return dict(**stamp, **result)

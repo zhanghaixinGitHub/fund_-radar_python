@@ -30,7 +30,38 @@ def attach_chip_review(directory, result):
     result["guard"] = {**guard, **short["guard"]}
 
 
-def verify_readback(commander, result, scope, results, specialized_checks_ok, original_storage):
+def verify_announcement_readback(directory, state, advice, result, code, day, *, clock):
+    """正式与隔离均从本轮建议和公告原件重新核对。调用方负责各自的预算与存储边界。"""
+    checks = {"advice_has_current_company_evidence": any(
+        row.get("fund_code") == code and row.get("announcement_evidence_current") for row in advice)}
+    verified = True
+    if code == "008888" and day >= "2026-12-24":
+        from app.services.fund_008888_announcement_check import verify
+
+        review = verify(directory, state, advice, at=clock())
+        result["announcement_review"] = review
+        result["issues"].extend(review["issues"])
+        checks = review["checks"]
+        verified = review["passed"] is True and not review["issues"]
+    elif code == "008888":
+        from app.services.fund_material_news import current as current_news
+
+        news = current_news(code)
+        checks["news_checked_today"] = str(news.get("checkedAt") or "")[:10] == day
+    result["announcement_check"] = checks
+    body_ok = any(row.get("fund_code") == code and row.get("advice_body_current") is True for row in advice)
+    result["advice_body_verified"] = body_ok
+    if not verified or not all(checks.values()):
+        result["issues"].append("ANNOUNCEMENTS_NOT_VERIFIED")
+    if not body_ok:
+        result["issues"].append("ADVICE_BODY_NOT_VERIFIED")
+    if not (verified and all(checks.values()) and body_ok):
+        result["status"] = "INCOMPLETE"
+        return False
+    return True
+
+
+def verify_readback(commander, result, scope, results, specialized_checks_ok, original_storage, *, quality=None):
     """核对独立读回的业务项，并把结果绑定到本轮指挥记录和清单版本。此处不写通过状态。"""
     result.update(
         commander_identity=commander.binding,
@@ -44,13 +75,70 @@ def verify_readback(commander, result, scope, results, specialized_checks_ok, or
                                 "REASSESSMENT_REQUIRED", "REASSESSMENT_CHECK_FAILED"}
                       for issue in result["issues"]),
     )
+    if quality is not None:
+        result["daily_quality"] = quality
+        if quality["passed"] is not True:
+            result["holdings_results_verified"] = False
+            result["status"] = "INCOMPLETE"
+            result["issues"].extend(issue for issue in quality["issues"] if issue not in result["issues"])
 
 
-def verify_live(directory, state, backend):
-    """独立重读本人归档、当前评分和建议；不把隔离回执的通过当作线上验收。"""
+def _history_binding(state):
+    from app.services.direction_1d_protocol import digest
+    from app.services.fund_daily_commander import identity
+
+    return digest([identity(state), state.get("prediction_outcomes"), state.get("one_day_outcomes")])
+
+
+def collect_history(directory, state, backend, scope):
+    """原到期流程只执行一次。008888 在后置清单核对前执行，其他入口沿用原顺序。"""
     import httpx
     from sqlalchemy.exc import SQLAlchemyError
 
+    from app.services.fund_materials_store import versioned_save
+
+    errors, status = {}, None
+    for key, check in (
+        ("prediction_outcomes", lambda: backend.prediction_outcomes(scope)),
+        ("one_day_outcomes", backend.one_day_outcomes),
+        ("one_day_readback", backend.one_day_outcome_status),
+    ):
+        assert_daily_budget(directory, now())
+        try:
+            value = check()
+        except (httpx.HTTPError, SQLAlchemyError, ValueError, RuntimeError) as error:
+            # 历史结果访问失败留待重查，存储错误仍由上层按工程规则停止。
+            errors[key] = type(error).__name__
+            continue
+        if key == "one_day_readback":
+            status = value
+        else:
+            state[key] = value
+            assert_daily_budget(directory, now())
+            versioned_save(directory / "run.json", state)
+    return dict(errors=errors, status=status, binding=_history_binding(state))
+
+
+def _read_history(directory, state, backend, scope, history):
+    if history is None:
+        history = collect_history(directory, state, backend, scope)
+    else:
+        # 仅复用当前处理栈返回的同批结果，不从旧目录恢复、也不接受外部传入的完成标志。
+        if (scope != ["008888"] or state["scope"] != scope or history["binding"] != _history_binding(state)):
+            raise ValueError("COMMANDER_HISTORY_CHANGED")
+        for key, name in (("prediction_outcomes", "prediction"), ("one_day_outcomes", "one-day")):
+            if key in history["errors"]:
+                continue
+            original = dict(state[key])
+            if key == "one_day_outcomes":
+                original.pop("natural_month_endpoints", None)
+            if original.get("scope") != scope or read(directory / f"{name}-outcomes.json") != original:
+                raise ValueError("COMMANDER_HISTORY_CHANGED")
+    return history["errors"], history["status"]
+
+
+def verify_live(directory, state, backend, *, history=None):
+    """独立重读本人归档、当前评分和建议；不把隔离回执的通过当作线上验收。"""
     from app.commands.fund_daily_check import assess, read_supplement_check
     from app.services.fund_daily_advice import read_saved_advice
     from app.services.fund_daily_commander import aggregate_business, business_result, identity
@@ -100,25 +188,7 @@ def verify_live(directory, state, backend):
         results[code] = business_result(row, state, code)
     assert_daily_budget(directory, now())
     aggregate_business(directory, state)
-    history_errors, history_status = {}, None
-    for key, check in (
-        ("prediction_outcomes", lambda: backend.prediction_outcomes(scope)),
-        ("one_day_outcomes", backend.one_day_outcomes),
-        ("one_day_readback", backend.one_day_outcome_status),
-    ):
-        assert_daily_budget(directory, now())
-        try:
-            value = check()
-        except (httpx.HTTPError, SQLAlchemyError, ValueError, RuntimeError) as error:
-            # 历史结果访问失败留待重查，存储错误仍由上层按工程规则停止。
-            history_errors[key] = type(error).__name__
-            continue
-        if key == "one_day_readback":
-            history_status = value
-        else:
-            state[key] = value
-            assert_daily_budget(directory, now())
-            versioned_save(directory / "run.json", state)
+    history_errors, history_status = _read_history(directory, state, backend, scope, history)
     if state.get("supplement_run_id"):
         state["materials_terminal"] = {"mode": "FUND_CHECKLIST", "job_id": state["supplement_run_id"],
                                        "terminal": True, "status": state.get("supplements", {}).get("status")}
@@ -142,38 +212,22 @@ def verify_live(directory, state, backend):
         result["status"] = "INCOMPLETE"
     specialized_checks_ok = True
     if check_announcements:
-        code = scope[0]
-        check = {"advice_has_current_company_evidence": any(
-            row.get("fund_code") == code and row.get("announcement_evidence_current") for row in advice)}
-        if code == "008888":
-            from app.services.fund_material_news import current as current_news
-
-            news = current_news(code)
-            check["news_checked_today"] = str(news.get("checkedAt") or "")[:10] == at[:10]
-        result["announcement_check"] = check
-        body_ok = any(row.get("fund_code") == code and row.get("advice_body_current") for row in advice)
-        result["advice_body_verified"] = body_ok
-        if not all(check.values()):
-            result["issues"].append("ANNOUNCEMENTS_NOT_VERIFIED")
-        if not body_ok:
-            result["issues"].append("ADVICE_BODY_NOT_VERIFIED")
-        specialized_checks_ok = all(check.values()) and body_ok
-        if not specialized_checks_ok:
-            result["status"] = "INCOMPLETE"
+        if scope[0] == "008888" and at[:10] >= "2026-12-24":
+            assert_daily_budget(directory, now())
+        specialized_checks_ok = verify_announcement_readback(
+            directory, state, advice, result, scope[0], at[:10], clock=now)
     c = Commander(directory, state, now())
     original_storage = audit_supplement_originals(directory)
     if original_storage["status"] != "PASSED":
         return c.snapshot(original_storage=original_storage)
     # 原件存储通过后，独立核验本轮持仓的交付和时效。
-    verify_readback(c, result, scope, results, specialized_checks_ok, original_storage)
+    quality = None
     if code := quality_code(state):
         assert_daily_budget(directory, now())
         quality = verify_quality(directory, state, c.business(code), advice)
-        result["daily_quality"] = quality
-        if not quality["passed"]:
-            result["holdings_results_verified"] = False
-            result["status"] = "INCOMPLETE"
-            result["issues"].extend(quality["issues"])
+        if not isinstance(quality, dict):
+            raise ValueError("COMMANDER_DAILY_QUALITY_MISSING")
+    verify_readback(c, result, scope, results, specialized_checks_ok, original_storage, quality=quality)
     assert_daily_budget(directory, now())
     versioned_save(directory / "commander-live-check.json", result)
     return Commander(directory, state, now()).snapshot(original_storage=original_storage)

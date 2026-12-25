@@ -27,6 +27,7 @@ def launch(tmp_path, monkeypatch):
     (home / "sqlite").mkdir(parents=True)
     monkeypatch.setattr("app.services.fund_materials_store.PROJECT", project)
     monkeypatch.setattr(check, "PROJECT", project)
+    monkeypatch.setattr(check, "verify_running_services", lambda: {"python": "a" * 64, "java": "b" * 64})
     monkeypatch.setattr(check, "now", lambda: AT)
     monkeypatch.setenv("CODEX_HOME", str(home))
     monkeypatch.setenv("CODEX_THREAD_ID", THREAD)

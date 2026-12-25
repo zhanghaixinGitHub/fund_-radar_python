@@ -170,7 +170,7 @@ def test_publisher_eligibility_is_limited_to_approved_share(code, nav, admitted)
 
 
 @pytest.mark.parametrize("status,count", [("FAILED", 0), ("PARTIAL_SUCCESS", 2), ("SUCCEEDED", 0)])
-def test_returned_failure_never_advances_dividend_time(monkeypatch, status, count):
+def test_returned_failure_never_advances_dividend_time(monkeypatch, status, count, historical_tushare):
     from app.services import simulation_market as service
 
     session = MagicMock()
@@ -190,7 +190,7 @@ def test_returned_failure_never_advances_dividend_time(monkeypatch, status, coun
 
 
 @pytest.mark.parametrize("ts_code", ["018853.OF", "510050.SH", "159915.SZ"])
-def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(monkeypatch, ts_code):
+def test_market_refresh_checks_nav_and_dividends_for_every_registered_market(monkeypatch, ts_code, historical_tushare):
     """放开场内外类型后，两种资料都必须进入刷新流程；测试不请求真实供应商。"""
     from app.services import simulation_market as service
 
@@ -270,7 +270,7 @@ def test_official_nav_is_preferred_and_conflicts_are_rejected():
         merge_nav_sources([(provider, "TUSHARE_PRO_FUND"), (official, "DBFUND_OFFICIAL_NAV")])
 
 
-def test_official_nav_failure_still_uses_tushare_fallback(monkeypatch):
+def test_official_nav_failure_still_uses_tushare_fallback(monkeypatch, historical_tushare):
     from app.services import simulation_market as service
 
     session = MagicMock()

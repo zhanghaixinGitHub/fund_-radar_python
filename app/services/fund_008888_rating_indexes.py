@@ -9,7 +9,7 @@ from time import monotonic
 import httpx
 
 from app.core.config import get_settings
-from app.integrations.source_request_budget import wait_for_tushare_slot
+from app.integrations import tushare_access
 from app.services import fund_008888_history as history
 from app.services import fund_008888_rating_documents as docs
 from app.services import fund_exposure_quotes as quotes
@@ -190,6 +190,7 @@ def apply_existing(session, scope, cutoff, dates, available):
 
 
 def _basic(client, query, config, grant):
+    tushare_access.reserve_free(BASIC, query["params"], min(45, grant["rate"]))
     token = config.tushare_token.get_secret_value()
     payload = dict(api_name=BASIC, token=token, params=query["params"], fields=",".join(query["fields"]))
     with client.stream("POST", URL, json=payload) as response:
@@ -253,7 +254,6 @@ def discover_990001():
 
     def fetch(binding):
         nonlocal requests
-        wait_for_tushare_slot(min(45, grant["rate"]))
         _verify(context)
         started = now()
         check(monotonic() < deadline and started < history.NEXT_MONTH, "LATE")
@@ -302,7 +302,6 @@ def acquire():
         q = binding["query"]
         if q["api"] == DAILY:
             check(not location_exists(quotes.ROOT / "quote-receipts" / (digest(q) + ".json")), "REVISION_PENDING")
-        wait_for_tushare_slot(min(45, grant["rate"]))
         _verify(context)
         started = now()
         check(monotonic() < deadline and started < history.NEXT_MONTH, "LATE")

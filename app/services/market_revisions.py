@@ -1,4 +1,4 @@
-"""批量检查已保存行情的内容版本；只读本地库，不获取外部行情或个人账目。"""
+"""只读本地行情和版本。008888 模拟结算另核本人账户起点及本地凭证，不获取外部行情。"""
 
 import hashlib
 import json
@@ -7,9 +7,11 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from app.db.session import get_engine
+from app.models.fund import NavDaily
 from app.repositories.fund_sync import TUSHARE_SOURCE_CODE
 from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES
 from app.services.trading_calendar import load_current_calendar
@@ -109,8 +111,42 @@ def revision_of(row: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _eid_revisions(connection, items, rows, at):
+    """只唤醒 008888 的账本复核。公告检索不能把到期标签或分红证明改成已齐。"""
+    queries = {q.key: q for q in items if q.kind == "SIMULATION" and q.fund_code == "008888"}
+    if not queries:
+        return
+    from app.services.simulation_dividend_eid import signed_revision
+    from app.services.simulation_market import _eid_source, _eid_visible
+
+    with Session(connection) as session:
+        source = _eid_source(session)
+        if source is None:
+            return
+        # 一次查询合并相同基金的多个区间。沿用账本读价条件，日线失效时版本同步变化。
+        statement = select(NavDaily).where(
+            NavDaily.fund_code == "008888", NavDaily.source_id == source.source_id, NavDaily.unit_nav > 0,
+            NavDaily.nav_date.between(min(q.start_date for q in queries.values()),
+                                      max(q.end_date for q in queries.values())),
+        ).order_by(NavDaily.nav_date)
+        prices = [(n.nav_date, n.content_hash, n.source_published_at) for n in session.scalars(statement)
+                  if _eid_visible(n, source, at)]
+        interval = signed_revision(session) if prices else None
+        for row in rows:
+            query = queries.get(row["key"])
+            if query is None:
+                continue
+            points = [p for p in prices if query.start_date <= p[0] <= query.end_date]
+            if points:
+                row["eid_nav_version"] = [source.source_id, source.authorization_verified_at, points]
+                if interval:
+                    row["eid_interval_proof"] = interval
+                row["ready"] = bool(row["ready"] or points[-1][0] == query.end_date)
+
+
 def read_revisions(request: RevisionRequest) -> dict:
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    at = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = at.date()
     with get_engine().connect() as connection:
         rows = [dict(row) for row in (
             connection.execute(
@@ -127,6 +163,7 @@ def read_revisions(request: RevisionRequest) -> dict:
         from app.services.simulation_dividend_coverage import add_revisions
 
         add_revisions(connection, request.items, rows)
+        _eid_revisions(connection, request.items, rows, at)
         official_items = [q for q in request.items if q.fund_code in OFFICIAL_NAV_CODES]
         if official_items:
             official_rows = connection.execute(

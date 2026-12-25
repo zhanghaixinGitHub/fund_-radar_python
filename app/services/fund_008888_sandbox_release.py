@@ -7,8 +7,9 @@ from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.commands.fund_daily_commander import verify_readback
+from app.commands.fund_daily_commander import verify_announcement_readback, verify_readback
 from app.services import daily_shared_inputs as shared
+from app.services import fund_008888_sandbox_http as transport
 from app.services import fund_008888_sandbox_release_advice as advice_service
 from app.services import fund_008888_sandbox_release_store as release
 from app.services.direction_1d_protocol import digest
@@ -110,7 +111,13 @@ def _verify(store, business, forecast, clock, guard, problems):
     delivered = business_result(persisted, state, CODE)
     live = dict(checked_at=clock().isoformat(), issues=list(problems), daily_quality=quality,
                 advice_readback=[item], sandbox_008888="FRESH_V1", formal=False)
-    verify_readback(command, live, [CODE], {CODE: delivered}, checks and not problems, original)
+    day = scope_of(state).cutoff[:10]
+    if day >= "2026-12-24":
+        transport.verify(store, store.load("advice")["reads"], clock)
+        verify_announcement_readback(batch, state, [item], live, CODE, day, clock=clock)
+        problems[:] = live["issues"]
+        guard()
+    verify_readback(command, live, [CODE], {CODE: delivered}, checks and not problems, original, quality=quality)
     live["status"] = "SUCCEEDED" if live["holdings_results_verified"] else "INCOMPLETE"
     path = _local(batch, "commander-live-check.json")
     save(path, live, share_materials=False)
@@ -157,6 +164,7 @@ def _run(batch, state, trial_directory, account, rating, advice, clock, guard, r
         store.allow_advice = True
     else:
         forecast = store.insert("presentation", forecast)
+    transport.publish_evidence(store, periods, clock, guard)
     report, execution = advice_service.advise(store, forecast, rated, account, clock)
     reference = store.load("advice")["reference_terms"]
     result["account"] = dict(status=execution["status"], missing=execution.get("missing", []),
@@ -308,6 +316,15 @@ def _recheck(batch, state, trial, expected, account, advice, clock):
 
     quality = verify_quality(batch, current, business, business["advice"]["items"], release_reader=reader)
     live = read(batch / "commander-live-check.json")
+    day = scope_of(current).cutoff[:10]
+    if day >= "2026-12-24":
+        transport.verify(store, store.load("advice")["reads"], clock)
+        checked = datetime.fromisoformat(live["announcement_review"].get("checked_at", live["checked_at"]))
+        replay = {"issues": []}
+        ok = verify_announcement_readback(
+            batch, current, business["advice"]["items"], replay, CODE, day, clock=lambda: checked)
+        require(all(live[k] == replay[k] for k in ("announcement_review", "announcement_check", "advice_body_verified"))
+                and (ok or not expected["passed"]), "ANNOUNCEMENTS_CHANGED")
     snapshot = Commander(batch, current, clock()).snapshot(check_originals=True)
     require(live["daily_quality"] == quality and live["commander_identity"] == snapshot["identity"]
             and live["commander_fingerprint"] == snapshot["verification_fingerprint"]

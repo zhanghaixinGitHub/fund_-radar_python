@@ -41,6 +41,8 @@ from app.services.simulation_recovery import check_storage
 
 
 def _start(batch, day, job_id, started):
+    from app.services.fund_008888_auto_index import QUOTE_POLICY
+
     require(batch == folder(day, batch.parent.name) / "batch" and batch.resolve() == batch, "PATH")
     require(str(UUID(job_id)) == job_id and UUID(job_id).version == 4, "JOB")
     cutoff = cutoff_for(day)
@@ -56,7 +58,8 @@ def _start(batch, day, job_id, started):
     owner = owner_id()
     selection = select_single_holding(CODE, _holdings(owner, CODE))
     require(selection["ranked"] == [{"fund_code": CODE}], "HOLDING")
-    state = dict(sandbox_008888="FRESH_V1", sandbox_only=True, formal=False, published=False,
+    state = dict(sandbox_008888="FRESH_V1", sandbox_only=True, formal=False, published=False, quote_policy=QUOTE_POLICY,
+                 announcement_history="OWNER_ORIGINALS_V1",
                  workflow_version="HOLDINGS_END_TO_END_V1", owner_user_id=owner, scope=[CODE],
                  scope_hash=digest([CODE]), scope_selection=selection, window=planning,
                  status="CHECKING", supplement_run_id=job_id, checklist_day=day, funds={},
@@ -147,7 +150,7 @@ def _sign(batch, state, catalog, previous, deadline, guard):
     require(observed and observed["identity"]["job_id"] == state["supplement_run_id"]
             and observed["evidence_eligible"] is False and observed["shared_cache_hits"] == 0, "DISCOVERY")
     additions = auto.stage(batch, state, catalog["tasks"], previous, source=batch,
-                           guard=guard, clock=now, deadline=deadline, formal_quotes=False)
+                           guard=guard, clock=now, deadline=deadline, formal_quotes=True)
     guard()
     rows = stage_if_available(batch, state, list((previous | additions).values()), guard=guard)
     guard()
@@ -160,6 +163,14 @@ def _sign(batch, state, catalog, previous, deadline, guard):
 
 
 def _audit(batch, state, profile, public, cutoff, rows, added):
+    # 阶段性签收可以含缺件。此时只读回原清单并保留未通过状态，交给与正式任务相同的
+    # _freeze 在审阅前拦截。禁止提前以独立报告的检查结果替代主清单。
+    missing = [r["field"] for r in rows if r["field"].startswith("CLOSE:") and not r.get("evidence_index_ref")]
+    if missing:
+        counts = auto.audit(batch, state, rows)
+        require(counts == auto.summary(rows), "RECEIPTS")
+        return dict(counts=counts, added=added, fields={r["field"]: r["status"] for r in rows},
+                    critical_pending=missing, work=progress(rows), checks_passed=False, published=False)
     checks = check_ledger(batch, state, CODE, cutoff, {"ratings": {"readback": [public]}},
                           company_symbols=[r["security"] for r in profile["market_portfolio"]["watch"]])
     counts = checks["local_receipts"]

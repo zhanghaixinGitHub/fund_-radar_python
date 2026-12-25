@@ -10,6 +10,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from app.db.session import get_engine
+from app.integrations import tushare_access
 from app.repositories import direction_1d as repo
 from app.services.direction_1d_data import inventory
 from app.services.direction_1d_protocol import canonical, window
@@ -26,6 +27,12 @@ def sync_missing(codes):
 
     result = []
     coverage = inventory(codes)
+    if not tushare_access.is_free("fund_nav"):
+        # 旧训练标签只接纳原同源净值，不能拿另一来源或过期数据补签。
+        return {"actions": [
+            dict(fund_code=row["fund_code"], status="DATA_PENDING", api="fund_nav", error_type="PAID_API_DISABLED")
+            for row in coverage["items"] if row.get("group_id") and row.get("missing_dates")
+        ], "after": coverage}
     service = TushareFundSyncService()
     for f in coverage["items"]:
         if not f.get("group_id") or not f.get("missing_dates"):
@@ -312,6 +319,8 @@ def sync_answer(payload):
     """答案缺失时异步补T到U的公共净值；每基金30分钟一个幂等作业，沿用原数据锁。"""
     from app.services.tushare_fund_sync import TushareFundSyncService
 
+    if not tushare_access.is_free("fund_nav"):
+        raise ValueError("PAID_API_DISABLED")
     code = payload["fund_code"]
     with get_engine().connect() as c:
         if not c.execute(text("SELECT pg_try_advisory_lock(721104,:code)"), {"code": int(code)}).scalar():

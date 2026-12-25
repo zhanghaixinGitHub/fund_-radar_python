@@ -339,7 +339,7 @@ class DailySupplements:
             )
         attempt = self.requests[key]
         if attempt.get("status") in {"AVAILABLE", "BASE_NAV_PRESENT"} and attempt.get("nav_input_hash"):
-            return verified("正式净值库与 Tushare fund_nav", f"{code} 本份额 {day} 正式净值已读回。",
+            return verified(attempt.get("source") or "正式净值库", f"{code} 本份额 {day} 正式净值已读回。",
                             attempt, new=attempt["status"] == "AVAILABLE")
         source = "https://api.fund.eastmoney.com/f10/lsjz"
         payload, proof = self.request_json(source, {

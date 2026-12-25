@@ -8,6 +8,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.integrations import tushare_sprint_futures_holdings as parser
+from app.integrations.tushare_access import reserve_free
 from app.services import direction_1d_sprint as base
 from app.services import direction_1d_sprint_current_basis_data as quote_live
 from app.services import direction_1d_sprint_futures_member_data as data
@@ -86,6 +87,7 @@ def fetch(request_query):
     require(cfg.tushare_api_url == URL, "LIVE_URL_CHANGED")
     token = cfg.tushare_token.get_secret_value()
     require(bool(token), "LIVE_TOKEN_MISSING")
+    reserve_free(request_query["api_name"], request_query["params"])
     began = monotonic()
     with httpx.Client(timeout=httpx.Timeout(20, connect=5), follow_redirects=False) as client:
         with client.stream("POST", URL, json=request_query | {"token": token}) as response:

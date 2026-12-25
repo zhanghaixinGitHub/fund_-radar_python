@@ -10,10 +10,12 @@ from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.session import get_nav_preview_engine
+from app.integrations import tushare_access
 from app.models.fund import FundShareClass
 from app.services.fund_exposure_common import now
 from app.services.fund_materials_store import versioned_save
 from app.services.fund_prediction_nav_identity import current_nav_identity, nav_identity
+from app.services.official_fund_nav import DBFUND_SOURCE_CODE, OFFICIAL_NAV_CODES, sync_official_nav
 from app.services.tushare_fund_sync import TushareFundSyncService
 
 
@@ -30,12 +32,37 @@ def market_source_code(code: str) -> str:
     return registered
 
 
+def _official_only(code, day, output, before):
+    """仅用已授权的管理人来源补指定日，仍以正式净值库读回为准。"""
+    result = dict(fund_code=code, base_nav_date=str(day), attempted_at=now().isoformat(),
+                  status="PAID_API_DISABLED", nav_input_hash=before, receipts=[])
+    if code in OFFICIAL_NAV_CODES:
+        result.update(source=DBFUND_SOURCE_CODE, status="SOURCE_READ_FAILED")
+        try:
+            item = sync_official_nav(code, day, day)
+            if not item or item["source"] != DBFUND_SOURCE_CODE or item["fund_code"] != code:
+                raise ValueError("OFFICIAL_NAV_BINDING")
+            after = current_nav_identity(code, day)
+            result["receipts"].append(dict(source=item["source"], sha256=item["receipt_sha256"],
+                                           rows=item["fetched_count"], day=str(day)))
+            if item["fetched_count"] == 1 and item["latest_nav_date"] == day and after != before:
+                result.update(status="AVAILABLE", nav_input_hash=after)
+            elif item["fetched_count"] == 0:
+                result["status"] = "WAITING_NAV"
+        except Exception as error:
+            result["failure"] = type(error).__name__
+    versioned_save(output / "receipt.json", result)
+    return result
+
+
 def refresh_missing_nav(code, base_date, output, *, service_factory=TushareFundSyncService):
     day = date.fromisoformat(str(base_date))
     before = current_nav_identity(code, day)
     if before != nav_identity([], day):
         return {"status": "BASE_NAV_PRESENT", "nav_input_hash": before}
     output = Path(output)
+    if not tushare_access.is_free("fund_nav"):
+        return _official_only(code, day, output, before)
     receipts = []
     secret = get_settings().tushare_token.get_secret_value().encode()
     service = service_factory()

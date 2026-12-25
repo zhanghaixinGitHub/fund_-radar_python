@@ -75,6 +75,24 @@ def setup(tmp_path, monkeypatch):
     return tmp_path, state, raw, portfolio, proof, books
 
 
+@pytest.mark.parametrize("issue", [
+    "分红核验日期早于最新净值，等待后台更新后结算。", "分红资料尚未核验，暂不确认交易和收益。",
+])
+def test_dividend_hold_does_not_verify_position_or_disclose_raw_issue(setup, issue):
+    path, state, raw, portfolio, *_ = setup
+    raw["issue"] = portfolio[CODE]["issue"] = issue
+    row = _run(path, state, {"advice_ledger"})["advice_ledger"]
+    assert row["status"] == "REVIEW_REQUIRED"
+    assert row["observations"]["position_issue"] == "POSITION_DIVIDEND_PENDING"
+    assert not row["observations"]["checks"]["position_checked"]
+    assert not row["observations"]["execution_approved"]
+    assert issue not in json.dumps(row, ensure_ascii=False)
+    raw["issue"] = portfolio[CODE]["issue"] = "unrelated-private-error"
+    row = _run(path, state, {"advice_ledger"})["advice_ledger"]
+    assert "position_issue" not in row["observations"] and "unrelated-private-error" not in str(row)
+    assert row["status"] == "REVIEW_REQUIRED"
+
+
 def test_only_verified_items_no_private_data_or_query_clock(setup, monkeypatch):
     path, state, *_ = setup
     first = _run(path, state)
@@ -234,3 +252,45 @@ def test_predictions_wait_for_same_published_version_and_real_dates(setup, monke
     periods[-1]["record_ids"] = [f"another:{CODE}:M6_V1"]
     save(file, business, share_materials=False, replace=True)
     assert not _run(path, state, fields)
+
+
+@pytest.mark.parametrize("change", [None, "wrong_hash", "wrong_job", "no_missing", "stale", "report_id"])
+def test_pending_account_can_only_record_real_linked_readbacks(setup, monkeypatch, change):
+    from app.commands.verify_holding_advice import VERSION
+    from app.services import fund_daily_quality, fund_rating
+
+    path, state, raw, portfolio, *_ = setup
+    scope = scope_of(state)
+    periods = [dict(horizon=k, review_complete=True, direction_available=True, record_ids=[f"release:{CODE}:{k}"])
+               for k in PERIODS]
+    item = dict(checklist_current_predictions=True, checklist_verified=["advice_rating"], fund_code=CODE,
+                report_id="same", decision="HOLD", advice_state="QUALIFIED", inputs_current=True, read_back=True)
+    execution = dict(status="PENDING", code=CODE, binding="wrong" if change == "wrong_job" else digest(scope.keys()),
+                     missing=[] if change == "no_missing" else ["POSITION_REVIEW"])
+    execution["receipt_hash"] = "wrong" if change == "wrong_hash" else digest(execution)
+    rating = dict(fundCode=CODE, status="SCORED", ratingRef="version")
+    business = dict(identity=identity(state), fund_code=CODE, periods=periods,
+                    ratings=dict(scope=[CODE], readback=[rating], checklist_month_covered=[CODE]),
+                    advice=dict(items=[item], f03_execution=execution))
+    save(path / "fund-business" / CODE / "business-status.json", business, share_materials=False)
+    view = dict(fundCode=CODE, adoptedAt=scope.cutoff, releaseId="release", periods=[
+        dict(horizonId=k, kind="DATED_ANALYSIS", endDate="2026-12-28") for k in PERIODS])
+    report = dict(reportId="other" if change == "report_id" else "same", strategyVersion=VERSION,
+                  decision="HOLD", adviceState="QUALIFIED", fundCode=CODE, generatedAt=NOW.isoformat(),
+                  validUntil=(NOW if change == "stale" else NOW + timedelta(days=1)).isoformat(),
+                  predictionSnapshot=view, periodAssessments=view["periods"], ratingSnapshot=rating,
+                  diagnosisSnapshot=dict(fundCode=CODE, items=[{}] * 7))
+    monkeypatch.setattr(auto, "_load", lambda *a, **kw: (raw, portfolio, report))
+    monkeypatch.setattr(fund_daily_quality, "rating_breakdown", lambda *a, **kw: dict(kind="估算评分"))
+    monkeypatch.setattr(fund_rating, "read", lambda *a, **kw: rating)
+    monkeypatch.setattr(quality, "_check_release", lambda *a: True)
+    monkeypatch.setattr(quality, "_read_release", lambda *a: (
+        dict(published_view=view), [], datetime.fromisoformat(scope.cutoff)))
+    fields = {"advice_rating", "advice_predictions"}
+    checked = _run(path, state, fields)
+    if change:
+        assert checked == {}
+    else:
+        assert set(checked) == fields
+        assert all(r["status"] == "REVIEW_REQUIRED" and r["observations"]["pending"] == ["ACCOUNT_EXECUTION"]
+                   and r["observations"]["execution_approved"] is False for r in checked.values())

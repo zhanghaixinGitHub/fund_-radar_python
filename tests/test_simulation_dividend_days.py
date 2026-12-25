@@ -30,7 +30,7 @@ def payload(*rows, more=False, **metadata):
 
 
 @pytest.fixture
-def fixture(tmp_path, monkeypatch):
+def fixture(tmp_path, monkeypatch, historical_tushare):
     clock = [TODAY]
     monkeypatch.setattr(source, "ROOT", tmp_path)
     monkeypatch.setattr(common, "ROOT", tmp_path)

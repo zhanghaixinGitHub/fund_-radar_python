@@ -16,8 +16,10 @@ from typing import Any
 
 import httpx
 
+from app.integrations import tushare_access
 from app.integrations.tushare import (
     TushareIntegrationError,
+    TusharePaidDisabled,
     _optional_date,
     _optional_decimal,
     _optional_signed_decimal,
@@ -317,6 +319,7 @@ class TushareMarketReferenceClient:
         last_error: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
+                tushare_access.reserve_free(api_name, payload["params"])
                 response = self._client.post(self._api_url, json=payload)
                 if response.status_code in _RETRYABLE_HTTP_STATUS_CODES:
                     raise TushareIntegrationError(
@@ -324,6 +327,10 @@ class TushareMarketReferenceClient:
                     )
                 response.raise_for_status()
                 return _parse_response(api_name, response.json())
+            except tushare_access.TushareAccessDenied as error:
+                if str(error) == "PAID_API_DISABLED":
+                    raise TusharePaidDisabled(api_name) from error
+                raise TushareIntegrationError(api_name, str(error)) from error
             except TushareIntegrationError as error:
                 if not error.retryable:
                     raise

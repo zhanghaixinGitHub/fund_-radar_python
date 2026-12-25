@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from app.integrations.tushare import TushareIntegrationError
+from app.integrations.tushare import TushareIntegrationError, TusharePaidDisabled
+from app.integrations.tushare_access import TushareAccessDenied
 from app.repositories import fund_evidence_index as repo
 from app.services.direction_1d_protocol import ZONE, digest
 from app.services.fund_daily_evidence import reject_directory_evidence
@@ -26,7 +27,7 @@ from app.services.fund_evidence_quotes import (
 )
 from app.services.fund_source_qualification import page_check
 
-DENIED = {"DENIED", "NO_PERMISSION", "EXPIRED"}
+DENIED = {"DENIED", "NO_PERMISSION", "EXPIRED", "PAID_API_DISABLED", "FREE_DAILY_LIMIT"}
 CONFLICT = {"CONFLICT", "REVISION_PENDING", "AMBIGUOUS", "VERSION_CHANGED"}
 TEMPORARY = {"NETWORK_ERROR", "RATE_LIMITED", "TRUNCATED"}
 INVALID = {"PROGRAM_ERROR", "UNIMPLEMENTED", "UNVERIFIED", "WRONG_BASIS", "WRONG_SHARE", "LATE",
@@ -57,6 +58,10 @@ def _check(condition, reason="UNVERIFIED"):
 
 
 def _reason(error):
+    if isinstance(error, TusharePaidDisabled):
+        return "PAID_API_DISABLED"
+    if isinstance(error, TushareAccessDenied):
+        return str(error) if str(error) in DENIED | TEMPORARY else "PROGRAM_ERROR"
     if isinstance(error, Unavailable):
         return str(error)
     if isinstance(error, NotImplementedError):
@@ -178,7 +183,7 @@ class FieldSources:
                                            fact_version=ref["fact_version_id"]))
                         good.append((route, row, value_hash))
                     except (LookupError, TypeError, ValueError, ArithmeticError, FileNotFoundError,
-                            NotImplementedError, AttributeError, TushareIntegrationError,
+                            NotImplementedError, AttributeError, TushareIntegrationError, TushareAccessDenied,
                             httpx.HTTPError, TimeoutError) as error:
                         if checking_budget:
                             raise
@@ -238,8 +243,16 @@ def verify_indexed(store):
             sources = row["public_sources"]
             _check(len(sources) == 1, "WRONG_BASIS")
             source = sources[0]
+            expected_url = origin["url"]
+            if scope.fund_code == "008888":
+                from app.services import fund_008888_free_close as free
+
+                if origin["domain"] == free.DOMAIN:
+                    expected_url = free.request(values["ts_code"], fact["period"])["url"]
+                    _check(expected_url.split("?")[0] == origin["url"]
+                           and source["receipt"] == origin["locator"], "WRONG_BASIS")
             _check(source["raw_sha256"] == source["source_hash"] == origin["raw_sha256"]
-                   and source["url"] == origin["url"] and source["body_hash"] == digest(source["body"])
+                   and source["url"] == expected_url and source["body_hash"] == digest(source["body"])
                    and source["id"] == quote["source_ref"] and quote["date"] == fact["period"], "VERSION_CHANGED")
             body = json.loads(source["body"], parse_float=Decimal)
             _check(set(body) == set(values) and body["ts_code"] == values["ts_code"]

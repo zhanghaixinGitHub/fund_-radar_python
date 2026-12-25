@@ -255,7 +255,7 @@ def _financials(index, blocked, stocks, found, cutoff):
 
 
 def _history(root, ctx, stocks, cutoff, guard):
-    """最近一月只查同账户的已登记目录和持续事项。禁止从隔离演练目录串读正式原件。"""
+    """最近一月仅查同账户早于本批的登记目录和原件索引，不读取当日批次及既有投资判断。"""
     index, blocked, trace, gaps = {}, set(), [], set()
     if root != company.ROOT.parent.resolve():
         return index, blocked, trace, ["HISTORY_ROOT"]
@@ -392,20 +392,36 @@ def _link(symbol, header, fact, row, found):
         fact["directory_id"], fact["directory_public_time_hint"] = matches[0]
 
 
+def _history_root(root, doc, cutoff):
+    """演练只借用历史索引。当日目录必须由本次独立获取，旧演练按当时范围复核。"""
+    if root.parent.name != "008888-fresh":
+        return root
+    from app.services.fund_008888_sandbox_identity import PROJECT, bound
+    from app.services.fund_daily_commander import identity
+    from app.services.fund_ready_index_precision import owner_id
+
+    state = bound(root / "batch")
+    _check(identity(state) == doc["identity"] and _time(doc["cutoff"]) == cutoff, "SAMPLE_BINDING")
+    if "announcement_history" not in state:
+        return None
+    history = PROJECT / ".local-runs"
+    _check(state["announcement_history"] == "OWNER_ORIGINALS_V1" and state.get("sandbox_only") is True
+           and state.get("formal") is False and state["owner_user_id"] == owner_id()
+           and history.resolve() == history == company.ROOT.parent, "HISTORY_BINDING")
+    return history
+
+
 def companies(root, doc, book, cutoff, guard):
     stocks = {s["code"][:6]: s for s in book["top10"]}
     _check(len(stocks) == len(book["top10"]) == 10, "TEN_STOCKS")
     found, conflicts, queries = _query_index(root, doc, stocks, cutoff)
     fresh = root.parent.name == "008888-fresh"
-    if fresh:
-        from app.services.fund_008888_sandbox_identity import bound
-        from app.services.fund_daily_commander import identity
-
-        _check(identity(bound(root / "batch")) == doc["identity"], "SAMPLE_BINDING")
+    history = _history_root(root, doc, cutoff)
+    if history is None:
         index, blocked, trace, gaps, comparison = {}, set(), [], ["NO_HISTORY_IN_FRESH_BATCH"], None
     else:
-        index, blocked, trace, gaps = _history(root, doc["identity"], stocks, cutoff, guard)
-        comparison = _previous(root, doc["identity"], book, stocks, cutoff, found, guard)
+        index, blocked, trace, gaps = _history(history, doc["identity"], stocks, cutoff, guard)
+        comparison = _previous(history, doc["identity"], book, stocks, cutoff, found, guard)
     if fresh or root == company.ROOT.parent.resolve():
         guard()
         try:

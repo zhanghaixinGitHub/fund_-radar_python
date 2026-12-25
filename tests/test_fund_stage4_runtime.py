@@ -213,7 +213,7 @@ def test_no_dividend_inference_or_watermark(monkeypatch):
 
 
 @pytest.mark.parametrize("revoked", [1, 2])
-def test_tushare_transport_checks_request_and_result(revoked):
+def test_tushare_transport_checks_request_and_result(revoked, historical_tushare):
     count = 0
 
     def allowed(grant, api):

@@ -37,6 +37,8 @@ def env(monkeypatch, tmp_path):
         return dict(missing=absent, receipts={s: c.digest([s, day.isoformat()]) for s in c.EXPECTED if s not in absent})
 
     monkeypatch.setattr(c.sources, "prefetch_trial_close", fetch)
+    monkeypatch.setattr(c.sources, "prefetch_exchange", lambda code, *, period, budget: fetch(code, period=period))
+    monkeypatch.setattr(c, "_public", lambda: SimpleNamespace(prefetch=lambda period, *, guard: {}))
     monkeypatch.setattr(c, "_audit", verify)
     t.run = lambda: c.cycle(tmp_path)
     t.record = lambda day=FRI: c.read(c._day_path(tmp_path, day))
@@ -253,6 +255,48 @@ def test_cycle_uses_exact_scope(env):
     assert c.EXPECTED[:3] == ("000300.SH", "000905.SH", "980017.SZ")
     assert c.EXPECTED[3] == "159995.SZ"
     assert datetime.fromisoformat(env.run()["next_check_at"]) == END - timedelta(minutes=45)
+
+
+def test_only_paid_rows_remain_review_without_retry_and_rating_runs(env):
+    env.missed[FRI] = dict.fromkeys(c.EXPECTED[:4], "PAID_API_DISABLED")
+    first = env.run()
+    assert first["status"] == "REVIEW" and first["observed"] == 10
+    assert env.record()["retry_at"] is None and first["next_check_at"] == END.isoformat()
+    assert c.read(env.root / "state.json")["rating"]["status"] == "CHECKED"
+    env.at += timedelta(minutes=30)
+    assert env.run()["status"] == "REVIEW" and env.calls == [str(FRI)]
+    env.at = END
+    env.missed[FRI] = dict.fromkeys(c.EXPECTED[:4], "MISSING")
+    assert env.run()["last_gap"]["status"] == "MISSED"
+    assert set(env.record()["missing"].values()) == {"PAID_API_DISABLED"}
+
+
+def test_quota_before_wire_does_not_hide_any_missing_stock_or_retry_before_midnight(env):
+    env.missed[FRI] = dict.fromkeys(c.EXPECTED[4:], "MISSING")
+    env.result = {"exchange": {"stopped": "FREE_DAILY_LIMIT"}}
+    first = env.run()
+    assert first["next_check_at"] == END.replace(minute=0).isoformat()
+    assert env.record()["missing"] == dict.fromkeys(c.EXPECTED[4:], "FREE_DAILY_LIMIT")
+    env.at = END.replace(minute=0) - timedelta(seconds=1)
+    assert env.run()["status"] == "WAITING_RETRY" and env.calls == [str(FRI)]
+
+
+def test_audit_never_counts_observed_paid_rows_without_a_current_grant(monkeypatch):
+    from app.commands import fund_008888_trial as trial
+
+    idx = {s: dict(status="REVIEW_REQUIRED") for s in c.EXPECTED[:3]}
+    ex = {s: dict(status="OBSERVED", received_at=OPEN.isoformat(), receipt=s) for s in c.EXPECTED[3:]}
+    grants = dict(index_daily=None, daily="daily-grant", fund_daily=None)
+    monkeypatch.setattr(trial, "_indices", lambda d, at: dict(period=d, rows=idx, grants=grants))
+    monkeypatch.setattr(c.exchange, "symbols_at", lambda _: c.EXPECTED[3:])
+    monkeypatch.setattr(c.exchange, "run", lambda d: dict(period=d, cutoff=END.isoformat(), network_requests=0,
+                                                          rows=ex))
+    with pytest.raises(ValueError, match="CLOSE_BINDING"):
+        c._audit(FRI, OPEN)
+    ex[c.exchange.TARGET] = dict(status="NO_PERMISSION")
+    result = c._audit(FRI, OPEN)
+    assert list(result["receipts"]) == list(c.EXPECTED[4:])
+    assert result["missing"] == dict.fromkeys(c.EXPECTED[:4], "PAID_API_DISABLED")
 
 
 def test_rating_error_does_not_cause_new_download_and_notifies_once(env, monkeypatch):

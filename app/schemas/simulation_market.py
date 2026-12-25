@@ -25,6 +25,8 @@ class SimulationNav(MarketModel):
     accumulated_nav: Decimal | None
     announced_on: date | None
     revision: str
+    source_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    received_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SimulationDividend(MarketModel):
@@ -46,6 +48,8 @@ class SimulationDividendCoverage(MarketModel):
     observed_at: datetime
     evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     basis: str
+    expires_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+    navs_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None)
 
 
 class SimulationMarket(MarketModel):

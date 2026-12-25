@@ -10,7 +10,7 @@ from app.models.fund import FundProfile, FundShareClass, SimulationMarketRefresh
 from app.services import fund_f03_nav as nav
 from app.services.direction_1d_protocol import ZONE, calendar
 from app.services.fund_exposure_common import PROJECT, now
-from app.services.fund_f03_nav_source import Pages, Transport
+from app.services.fund_f03_nav_source import PAID_DISABLED, Pages, Transport
 
 RECEIPTS = PROJECT / ".local-runs" / "simulation-recovery" / "market-receipts"
 DAY = timedelta(days=1)
@@ -59,9 +59,11 @@ def _window(session, code, at, required_dates):
 def _statuses(item, written, more):
     attempts = item["nav_attempts"]
     missing = item["nav_missing"]
-    denied = any(a["status"] not in {"AVAILABLE", "EMPTY"} for a in attempts)
+    denied = any(a["status"] not in {"AVAILABLE", "EMPTY", PAID_DISABLED} for a in attempts)
     if item["nav_conflicts"]:
         status = "FAILED"
+    elif attempts and not written and all(a["status"] == PAID_DISABLED for a in attempts):
+        status = PAID_DISABLED
     elif missing or not item["nav_dates"] or (attempts and not written):
         status = "PARTIAL" if written else ("FAILED" if denied else "WAITING")
     elif more:
@@ -73,8 +75,10 @@ def _statuses(item, written, more):
         overall = "SUCCEEDED"
     elif status in {"SUCCEEDED", "PARTIAL"} or written or dividend == "VERIFIED":
         overall = "PARTIAL"
-    elif status == "WAITING" and dividend in {"EMPTY_UNRESOLVED", "DIVIDEND_PUBLICATION_UNVERIFIED"}:
+    elif status == "WAITING" and dividend in {"EMPTY_UNRESOLVED", "DIVIDEND_PUBLICATION_UNVERIFIED", PAID_DISABLED}:
         overall = "WAITING"
+    elif status == dividend == PAID_DISABLED:
+        overall = PAID_DISABLED
     else:
         overall = "FAILED"
     return overall, status, dividend
@@ -107,16 +111,17 @@ def _refresh(engine, code, at, budget, required_dates, transport):
     item["message"] = ",".join(sorted(reasons))[:256] or None
     item["status"] = "SUCCEEDED" if overall == "SUCCEEDED" else "FAILED"
     budget()
+    skipped = nav.paid_only_skipped(item)
     nav._commit(engine, before, start, through, item, staged, dividends, at)
     # 事务中已核对内容摘要。提交后再从新会话读取日期与分红水位，避免把候选误报为写入。
     with Session(engine) as session:
         after = nav._snapshot(session, code, start, through)
         stored = session.get(SimulationMarketRefresh, code)
-        verified = stored.dividends_verified_at
+        verified = stored.dividends_verified_at if stored else None
         read_back, conflicts = nav._usable(after)
         if (not set(dates).issubset(map(str, read_back))
                 or set(map(str, conflicts)) - set(item["nav_conflicts"])
-                or stored.status != item["status"]
+                or (not skipped and (not stored or stored.status != item["status"]))
                 or (item["dividends_verified_at"] and
                     (not verified or verified < datetime.fromisoformat(item["dividends_verified_at"])))):
             raise RuntimeError("MARKET_RECOVERY_READBACK_FAILED")
@@ -135,6 +140,7 @@ def _refresh(engine, code, at, budget, required_dates, transport):
         "dividends_verified_at": verified.isoformat() if verified else None,
         "dividend_checked_at": item["dividends_verified_at"], "new_dividend_events": len(dividends),
         "network_requests": requests, "receipts": [r["request_sha256"] for r in pages.receipts],
+        **({"distribution_review": item["distribution_review"]} if "distribution_review" in item else {}),
         "read_back_at": now().isoformat(), "forecast_use": "REQUIRES_INDEPENDENT_CUTOFF_PROOF",
     }
 

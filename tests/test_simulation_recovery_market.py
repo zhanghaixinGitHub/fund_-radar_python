@@ -36,7 +36,12 @@ def _verified_timezone(session, item):
 
 
 @pytest.fixture
-def offline(tmp_path, monkeypatch):
+def offline(offline_market, historical_tushare):
+    return offline_market
+
+
+@pytest.fixture
+def offline_market(tmp_path, monkeypatch):
     db = create_engine("sqlite://")
     calls = []
     data = SimpleNamespace(

@@ -1,5 +1,6 @@
 """到期核对复用原综合预测已经核准的估值日历，不退回普通境内产品假设。"""
 
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 
@@ -90,9 +91,43 @@ def restored_calendar(prediction):
         ) from error
 
 
+def _original_calendar(prediction, data, cutoff):
+    """008888 早期快照只存年度日历组合摘要。仅剥离后来追加的整年，修订或缺年仍拒收。"""
+    from app.repositories.direction_1d import profiles
+    from app.services.comprehensive_multi_prediction import review_calendar
+    from app.services.prediction_features import public_calendar
+    from app.services.trading_calendar import load_live_calendars
+
+    if (prediction["fundCode"] != "008888" or data.get("calendar_evidence")
+            or prediction.get("calendarId") != "CN_FUND_SSE_ASSUMPTION_V1"):
+        return review_calendar(data, prediction["fundCode"], cutoff)
+    # 单独查基金及登记来源，避免旧版 read_fund_data 在日历核对时归档行情。
+    with get_engine().connect() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        rows = profiles(conn, [prediction["fundCode"]])
+        if (len(rows) != 1 or rows[0]["status"] != "ACTIVE" or not conn.execute(text(
+                "SELECT enabled FROM source_registry WHERE source_code=:code"),
+                {"code": rows[0]["source_code"]}).scalar_one_or_none()):
+            raise ValueError("OUTCOME_ORIGINAL_FUND_UNAVAILABLE")
+    current = public_calendar(rows[0])
+    expected = prediction["calendarHash"]
+    if current.source_hash == expected:
+        return current
+    if (data.get("window") or {}).get("calendar_version") != expected:
+        raise ValueError("OUTCOME_ORIGINAL_CALENDAR_CHANGED")
+    years = load_live_calendars()
+    hashes = [year.content_hash for year in years]
+    if fingerprint(hashes) == current.source_hash:
+        for count in range(1, len(years)):
+            if fingerprint(hashes[:count]) == expected:
+                sessions = tuple(day for year in years[:count] for day in year.sessions)
+                return replace(current, sessions=sessions, coverage_end=years[count - 1].definition.coverage_end,
+                               source_hash=expected)
+    raise ValueError("OUTCOME_ORIGINAL_CALENDAR_CHANGED")
+
+
 def verified_calendar(prediction, row):
     """验证原快照与原周期一致；独立函数方便验证错基金、篡改、跨期和日历修订。"""
-    from app.services.comprehensive_multi_prediction import review_calendar
     from app.services.fund_prediction_snapshot_compat import checked_snapshot
 
     if row["fund_code"] != prediction["fundCode"] or row["content_hash"] != prediction["featureHash"]:
@@ -108,7 +143,7 @@ def verified_calendar(prediction, row):
         or review.get("horizon_id") != prediction["horizonId"]
     ):
         raise ValueError("OUTCOME_ORIGINAL_PERIOD_OR_REVIEW")
-    calendar = review_calendar(data, prediction["fundCode"], cutoff)
+    calendar = _original_calendar(prediction, data, cutoff)
     dates = target_dates(calendar, cutoff, prediction["horizonId"], policy=policy_for_record(prediction))
     fields = ("baseNavDate", "startDate", "endDate", "horizonId", "calendarId", "calendarHash", "targetDefinitionId")
     if any(dates.get(k) != prediction.get(k) for k in fields):

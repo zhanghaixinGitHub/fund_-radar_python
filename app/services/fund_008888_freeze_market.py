@@ -9,7 +9,7 @@ from app.services.direction_1d_protocol import ZONE, calendar, digest
 from app.services.fund_008888_auto_receipts import FIRST
 from app.services.fund_008888_daily_scope import CODE, INDICES, active, trading_day
 from app.services.fund_008888_quotes import TARGET, URL
-from app.services.fund_daily_evidence import _original_path, _raw_bytes, reject_directory_evidence
+from app.services.fund_daily_evidence import _original_path, _public_quote_row, _raw_bytes, reject_directory_evidence
 from app.services.fund_daily_scope import single_run_name
 from app.services.fund_evidence_index import day, stamp
 from app.services.fund_evidence_quotes import _unique
@@ -25,15 +25,20 @@ def _quote(doc, symbol, period, cutoff):
     reject_directory_evidence(doc)
     path, checksum = _original_path(doc)
     require(doc["kind"] == "MARKET_DATA" and doc["body_scope"] == "VERIFIED_SOURCE_TRANSFORM"
-            and doc["url"] == URL and doc["codes"] == [CODE] and doc["source_hash"] == checksum
+            and doc["codes"] == [CODE] and doc["source_hash"] == checksum
             and doc["id"] == f"reference-quote:{symbol}:{checksum}"
             and doc["body_hash"] == digest(doc["body"])
             and stamp(period + "T15:00:00+08:00") <= stamp(doc["published_at"])
             <= stamp(doc["received_at"]) <= stamp(doc["available_at"]) <= stamp(cutoff)
             and period <= day(doc["published_date"]) <= cutoff.date().isoformat(), "MARKET_DOCUMENT")
-    raw = json.loads(_raw_bytes(path, checksum), object_pairs_hook=_unique)
-    require(raw["data"]["has_more"] is False, "MARKET_TRUNCATED")
-    values = quote_row(raw, symbol, period, "fund_daily" if symbol == TARGET else "index_daily")
+    original = _raw_bytes(path, checksum)
+    if doc["url"] == URL:
+        raw = json.loads(original, object_pairs_hook=_unique)
+        require(raw["data"]["has_more"] is False, "MARKET_TRUNCATED")
+        values = quote_row(raw, symbol, period, "fund_daily" if symbol == TARGET else "index_daily")
+    else:
+        values = _public_quote_row(doc, original, cutoff, CODE)
+        require(values["ts_code"] == symbol and values["trade_date"] == period.replace("-", ""), "MARKET_DATE")
     require(values["amount"] is not None and digest(json.loads(doc["body"], object_pairs_hook=_unique))
             == digest(values), "MARKET_BODY")
     return dict(source_ref=doc["id"], date=period, close=values["close"], previous_close=values["pre_close"],

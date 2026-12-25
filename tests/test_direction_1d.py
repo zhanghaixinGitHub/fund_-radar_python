@@ -29,7 +29,10 @@ def test_exact_windows(time, base, target, status):
     assert (w["base_nav_date"], w["target_nav_date"], w["status"]) == (base, target, status)
 
 
-def test_calendar_fails_closed():
+def test_calendar_fails_closed(tmp_path, monkeypatch):
+    from app.services import trading_calendar
+
+    monkeypatch.setattr(trading_calendar, "EXTENSION_MANIFEST", tmp_path / "missing.json")
     with pytest.raises(ValueError, match="CALENDAR"):
         window(datetime(2027, 1, 1, tzinfo=ZONE))
     assert len(input_days(date(2026, 1, 5))) == 61

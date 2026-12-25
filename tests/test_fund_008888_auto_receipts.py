@@ -60,6 +60,27 @@ def _read(folder):
     return read(folder / "supplement-funds/008888.json")["items"]
 
 
+def test_changed_portfolio_stops_before_looking_for_a_new_proof(tmp_path, monkeypatch):
+    state, _ = _setup(tmp_path, monkeypatch)
+    source = account.collect
+    version = "before"
+
+    def collect(*args, **kwargs):
+        result = source(*args, **kwargs)
+        for row in result.values():
+            row["observations"]["account_version"] = version
+        return result
+
+    monkeypatch.setattr(account, "collect", collect)
+    auto.publish(tmp_path, state)
+    rows = _read(tmp_path)
+    assert auto.audit(tmp_path, state, rows)["verified"] == 1
+    version = "after"
+    with pytest.raises(ValueError, match="^DAILY_AUTO_ACCOUNT_CHANGED$"):
+        auto.audit(tmp_path, state, rows)
+    assert _read(tmp_path) == rows
+
+
 def test_publish_preserves_state_and_followups_are_independent(tmp_path, monkeypatch):
     state, available = _setup(tmp_path, monkeypatch)
     assert auto.publish(tmp_path, state) == dict(total=4, verified=1, pending=1, unattempted=2)
@@ -75,6 +96,24 @@ def test_publish_preserves_state_and_followups_are_independent(tmp_path, monkeyp
     assert rows[:2] == prior[:2] and auto.audit(tmp_path, state, rows)["verified"] == 3
     assert auto.publish(tmp_path, state, dependent=True) is None
     assert read(tmp_path / "supplement-execution.json")["pending_item_count"] == 1
+
+
+def test_dependent_items_share_a_single_account_read_but_keep_individual_proofs(tmp_path, monkeypatch):
+    state, available = _setup(tmp_path, monkeypatch)
+    auto.publish(tmp_path, state)
+    available.update(outcome_nav="REVIEW_REQUIRED", advice_rating="NEW_VERIFIED")
+    calls, collect = [], account.collect
+
+    def record(directory, run, tasks, *, guard):
+        calls.append([task["field"] for task in tasks])
+        return collect(directory, run, tasks, guard=guard)
+
+    monkeypatch.setattr(account, "collect", record)
+    assert auto.publish(tmp_path, state, dependent=True)["unattempted"] == 0
+    assert calls == [["outcome_nav", "advice_rating"]]
+    observed = _read(tmp_path)
+    assert observed[2]["evidence_ref"] != observed[3]["evidence_ref"]
+    assert auto.audit(tmp_path, state, observed)["verified"] == 2
 
 
 @pytest.mark.parametrize("case", ["owner", "batch", "pending", "hash", "file", "duplicate", "removed",
